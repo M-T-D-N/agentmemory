@@ -160,6 +160,9 @@ it.each(["memory", "node", "edge"])(
       sourceNodeId: "x",
       targetNodeId: "y",
     };
+    if (entityType === "edge") {
+      for (const id of ["x", "y"]) await kv.set(KV.graphNodes, id, { id, project: "p" });
+    }
     await kv.set(scope, "m", row);
     const args = { entityType, id: "m", project: "p", action: "archive", requestId: "a" };
     const result = await call("archive", args);
@@ -218,7 +221,7 @@ it("uses the same validation for HTTP and MCP and preserves their error channels
     })) as any;
     expect(mcp.body.isError).toBe(true);
     const http = (await sdk.trigger("api::" + route, { headers: {}, body: args })) as any;
-    expect(http.status_code).toBe(409);
+    expect(http.status_code).toBe(route === "forget" ? 409 : 400);
     expect(http.body).toMatchObject({ success: false });
   }
 });
@@ -248,9 +251,7 @@ it("removes archived rows from timeline, keyword and vector queries and reindexe
   try {
     const check = async (visible: boolean) => {
       expect(JSON.stringify(await call("timeline", { anchor: ts })).includes(id)).toBe(visible);
-      expect(JSON.stringify(await call("search", { query: "lifecyclefixture" })).includes(id)).toBe(
-        visible,
-      );
+      expect(JSON.stringify(await call("search", { query: "lifecyclefixture" })).includes(id)).toBe(visible);
       expect(vectors.has(id)).toBe(visible);
     };
     await check(true);
@@ -294,6 +295,8 @@ it("does not retry a queued capture for a forgotten session", async () => {
   expect(await call("forget", { sessionId: "s" })).toMatchObject({ success: true });
   expect(await call("capture-retry", { all: true })).toMatchObject({ recovered: 0 });
   expect(await kv.list(scope)).toHaveLength(0);
+  expect(await kv.list(KV.captureInbox)).toHaveLength(0);
+  expect(await kv.list(KV.captureCodexInbox)).toHaveLength(0);
 });
 
 it.each(["node", "edge"])(
@@ -531,3 +534,343 @@ it("requires the original location and an undeleted completion before repairing 
   expect(await apply()).toMatchObject({ success: false });
   expect(count(kv)).toBe(n);
 });
+
+async function graphFixture() {
+  const { createGraphIndexState } = await import("./helpers/graph-index-state.js");
+  const { initializeGraphIndex, createGraphIndexReader } = await import(
+    "../src/state/graph-retrieval-index.js"
+  );
+  const { persistGraphRecords } = await import("../src/state/graph-ingestion.js");
+  const { kv } = createGraphIndexState();
+  await initializeGraphIndex(kv, { status: "ready" });
+  const sdk = mockSdk({ looseTrigger: true });
+  registerRememberFunction(sdk as never, kv);
+  const createdAt = "2026-10-15T00:00:00.000Z";
+  const node = (id: string) => ({
+    id,
+    name: id,
+    properties: {},
+    type: "concept" as const,
+    sourceObservationIds: ["obs_a"],
+    createdAt,
+  });
+  const edge = {
+    id: "e",
+    sourceNodeId: "a",
+    targetNodeId: "b",
+    type: "uses" as const,
+    weight: 1,
+    createdAt,
+    sourceObservationIds: ["obs_a"],
+  };
+  await persistGraphRecords(kv, ["a", "b"].map(node), [edge]);
+  const move = async (id: string, fingerprint?: string) =>
+    sdk.trigger("mem::archive", {
+      id,
+      project: "global",
+      entityType: id === "e" ? "edge" : "node",
+      requestId: (fingerprint ? "show" : "hide") + id,
+      action: fingerprint ? "restore" : "archive",
+      fingerprint,
+    }) as Promise<any>;
+  return {
+    kv,
+    move,
+    reader: async () => (await createGraphIndexReader(kv))!,
+    add: () =>
+      persistGraphRecords(kv, [node("c")], [{ ...edge, id: "cc", sourceNodeId: "c", targetNodeId: "c" }]),
+  };
+}
+it.each([
+  ["a", "b"],
+  ["b", "a"],
+])("R1-1 restores neighbours in order %s %s without dangling postings", async (first, last) => {
+  const { kv, move, reader } = await graphFixture();
+  const a = await move("a");
+  expect(a.success).toBe(true);
+  let r = await reader();
+  expect(await r.getNode("a")).toBeNull();
+  expect((await r.posting("adjacency", "b")).ids).toEqual([]);
+  expect(await r.getEdge("e")).toBeNull();
+  const b = await move("b");
+  expect(b.success).toBe(true);
+  const f: any = { a: a.fingerprint, b: b.fingerprint };
+  expect(await move(first, f[first])).toMatchObject({ success: true });
+  expect(await kv.get(KV.graphEdges, "e")).toBeNull();
+  expect(await move(last, f[last])).toMatchObject({ success: true });
+  r = await reader();
+  expect((await r.posting("adjacency", "b")).ids).toEqual(["e"]);
+  expect(await r.getEdge("e")).toBeTruthy();
+  expect(await kv.get(KV.graphNodeDegree, "b")).toBe(1);
+  expect(await r.finish()).toBe(true);
+});
+it.each(["a", "e"])("R1-2 recomputes aggregates after other graph writes %s", async (id) => {
+  const { kv, move, add } = await graphFixture();
+  const a = await move(id);
+  await add();
+  expect(await move(id, a.fingerprint)).toMatchObject({ success: true });
+  expect((await kv.get<any>(KV.graphSnapshot, "current")).stats).toMatchObject({
+    totalNodes: 3,
+    totalEdges: 2,
+  });
+});
+it("R1-2 restores two independent observations after fresh session activity", async () => {
+  const { kv, call } = setup();
+  await kv.set(KV.sessions, "s", { ...session, observationCount: 2 });
+  for (const id of ["a", "b"])
+    await kv.set(scope, id, {
+      id,
+      sessionId: "s",
+      title: id,
+      narrative: "x",
+      facts: [],
+      files: [],
+      concepts: [],
+    });
+  const move = (id: string, fingerprint?: string) =>
+    call("archive", {
+      project: "p",
+      id,
+      entityType: "observation",
+      sessionId: "s",
+      action: fingerprint ? "restore" : "archive",
+      requestId: id + (fingerprint ? "r" : "a"),
+      fingerprint,
+    });
+  const a = await move("a"),
+    b = await move("b");
+  await kv.set(scope, "c", { id: "c", sessionId: "s" });
+  await kv.set(KV.sessions, "s", { ...session, title: "new", updatedAt: "new" });
+  expect(await move("a", a.fingerprint)).toMatchObject({ success: true });
+  expect(await move("b", b.fingerprint)).toMatchObject({ success: true });
+  expect(await kv.get(KV.sessions, "s")).toMatchObject({ title: "new", observationCount: 3 });
+});
+const audits = (kv: ReturnType<typeof mockKV>) =>
+  [...kv.store]
+    .filter(([k]) => k.startsWith(KV.auditMonth("2026-01").slice(0, -7)))
+    .flatMap(([, v]) => [...v.values()] as any[])
+    .filter((x) => x?.functionId);
+it.each(["memory", "observation"])("R1-3 hides facets and journals %s once", async (entityType) => {
+  const { kv, call } = setup();
+  await kv.set(KV.sessions, "s", session);
+  await kv.set(entityType === "memory" ? KV.memories : scope, "x", {
+    id: "x",
+    sessionId: "s",
+    project: "p",
+    title: "x",
+    narrative: "sample",
+    content: "word",
+    facts: [],
+    concepts: [],
+    files: [],
+  });
+  await kv.set(KV.facets, "f", { id: "f", targetType: entityType, targetId: "x" });
+  const data = {
+    id: "x",
+    project: "p",
+    entityType,
+    sessionId: entityType === "memory" ? undefined : "s",
+    action: "archive",
+    requestId: "hide",
+  };
+  const a = await call("archive", data);
+  expect(a.success).toBe(true);
+  expect(await kv.get(KV.facets, "f")).toBeNull();
+  await call("archive", data);
+  const restore = { ...data, action: "restore", requestId: "show", fingerprint: a.fingerprint };
+  expect(await call("archive", restore)).toMatchObject({ success: true });
+  await call("archive", restore);
+  expect(await kv.get(KV.facets, "f")).toBeTruthy();
+  expect(audits(kv).filter((x) => x.functionId === "mem::archive")).toHaveLength(2);
+});
+it("R1-4 matches legacy event and turn without a captureKey and separates projects", async () => {
+  const { kv, call, post } = setup();
+  const { allowsArchive } = await import("../src/functions/lifecycle.js");
+  const { codexEvent } = await import("../src/capture/event-id.js");
+  const t = codexEvent("p", "s", "prompt_submit", { turn_id: "a", prompt: "text" })!;
+  await kv.set(KV.sessions, "s", session);
+  await kv.set(scope, "legacy", { id: "legacy", sessionId: "s", codexTurn: t.turn });
+  expect(await call("forget", { sessionId: "s", observationIds: ["legacy"] })).toMatchObject({
+    deleted: 1,
+  });
+  const ok = (project: string, row: object) =>
+    allowsArchive(
+      kv as never,
+      { sessions: [{ ...session, project }], observations: { s: [{ ...row, sessionId: "s" }] } } as never,
+    );
+  expect(await ok("q", { id: "legacy" })).toBe(true);
+  expect(await ok("p", { id: "diff", eventId: t.eventId })).toBe(false);
+  expect(await ok("p", { id: "diff", codexTurn: t.turn })).toBe(false);
+  expect(await post()).toMatchObject({ status: "rejected" });
+});
+it("R1-5 releases distinct image addresses and retries a lost audit reply once", async () => {
+  const { kv, call } = setup();
+  await kv.set(KV.sessions, "s", session);
+  await kv.set(scope, "x", { id: "x", sessionId: "s", imageRef: "one", imageData: "two" });
+  for (const k of ["one", "two"]) await kv.set(KV.imageRefs, k, 3);
+  const input = { requestId: "x", sessionId: "s", observationIds: ["x"] };
+  const set = vi.mocked(kv.set).getMockImplementation()!;
+  vi.mocked(kv.set).mockImplementation(async (s, k, v) => {
+    await set(s, k, v);
+    if ((v as any)?.functionId === "mem::forget") throw Error("lost");
+  });
+  expect(await call("forget", input)).toMatchObject({ success: false });
+  vi.mocked(kv.set).mockImplementation(set);
+  expect(await call("forget", input)).toMatchObject({ success: true });
+  expect(audits(kv)).toHaveLength(1);
+  for (const k of ["one", "two"]) expect(await kv.get(KV.imageRefs, k)).toBe(2);
+});
+it("R1-6 scrubs the repair and resumes after a lost write response", async () => {
+  const { kv, call, post } = setup();
+  const { observationId: id } = await post();
+  await kv.set(KV.sessions, "s", session);
+  const original = await kv.get<any>(scope, id);
+  await kv.set(scope, id, { ...original, title: "", narrative: "", facts: [], source: undefined });
+  const data = {
+    sessionId: "s",
+    project: "p",
+    observationIds: [id],
+    repairEmpty: true,
+    replacement: {
+      ...original,
+      title: "ok <private>hidden</private>",
+      narrative: "yes <private>hidden</private>",
+    },
+  };
+  const req = { ...data, requestId: "fix", fingerprint: (await call("forget-plan", data)).fingerprint };
+  const set = vi.mocked(kv.set).getMockImplementation()!;
+  vi.mocked(kv.set).mockImplementation(async (s, k, v) => {
+    await set(s, k, v);
+    if (s === scope) throw Error("lost");
+  });
+  await call("forget", req).catch(() => {});
+  vi.mocked(kv.set).mockImplementation(set);
+  expect(JSON.stringify(await kv.get(scope, id))).not.toContain("hidden");
+  expect(await call("forget", req)).toMatchObject({ success: true, repaired: 1 });
+  const n = count(kv);
+  expect(await call("forget", req)).toMatchObject({ success: true });
+  expect(count(kv)).toBe(n);
+  expect(audits(kv).filter((x) => x.operation === "repair")).toHaveLength(1);
+});
+it("R1-7 validates owner and rejects unknown properties even without replay protection", async () => {
+  const { kv, call, sdk } = setup();
+  vi.stubEnv("AGENTMEMORY_REPLAY_GUARD", "false");
+  const { registerApiTriggers } = await import("../src/triggers/api.js");
+  registerApiTriggers(sdk as never, kv as never);
+  await kv.set(KV.sessions, "s", session);
+  const rest = async (route: string, body?: unknown) =>
+    ((await sdk.trigger("api::" + route, { headers: {}, body })) as any).status_code;
+  expect(await rest("forget", { sessionId: "s", project: "q" })).toBe(409);
+  expect(await rest("forget")).toBe(400);
+  expect(await rest("forget-plan", { sessionId: "s", extra: true })).toBe(400);
+  expect(await call("forget", { sessionId: "s", unexpected: true })).toMatchObject({ success: false });
+  expect(await kv.get(KV.sessions, "s")).toEqual(session);
+});
+it("R1-8 acquires remember before access under contention", async () => {
+  const { withKeyedLock } = await import("../src/state/keyed-mutex.js");
+  const { kv, call } = setup();
+  await kv.set(KV.memories, "m", { id: "m", project: "p", content: "hi" });
+  let release!: () => void;
+  const pending = new Promise<void>((r) => (release = r));
+  const lock = withKeyedLock("mem:remember", () => pending);
+  const move = call("archive", {
+    project: "p",
+    entityType: "memory",
+    action: "archive",
+    id: "m",
+    requestId: "start",
+  });
+  let acquired = false;
+  await new Promise((r) => setTimeout(r, 10));
+  const access = withKeyedLock("mem:access:m", async () => {
+    acquired = true;
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  const ordered = acquired;
+  release();
+  await Promise.all([lock, access, move]);
+  expect(ordered).toBe(true);
+});
+
+it("R1-1 resumes an interrupted graph mutation through the snapshot journal", async () => {
+  const { kv, move, reader } = await graphFixture();
+  const remove = kv.delete.bind(kv);
+  const spy = vi.spyOn(kv, "delete").mockImplementation(async (s, k) => {
+    await remove(s, k);
+    if (s === KV.graphEdges) throw Error("acknowledgement lost");
+  });
+  expect(await move("a")).toMatchObject({ success: false });
+  spy.mockRestore();
+  const a = await move("a");
+  expect(a.success).toBe(true);
+  expect((await (await reader()).posting("adjacency", "b")).ids).toEqual([]);
+  expect(await move("a", a.fingerprint)).toMatchObject({ success: true });
+  expect(await kv.get(KV.graphNodeDegree, "b")).toBe(1);
+});
+
+it.each(["archive", "forget"])("R1-A blocks unscoped %s in old backups", async (action) => {
+  const { kv, call } = setup();
+  const row = { id: "m", content: "original", isLatest: true };
+  await kv.set(KV.memories, "m", row);
+  const result =
+    action === "archive"
+      ? await call("archive", { entityType: "memory", action, project: "global", id: "m", requestId: "hide" })
+      : await call("forget", { project: "global", memoryId: "m" });
+  expect(result.success).toBe(true);
+  const n = count(kv);
+  for (const strategy of ["skip", "merge", "replace"] as const) {
+    expect(
+      await createImporter(kv as never)({
+        strategy,
+        exportData: {
+          version: VERSION,
+          sessions: [],
+          observations: {},
+          memories: [row],
+          summaries: [],
+        } as never,
+      }),
+    ).toMatchObject({ success: false, error: "replay_blocked" });
+  }
+  expect(count(kv)).toBe(n);
+});
+it("R1-B transfers shared edges even without a snapshot", async () => {
+  const { kv, move, reader } = await graphFixture();
+  const a = await move("a"),
+    b = await move("b");
+  await kv.delete(KV.graphSnapshot, "current");
+  expect(await move("a", a.fingerprint)).toMatchObject({ success: true });
+  expect(await kv.get(KV.graphEdges, "e")).toBeNull();
+  expect(await move("b", b.fingerprint)).toMatchObject({ success: true });
+  const r = await reader();
+  expect((await r.posting("adjacency", "a")).ids).toEqual(["e"]);
+  expect(await kv.get(KV.graphNodeDegree, "a")).toBe(1);
+  expect(await r.finish()).toBe(true);
+});
+it("R1-B bounds hub and large history journals by count and encoded size", async () => {
+  const { kv } = await graphFixture();
+  const { persistGraphRecords } = await import("../src/state/graph-ingestion.js");
+  const edge = await kv.get<any>(KV.graphEdges, "e");
+  const sizes: number[] = [];
+  const set = kv.set.bind(kv);
+  vi.spyOn(kv, "set").mockImplementation(async (s, k, v: any) => {
+    if (s === KV.graphSnapshot && v.pendingMutation) {
+      const writes = v.pendingMutation.writes;
+      sizes.push(writes.filter((w: any) => [KV.graphEdges, KV.graphEdgeHistory].includes(w.scope)).length);
+      expect(Buffer.byteLength(JSON.stringify(v))).toBeLessThanOrEqual(8388608);
+    }
+    await set(s, k, v);
+  });
+  const edges = Array.from({ length: 101 }, (_, i) => ({ ...edge, id: "hub" + i }));
+  await persistGraphRecords(kv, [], edges, { archive: { remove: false, history: [] } });
+  expect(Math.max(...sizes)).toBeLessThanOrEqual(50);
+  const history = edges
+    .slice(0, 10)
+    .map((row) => ({
+      key: row.id,
+      scope: KV.graphEdgeHistory,
+      value: { ...row, note: "가".repeat(300000) },
+    }));
+  await persistGraphRecords(kv, [], [edge], { archive: { remove: false, history } });
+  expect(await kv.get(KV.graphEdgeHistory, "hub9")).toBeTruthy();
+}, 30000);

@@ -458,7 +458,7 @@ export function registerCaptureFunctions(
       });
     }
     return withKeyedLock(`capture:${key}`, async () => {
-      if (await blocked(kv,payload.sessionId,turn ? "obs_turn_"+key.slice(4) : undefined,key)) {
+      if (await blocked(kv,payload.project,payload.sessionId,turn ? "obs_turn_"+key.slice(4) : undefined,{captureKey:key,codexTurn:turn?.turn})) {
         return {status:"rejected",eventId,error:"replay_blocked",retryable:false};
       }
       let storedObservationId: string | undefined;
@@ -528,7 +528,12 @@ export function registerCaptureFunctions(
     return withKeyedLock(`capture:${key}`, async () => {
       const rec = await queuedRecord(key);
       if (!rec || await cancelIfForgotten(rec)) return "gone";
-      if (await blocked(kv,rec.payload.sessionId,rec.observationId,key)) return "waiting";
+      const decision = await blocked(kv, rec.project, rec.sessionId, rec.observationId, { captureKey: key, codexTurn: rec.payload.codexTurn });
+      if (decision === "excluded") {
+        await removeInbox(rec);
+        return "gone";
+      }
+      if (decision) return "waiting";
       if (rec.recovery && guardedRecovery.getStore() !== key) return "waiting";
       if (rec.payload?.codexTurn && !codexTurnsEnabled()) return "waiting";
       if (rec.status === "dead" && !force) return "waiting";

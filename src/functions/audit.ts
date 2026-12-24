@@ -200,10 +200,19 @@ export async function recordAudit(
   details: Record<string, unknown> = {},
   qualityScore?: number,
   userId?: string,
+  identity?: {id:string; timestamp:string},
 ): Promise<AuditEntry> {
+  if (identity) {
+    const month = auditMonthOf(identity.timestamp);
+    const prior = await kv.get<AuditEntry>(KV.auditMonth(month), identity.id);
+    if (prior) {
+      await markAuditMonth(kv, month);
+      return prior;
+    }
+  }
   const entry: AuditEntry = {
-    id: generateId("aud"),
-    timestamp: new Date().toISOString(),
+    id: identity?.id ?? generateId("aud"),
+    timestamp: identity?.timestamp ?? new Date().toISOString(),
     operation,
     userId,
     functionId,

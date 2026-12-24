@@ -329,6 +329,21 @@ describe("Snapshot Functions", () => {
     } finally { vi.unstubAllEnvs(); }
   });
 
+  it.each(["archive","forget"])("R1-A blocks unscoped %s on restore", async action=>{
+    const {registerRememberFunction}=await import("../src/functions/remember.js");
+    registerRememberFunction(sdk as never,kv as never);
+    vi.stubEnv("AGENTMEMORY_REPLAY_GUARD","true");
+    try {
+      const row={id:"m",content:"original",isLatest:true};
+      await kv.set(KV.memories,"m",row);
+      const result=action==="archive"?await sdk.trigger("mem::archive",{entityType:"memory",action,project:"global",id:"m",requestId:"hide"}):await sdk.trigger("mem::forget",{project:"global",memoryId:"m"});
+      expect(result).toMatchObject({success:true});
+      snapshotContent.mockReturnValueOnce(JSON.stringify({version:"0.9.40",sessions:[],observations:{},memories:[row]}));
+      expect(await sdk.trigger("mem::snapshot-restore",{commitHash:"abc1234",mode:"merge"})).toMatchObject({success:false,error:"replay_blocked"});
+      expect(await kv.get(KV.memories,"m")).toBeNull();
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("snapshot-restore loads state from commit", async () => {
     const result = (await sdk.trigger("mem::snapshot-restore", {
       commitHash: "abc1234",

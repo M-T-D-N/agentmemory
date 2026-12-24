@@ -1,5 +1,6 @@
 import type { GraphEdge, GraphNode, GraphSnapshot, GraphMutationWrite, GraphIndexMembership } from "../types.js";
 import type { StateKV } from "./kv.js";
+import { getGraphIndexStatus } from "./graph-retrieval-index.js";
 import { KV } from "./schema.js";
 import { pinGraphState, replaceGraphGeneration } from "./graph-generation.js";
 import { isKeyedLockHeld, withKeyedLock } from "./keyed-mutex.js";
@@ -8,6 +9,8 @@ import { withoutGraphRecovery } from "./graph-consistency.js";
 export interface GraphIngestionOptions {
   mode?: "merge" | "skip" | "lww";
   replace?: boolean;
+  /** Internal lifecycle operation. Journal each bounded batch of the verified set. */
+  archive?: { remove: boolean; history: GraphMutationWrite[] };
 }
 
 const TOP_N = 500;
@@ -57,21 +60,35 @@ export async function persistGraphRecords(
 ): Promise<{ nodesWritten: number; edgesWritten: number; nodesSkipped: number; edgesSkipped: number }> {
   const mode = options.mode ?? "merge";
   if (!Array.isArray(nodes) || !Array.isArray(edges)) throw new Error("Graph nodes and edges must be arrays");
-  if (mode !== "lww") validateGraphRecords(nodes, edges);
+  if (!options.archive && mode !== "lww") validateGraphRecords(nodes, edges);
   const result = { nodesWritten: 0, edgesWritten: 0, nodesSkipped: 0, edgesSkipped: 0 };
-  if (!options.replace && nodes.length === 0 && edges.length === 0) return result;
+  if (!options.replace && !options.archive && nodes.length === 0 && edges.length === 0) return result;
   const kv = await pinGraphState(state);
   const run = async (target: StateKV, fresh = false) => {
     // Reading through StateKV first recovers an interrupted prior batch.
     const initial = await target.get<GraphSnapshot>(KV.graphSnapshot, "current");
     if (initial && initial.version !== 1) throw new Error("Unsupported graph snapshot version");
     let snapshot = initial ?? emptySnapshot();
+    if (!initial && options.archive) {
+      const index = await getGraphIndexStatus(target);
+      if (index?.status === "ready") {
+        snapshot.stats = { totalNodes: index.nodes, totalEdges: index.edges,
+          nodesByType: { ...index.nodesByType }, edgesByType: { ...index.edgesByType } };
+      }
+      snapshot.sampleIncomplete = true;
+    }
     if (fresh) await target.set(KV.graphSnapshot, "current", snapshot);
     const records: Array<{ row: GraphNode | GraphEdge; edge: boolean }> = [
       ...nodes.map((row) => ({ row, edge: false })), ...edges.map((row) => ({ row, edge: true })),
     ];
-    for (let offset = 0; offset < records.length; offset += BATCH_SIZE) {
-      snapshot = await withoutGraphRecovery(async () => {
+    if (options.archive?.remove) records.reverse();
+    const history = options.archive?.history ?? [];
+    if (history.some(write => write.scope !== KV.graphEdgeHistory)) throw new Error("Invalid history row");
+    const total = records.length + history.length;
+    let batchSize = BATCH_SIZE;
+    for (let offset = 0; offset < total;) {
+      const counters = { ...result };
+      const batch = await withoutGraphRecovery(async () => {
         const before = structuredClone(snapshot);
         const next = structuredClone(snapshot);
         const writes = new Map<string, GraphMutationWrite>();
@@ -122,11 +139,17 @@ export async function persistGraphRecords(
             set(KV.graphMembership, key, ids.size ? { ids: [...ids] } : null);
           }
         };
-        for (const item of records.slice(offset, offset + BATCH_SIZE)) {
+        const start = Math.max(0, offset - records.length);
+        const end = Math.max(0, offset + batchSize - records.length);
+        for (const write of history.slice(start, end)) {
+          set(write.scope, write.key, write.value);
+        }
+        const remove = options.archive?.remove === true;
+        for (const item of records.slice(offset, offset + batchSize)) {
           const count = item.edge ? "edges" : "nodes";
           const incoming = item.row;
           const timestamp = item.edge ? incoming?.createdAt : (incoming as GraphNode)?.updatedAt || incoming?.createdAt;
-          if (!valid(incoming, item.edge) || (mode === "lww" && (typeof timestamp !== "string" || !Number.isFinite(Date.parse(timestamp))))) {
+          if ((!options.archive && !valid(incoming, item.edge)) || (mode === "lww" && (typeof timestamp !== "string" || !Number.isFinite(Date.parse(timestamp))))) {
             result[`${count}Skipped`] += 1;
             continue;
           }
@@ -139,8 +162,9 @@ export async function persistGraphRecords(
             result[`${count}Skipped`] += 1;
             continue;
           }
-          const row = bounded(incoming);
-          if (old && JSON.stringify(old) === JSON.stringify(row)) {
+          if (remove && !old) continue;
+          const row = options.archive ? incoming : bounded(incoming);
+          if (!remove && old && JSON.stringify(old) === JSON.stringify(row)) {
             // Still reconcile old imports whose raw row predates the indexes.
             const members = await get<GraphIndexMembership>(KV.graphMembership, membershipKey(indexScope, keyFor(row)));
             if (members?.ids.includes(row.id)) { result[`${count}Written`] += 1; continue; }
@@ -149,14 +173,14 @@ export async function persistGraphRecords(
             (await get<GraphIndexMembership>(KV.graphMembership, membershipKey(indexScope, keyFor(old))))?.ids.includes(old.id) ||
             (item.edge ? topEdges.has(old.id) : candidates.has(old.id)));
           const oldLive = old && !old.stale && oldIndexed && (!item.edge || (old as GraphEdge).isLatest !== false);
-          const newLive = !row.stale && (!item.edge || (row as GraphEdge).isLatest !== false);
+          const newLive = !remove && !row.stale && (!item.edge || (row as GraphEdge).isLatest !== false);
           const counts = item.edge ? next.stats.edgesByType : next.stats.nodesByType;
           const total = item.edge ? "totalEdges" : "totalNodes";
           if (oldLive) { next.stats[total] = Math.max(0, next.stats[total] - 1); changeCount(counts, old.type, -1); }
           if (newLive) { next.stats[total] += 1; changeCount(counts, row.type, 1); }
           if (old) await updateIndex(indexScope, keyFor(old), old.id, false);
           if (newLive) await updateIndex(indexScope, keyFor(row), row.id, true);
-          set(scope, row.id, row);
+          set(scope, row.id, remove ? null : row);
           if (item.edge) {
             topEdges.delete(row.id);
             if (old) await updateAdjacency(old as GraphEdge, false);
@@ -172,7 +196,7 @@ export async function persistGraphRecords(
             if (newLive) candidates.set(row.id, row as GraphNode);
             else if (next.stats.totalNodes > TOP_N) next.sampleIncomplete = true;
             const value = await degree(row.id);
-            set(KV.graphNodeDegree, row.id, value);
+            set(KV.graphNodeDegree, row.id, remove ? null : value);
           }
           result[`${count}Written`] += 1;
         }
@@ -206,6 +230,7 @@ export async function persistGraphRecords(
         // Absolute writes make replay idempotent even if the engine committed a
         // write whose response was lost. The final snapshot clears the journal.
         if (Buffer.byteLength(JSON.stringify(pending), "utf8") > 8 * 1024 * 1024) {
+          if (options.archive && batchSize > 1) return null;
           throw new Error("Graph reconciliation batch exceeds the 8 MiB state payload budget; reduce graph record size");
         }
         await target.set(KV.graphSnapshot, "current", pending);
@@ -216,6 +241,15 @@ export async function persistGraphRecords(
         await target.set(KV.graphSnapshot, "current", next);
         return next;
       });
+      if (!batch) {
+        // Nothing has been published yet. Replan this range with a smaller journal.
+        Object.assign(result, counters);
+        batchSize = Math.floor(batchSize / 2);
+        continue;
+      }
+      snapshot = batch;
+      offset += batchSize;
+      batchSize = BATCH_SIZE;
     }
     return result;
   };

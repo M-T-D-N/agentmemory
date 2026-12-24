@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { captureKey } from "../capture/event-id.js";
+import { captureKey, codexTurnEventId } from "../capture/event-id.js";
 import type { StateKV } from "../state/kv.js";
 import { KV } from "../state/schema.js";
-import { withReentrantKeyedLock } from "../state/keyed-mutex.js";
+import { withKeyedLock, withReentrantKeyedLock } from "../state/keyed-mutex.js";
 import type { ExportData } from "../types.js";
 
 export function digest(value: unknown): string {
@@ -21,42 +21,106 @@ export function digest(value: unknown): string {
     .digest("hex");
 }
 
-export const address = (kind: string, id: string, session = "") => digest([kind, session, id]);
+export const address = (project: string, kind: string, id: string, session = "") =>
+  digest([project, kind, session, id]);
 
-// Serialize lifecycle decisions with imports and restores. A restore can re-enter via createImporter.
 export const lifecycle = <T>(run: () => Promise<T>) => withReentrantKeyedLock("lifecycle:publish", run);
 
-export async function blocked(kv: StateKV, session: string, id?: string, key?: string) {
-  if (!(await kv.get(KV.lifecycle, "active"))) return false;
-  if (await kv.get(KV.lifecycle, address("session", session))) return true;
-  if (id && (await kv.get(KV.lifecycle, address("observation", id, session)))) return true;
-  if (key && (await kv.get(KV.lifecycle, address("event", key, session)))) return true;
-  return false;
+// Caller holds the project lock. Do not lexically sort unrelated lock classes.
+export function lifecycleLocks<T>(
+  sessions: string[],
+  memory: string | undefined,
+  graph: boolean,
+  run: () => Promise<T>,
+) {
+  const keys = [...new Set(sessions)].sort().map((s) => "obs:" + s);
+  if (memory) keys.push("mem:remember", "mem:access:" + memory);
+  if (graph) keys.push("graph:persist");
+  const acquire = (i: number): Promise<T> =>
+    i === keys.length ? run() : withKeyedLock(keys[i]!, () => acquire(i + 1));
+  return acquire(0);
+}
+type Evidence = {
+  captureKey?: string;
+  eventId?: string;
+  codexTurn?: { turnId: string; role: string; event: string };
+};
+export function eventAddresses(project: string, session: string, row: Evidence) {
+  const keys = new Set<string>();
+  if (row.captureKey) keys.add(row.captureKey);
+  if (row.eventId) keys.add(captureKey(project, session, row.eventId));
+  if (row.codexTurn)
+    keys.add(captureKey(project, session, codexTurnEventId(project, session, row.codexTurn)));
+  return [...keys].map((key) => address(project, "event", key, session));
 }
 
+export async function blocked(
+  kv: StateKV,
+  project: string,
+  session: string,
+  id?: string,
+  row: Evidence = {},
+) {
+  if (!(await kv.get(KV.lifecycle, "active"))) return false;
+  const keys = [address(project, "session", session), ...eventAddresses(project, session, row)];
+  if (id) keys.push(address(project, "observation", id, session));
+  let held = false;
+  for (const key of keys) {
+    const decision = await kv.get<{ generation?: string; op?: string }>(KV.lifecycle, key);
+    if (decision?.op?.startsWith("forget:")) return "excluded";
+    if (decision) held = true;
+  }
+  return held ? "held" : false;
+}
 export async function allowsArchive(kv: StateKV, data: Partial<ExportData>) {
   if (!(await kv.get(KV.lifecycle, "active"))) return true;
-  for (const s of data.sessions ?? []) if (await blocked(kv, s.id)) return false;
-  for (const [sid, rows] of Object.entries(data.observations ?? {})) {
-    if (await blocked(kv, sid)) return false;
-    for (const row of rows) if (await blocked(kv, sid, row.id, row.captureKey)) return false;
+  const owners = new Map<string, string>();
+  for (const s of data.sessions ?? []) {
+    if (await blocked(kv, s.project ?? "", s.id)) return false;
+    owners.set(s.id, s.project ?? "");
   }
-  for (const summary of data.summaries ?? []) if (await blocked(kv, summary.sessionId)) return false;
+  const owner = async (sid: string) =>
+    owners.get(sid) ?? (await kv.get<{ project: string }>(KV.sessions, sid))?.project;
+  for (const [sid, rows] of Object.entries(data.observations ?? {})) {
+    const project = await owner(sid);
+    for (const row of rows) {
+      const p = (row as { project?: string }).project ?? project;
+      if (
+        p === undefined ||
+        (project !== undefined && p !== project) ||
+        (await blocked(kv, p, sid, row.id, row))
+      )
+        return false;
+    }
+  }
+  for (const summary of data.summaries ?? []) {
+    const p = await owner(summary.sessionId);
+    if (p === undefined || (await blocked(kv, p, summary.sessionId))) return false;
+  }
   for (const [kind, rows] of [
     ["memory", data.memories],
     ["node", data.graphNodes],
     ["edge", data.graphEdges],
   ] as const) {
-    for (const row of rows ?? []) if (await kv.get(KV.lifecycle, address(kind, row.id))) return false;
+    for (const row of rows ?? []) {
+      const v = row as { project?: string; properties?: { project?: string } };
+      const p = kind === "memory" ? v.project || "global" : v.project ?? v.properties?.project ?? "global";
+      // Earlier unscoped forget operations used an empty partition.
+      if (kind === "memory" && p === "global" && await kv.get(KV.lifecycle, address("", kind, row.id))) return false;
+      if (await kv.get(KV.lifecycle, address(p, kind, row.id))) return false;
+    }
   }
   return true;
 }
-
 export function exclusionGuard(kv: StateKV) {
   return async (event: { project: string; session: string; eventId: string }, apply: () => Promise<void>) =>
     lifecycle(async () => {
       const key = captureKey(event.project, event.session, event.eventId);
-      if (await blocked(kv, event.session, "obs_turn_" + key.slice(4), key)) return "excluded" as const;
+      const decision = await blocked(kv, event.project, event.session, "obs_turn_" + key.slice(4), {
+        captureKey: key,
+      });
+      if (decision === "held") throw Error("archived_source");
+      if (decision === "excluded") return "excluded" as const;
       await apply();
       return "allowed" as const;
     });

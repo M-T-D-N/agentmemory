@@ -333,7 +333,7 @@ export function registerObserveFunction(
         if (durable && payload.captureAcceptedAt && await wasForgotten(kv, payload.sessionId, payload.captureAcceptedAt)) {
           return { success: false, code: "session_forgotten" };
         }
-        if (await blocked(kv,payload.sessionId,obsId,payload.captureKey)) {
+        if (await blocked(kv, payload.project ?? "", payload.sessionId, obsId, payload)) {
           return {success:false,error:"replay_blocked"};
         }
         // In isolated mode, even a replay can update the index or consume a live prompt.

@@ -94,6 +94,10 @@ export function codexHost(host: Record<string, unknown>) {
 }
 
 /** Bind only host-attested user prompts and final answers. Replays need no clock or text match. */
+export function codexTurnEventId(project:string, sessionId:string, turn:{turnId:string;role:string;event:string}) {
+  return "evc_" + digest([JSON.stringify([project, sessionId, turn.turnId, turn.role, turn.event])]);
+}
+
 export function codexEvent(project: string, sessionId: string, event: string, host: Record<string, unknown>) {
   const turnId = hostScalar(host, ["turn_id", "turnId"]);
   if (!turnId || !project || !sessionId || sessionId === "unknown" ||
@@ -104,7 +108,7 @@ export function codexEvent(project: string, sessionId: string, event: string, ho
   const content = event === "stop" ? host.last_assistant_message : host.prompt ?? host.userPrompt;
   if (typeof content !== "string" || !content.trim()) return;
   const role = event === "stop" ? "assistant" : "user";
-  const eventId = "evc_" + digest([JSON.stringify([project, sessionId, turnId, role, event])]);
+  const eventId = codexTurnEventId(project,sessionId,{ turnId, role, event });
   return { eventId, turn: { turnId, role, event } };
 }
 

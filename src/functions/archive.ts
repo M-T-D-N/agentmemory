@@ -4,18 +4,20 @@ import type {
   CompressedObservation,
   GraphEdge,
   GraphNode,
-  GraphSnapshot,
+  Facet,
   Memory,
   Session,
 } from "../types.js";
 import type { StateKV } from "../state/kv.js";
 import { KV } from "../state/schema.js";
-import { withKeyedLock, withKeyedLocks } from "../state/keyed-mutex.js";
+import { withKeyedLock } from "../state/keyed-mutex.js";
 import { getGraphGeneration, pinGraphState } from "../state/graph-generation.js";
 import { createGraphIndexReader } from "../state/graph-retrieval-index.js";
 import { addSessionToProjectIndex, removeSessionFromProjectIndex } from "../state/session-index.js";
 import { indexObservationSession, shardFor, unindexObservationSession } from "../state/obs-index.js";
-import { address, digest, lifecycle } from "./lifecycle.js";
+import { recordAudit } from "./audit.js";
+import { persistGraphRecords } from "../state/graph-ingestion.js";
+import { address, digest, lifecycle, lifecycleLocks, eventAddresses } from "./lifecycle.js";
 import { flushIndexSave, getSearchIndex, indexRecords, vectorIndexRemove } from "./search.js";
 import { readTurnText } from "./observation-source.js";
 
@@ -81,7 +83,7 @@ async function resolveRows(kv: StateKV, d: Input, sid: string) {
   } else if (d.entityType === "memory") {
     const memory = await kv.get<Memory>(KV.memories, d.id);
     if (!memory || memory.id !== d.id) return conflict();
-    checkOwner(memory, d.project);
+    if ((memory.project || "global") !== d.project) return conflict();
     await add(KV.memories, d.id, true);
     await add(KV.accessLog, d.id);
   } else {
@@ -127,79 +129,31 @@ async function resolveRows(kv: StateKV, d: Input, sid: string) {
       checkOwner(value as Owner, d.project);
       edges.push(value);
     }
-    // The point indexes, degree counters and bounded snapshot are read independently.
-    // Save their exact versions too, so a later change can never be undone by restore.
-    const removed = new Set(edges.map((e) => e.id));
-    const degrees = new Map<string, number>();
-    const sn = await kv.get<GraphSnapshot>(KV.graphSnapshot, "current");
-    const dropMember = async (scope: string, key: string, ids: Set<string>) => {
-      const memberKey = JSON.stringify([scope, key]);
-      const membership = await kv.get<{ ids: string[] }>(KV.graphMembership, memberKey);
-      const rest = membership?.ids.filter((id) => !ids.has(id)) ?? [];
-      if (membership)
-        await add(KV.graphMembership, memberKey, true, rest.length ? { ids: rest } : undefined);
-      if (scope !== "adjacency") {
-        const current = await kv.get<string>(scope, key);
-        if (current && ids.has(current)) await add(scope, key, true, rest.at(-1));
-      }
-    };
-    if (node) {
-      const n = await kv.get<GraphNode>(KV.graphNodes, d.id);
-      if (!n) return conflict();
-      await dropMember(KV.graphNameIndex, n.type + "|" + n.name, new Set([d.id]));
-      await add(KV.graphNodeDegree, d.id);
-    }
-    const edgeKeys = new Set<string>();
-    const endpoints = new Set<string>();
     for (const edge of edges) {
       await add(KV.graphEdges, edge.id, true);
-      await add(KV.graphEdgeHistory, edge.id);
-      edgeKeys.add([edge.sourceNodeId, edge.targetNodeId, edge.type].join("|"));
-      for (const endpoint of [edge.sourceNodeId, edge.targetNodeId]) {
-        endpoints.add(endpoint);
-        if (
-          (node && endpoint === d.id) ||
-          (sn?.selfLinksExcluded && edge.sourceNodeId === edge.targetNodeId)
-        )
-          continue;
-        degrees.set(endpoint, (degrees.get(endpoint) ?? 0) + 1);
-      }
-    }
-    for (const key of edgeKeys) await dropMember(KV.graphEdgeKey, key, removed);
-    for (const endpoint of endpoints) await dropMember("adjacency", endpoint, removed);
-    for (const [key, delta] of degrees) {
-      const degree = await kv.get<number>(KV.graphNodeDegree, key);
-      if (degree !== null) await add(KV.graphNodeDegree, key, true, Math.max(0, degree - delta));
-    }
-    const snap = sn;
-    if (snap) {
-      if (snap.pendingMutation || snap.dirty) return conflict();
-      const mask = structuredClone(snap);
-      const ids = new Set(edges.map((e) => e.id));
-      mask.topEdges = mask.topEdges.filter((e) => !ids.has(e.id));
-      for (const [key, delta] of degrees)
-        if (Object.hasOwn(mask.topDegrees, key)) {
-          mask.topDegrees[key] = Math.max(0, mask.topDegrees[key]! - delta);
-        }
-      mask.stats.totalEdges -= edges.length;
-      for (const edge of edges)
-        mask.stats.edgesByType[edge.type] = Math.max(0, (mask.stats.edgesByType[edge.type] ?? 0) - 1);
-      if (node) {
-        mask.topNodes = mask.topNodes.filter((n) => n.id !== d.id);
-        delete mask.topDegrees[d.id];
-        mask.stats.totalNodes--;
-        const n = await kv.get<GraphNode>(KV.graphNodes, d.id);
-        if (n) mask.stats.nodesByType[n.type] = Math.max(0, (mask.stats.nodesByType[n.type] ?? 0) - 1);
-      }
-      await add(KV.graphSnapshot, "current", true, mask);
+      if (!rows.some((r) => r.scope === KV.graphEdgeHistory && r.id === edge.id))
+        await add(KV.graphEdgeHistory, edge.id);
     }
   }
+  const targets = new Set(
+    rows.filter((r) => r.scope === bucket || r.scope === KV.memories).map((r) => r.id),
+  );
+  if (targets.size)
+    for (const facet of await kv.list<Facet>(KV.facets)) {
+      if (
+        targets.has(facet.targetId) &&
+        (facet.targetType === "memory" || facet.targetType === "observation")
+      )
+        await add(KV.facets, facet.id, true);
+    }
   return rows;
 }
 
+type Deferred = { row: Row; vault: string; parent: string };
+type Manifest = ArchiveManifest & { deferred?: Deferred[]; at: string };
 async function transition(kv: StateKV, d: Input, sid: string) {
   const restoring = d.action === "restore";
-  const id = address(d.entityType, d.id, d.entityType === "observation" ? sid : "");
+  const id = address(d.project, d.entityType, d.id, d.entityType === "observation" ? sid : "");
   const input = digest(d);
   const op = "archive:" + digest(d.requestId);
   const done = await kv.get<{
@@ -214,19 +168,31 @@ async function transition(kv: StateKV, d: Input, sid: string) {
     return { success: true, fingerprint: done.fingerprint, replayed: true };
   }
   const generation = !sid && d.entityType !== "memory" ? await getGraphGeneration(kv) : null;
-  let state = await kv.get<ArchiveManifest>(KV.lifecycle, id);
+  let state = await kv.get<Manifest>(KV.lifecycle, id);
   if (!state) {
-    if (restoring || (sid && (await kv.get(KV.lifecycle, address("session", sid))))) return conflict();
+    if (restoring || (sid && (await kv.get(KV.lifecycle, address(d.project, "session", sid)))))
+      return conflict();
     const rows = await resolveRows(kv, d, sid);
     const fingerprint = digest([d.project, id, generation, rows, op]);
-    state = { op, project: d.project, generation, rows, fingerprint, input, phase: "moving" };
+    state = {
+      op,
+      at: new Date().toISOString(),
+      project: d.project,
+      generation,
+      rows,
+      fingerprint,
+      input,
+      phase: "moving",
+    };
   }
-  const { rows, fingerprint } = state;
+  const { rows: owned, fingerprint } = state;
+  const rows = [...owned, ...(state.deferred ?? []).map((x) => x.row)];
+  const at = restoring && state.phase === "hidden" ? new Date().toISOString() : state.at;
   if (
-    !rows ||
+    !owned ||
     generation !== state.generation ||
     state.project !== d.project ||
-    digest([d.project, id, generation, rows, state.op]) !== fingerprint ||
+    digest([d.project, id, generation, owned, state.op]) !== fingerprint ||
     (restoring ? d.fingerprint !== fingerprint || state.phase === "moving" : state.phase === "restoring") ||
     (state.phase !== "hidden" && state.input !== input)
   )
@@ -236,20 +202,51 @@ async function transition(kv: StateKV, d: Input, sid: string) {
     await kv.set(KV.lifecycle, op, { input, fingerprint });
     return { success: true, fingerprint, replayed: true };
   }
-  const vault = (row: Row) => digest([id, fingerprint, row.scope, row.id]);
+  const vault = (row: Row) =>
+    state.deferred?.find((x) => x.row === row)?.vault ?? digest([id, fingerprint, row.scope, row.id]);
   const bucket = KV.observations(sid);
   const indexes = new Set<string>();
-  if (sid && d.entityType === "observation" && (await kv.get(KV.lifecycle, address("session", sid))))
+  if (
+    sid &&
+    d.entityType === "observation" &&
+    (await kv.get(KV.lifecycle, address(d.project, "session", sid)))
+  )
     return conflict();
   if (sid && d.entityType === "session") {
     const expected = new Set(rows.filter((row) => row.scope === bucket).map((row) => row.id));
     if ((await kv.listKeys(bucket)).some((key) => !expected.has(key))) return conflict();
   }
+  const graph = d.entityType === "edge" || d.entityType === "node";
+  if (graph) await kv.get(KV.graphSnapshot, "current"); // Recover interrupted journal before preflight.
+  const header = rows.find((r) => r.scope === KV.sessions);
+  const unchanged = !!header && digest(await kv.get(KV.sessions, sid)) === digest(header.mask ?? null);
   const items: Array<{ row: Row; value: unknown }> = [];
   // Preflight every destination before writing any. A resume accepts just its own exact copies.
   for (const row of rows) {
     const live = await kv.get(row.scope, row.id);
     const saved = await kv.get(KV.archiveRows, vault(row));
+    if (d.entityType === "observation" && row.scope === KV.sessions) {
+      const owner = live as Session,
+        initial = row.mask as Session;
+      if (
+        !owner ||
+        owner.project !== d.project ||
+        owner.id !== sid ||
+        (owner.firstStartedAt ?? owner.startedAt) !== (initial.firstStartedAt ?? initial.startedAt) ||
+        owner.agentId !== initial.agentId
+      )
+        return conflict();
+      if (
+        (saved !== null && digest(saved) !== row.hash) ||
+        (saved === null && !restoring && digest(live) !== row.hash) ||
+        (restoring && !saved)
+      )
+        return conflict();
+      items.push({ row, value: saved ?? live });
+      continue;
+    }
+    if (d.entityType === "observation" && row.scope === KV.summaries && restoring && (!unchanged || live))
+      continue;
     const original = digest(live) === row.hash;
     const hidden = digest(live) === digest(row.mask ?? null);
     if (restoring && state.phase === "hidden" ? !hidden : !original && !hidden) return conflict();
@@ -262,26 +259,100 @@ async function transition(kv: StateKV, d: Input, sid: string) {
       const location = await kv.get<string>(KV.obsSessionIndex(shardFor(obs.id)), obs.id);
       if (location && location !== sid) return conflict();
       if (obs.turnText) await readTurnText(kv, obs);
-      if (obs.captureKey) indexes.add(address("event", obs.captureKey, sid));
+      for (const key of eventAddresses(d.project, sid, obs)) indexes.add(key);
     }
-    if (row.scope === KV.graphEdges) indexes.add(address("edge", row.id));
+    if (row.scope === KV.graphEdges) indexes.add(address(d.project, "edge", row.id));
     items.push({ row, value });
   }
   indexes.delete(id);
   for (const key of indexes) {
     const held = await kv.get<{ parent: string }>(KV.lifecycle, key);
-    if (held && held.parent !== id) return conflict();
+    if (
+      held &&
+      held.parent !== id &&
+      !state.deferred?.some((x) => x.parent === held.parent && address(d.project, "edge", x.row.id) === key)
+    )
+      return conflict();
+  }
+  // A shared edge remains in its vault until the last endpoint is visible.
+  const transfers = new Map<string, Manifest>();
+  const deferred = new Set<Row>();
+  if (graph && restoring) {
+    for (const item of items) {
+      if (item.row.scope !== KV.graphEdges && item.row.scope !== KV.graphEdgeHistory) continue;
+      const edge = item.value as GraphEdge;
+      for (const end of [edge.sourceNodeId, edge.targetNodeId]) {
+        if (!end || (d.entityType === "node" && end === d.id)) continue;
+        const nodeKey = address(d.project, "node", end);
+        const other = transfers.get(nodeKey) ?? (await kv.get<Manifest>(KV.lifecycle, nodeKey));
+        if (!other) {
+          if (!(await kv.get(KV.graphNodes, end))) return conflict();
+          continue;
+        }
+        if (other.phase !== "hidden" || other.generation !== generation) return conflict();
+        const list = other.deferred ?? [];
+        const prior = list.find((x) => x.vault === vault(item.row));
+        const parent = state.deferred?.find((x) => x.row === item.row)?.parent ?? id;
+        if (!prior)
+          transfers.set(nodeKey, {
+            ...other,
+            deferred: [...list, { row: item.row, vault: vault(item.row), parent }],
+          });
+        deferred.add(item.row);
+        indexes.delete(address(d.project, "edge", item.row.id));
+        break;
+      }
+    }
   }
   await kv.set(KV.lifecycle, "active", true);
-  await kv.set(KV.lifecycle, id, { ...state, input, phase: restoring ? "restoring" : "moving" });
-  for (const key of indexes) await kv.set(KV.lifecycle, key, { parent: id });
+  await kv.set(KV.lifecycle, id, { ...state, at, input, phase: restoring ? "restoring" : "moving" });
+  for (const [key, next] of transfers) await kv.set(KV.lifecycle, key, next);
+  if (!restoring) for (const key of indexes) await kv.set(KV.lifecycle, key, { parent: id });
   if (!restoring) {
     for (const { row, value } of items) {
       await kv.set(KV.archiveRows, vault(row), value);
       if (digest(await kv.get(KV.archiveRows, vault(row))) !== row.hash) return conflict();
     }
   }
+  if (graph) {
+    const active = items.filter((x) => !deferred.has(x.row));
+    await persistGraphRecords(
+      kv,
+      active.filter((x) => x.row.scope === KV.graphNodes).map((x) => x.value as GraphNode),
+      active.filter((x) => x.row.scope === KV.graphEdges).map((x) => x.value as GraphEdge),
+      {
+        archive: {
+          remove: !restoring,
+          history: active
+            .filter((x) => x.row.scope === KV.graphEdgeHistory)
+            .map(({ row, value }) => ({ scope: row.scope, key: row.id, value: restoring ? value : null })),
+        },
+      },
+    );
+  }
   for (const { row, value } of items) {
+    if (graph) continue;
+    if (row.scope === KV.sessions && d.entityType === "observation") {
+      const current = await kv.get<Session>(KV.sessions, sid);
+      if (!current) return conflict();
+      const count = (await kv.listKeys(bucket)).length;
+      const next = restoring
+        ? unchanged
+          ? (value as Session)
+          : current
+        : {
+            ...current,
+            title: undefined,
+            firstPrompt: undefined,
+            firstPromptAt: undefined,
+            summary: undefined,
+            fallbackTitle: undefined,
+            titleAt: undefined,
+            agentTitleAt: undefined,
+          };
+      await kv.set(KV.sessions, sid, { ...next, observationCount: count });
+      continue;
+    }
     const current = await kv.get(row.scope, row.id);
     if (restoring) {
       if (digest(current) !== row.hash) {
@@ -312,10 +383,21 @@ async function transition(kv: StateKV, d: Input, sid: string) {
       kv,
     );
   await flushIndexSave();
+  await recordAudit(
+    kv,
+    d.action,
+    "mem::archive",
+    [d.id],
+    { project: d.project, entityType: d.entityType, operationId: op },
+    undefined,
+    undefined,
+    { id: "aud_" + digest(op), timestamp: at },
+  );
+  const cleanup = rows.filter((row) => !deferred.has(row)).map(vault);
   if (restoring) {
     for (const key of indexes) await kv.delete(KV.lifecycle, key);
-    await kv.set(KV.lifecycle, op, { input, fingerprint, cleanup: { id, rows: rows.map(vault) } });
-    await finishRestore(kv, op, input, fingerprint, id, rows.map(vault));
+    await kv.set(KV.lifecycle, op, { input, fingerprint, cleanup: { id, rows: cleanup } });
+    await finishRestore(kv, op, input, fingerprint, id, cleanup);
   } else {
     await kv.set(KV.lifecycle, id, { ...state, phase: "hidden" });
     await kv.set(KV.lifecycle, op, { input, fingerprint });
@@ -341,6 +423,11 @@ export function registerArchive(sdk: IIIClient, state: StateKV) {
   sdk.registerFunction("mem::archive", async (d: Input) => {
     if (
       !d ||
+      Object.keys(d).some(
+        (k) =>
+          !["id", "project", "action", "entityType", "sessionId", "requestId", "fingerprint"].includes(k),
+      ) ||
+      (d.fingerprint !== undefined && !valid(d.fingerprint)) ||
       !["session", "observation", "memory", "node", "edge"].includes(d.entityType) ||
       !["archive", "restore"].includes(d.action) ||
       !valid(d.id) ||
@@ -352,15 +439,15 @@ export function registerArchive(sdk: IIIClient, state: StateKV) {
       return { success: false, error: "invalid_archive_request" };
     }
     const sid = d.entityType === "session" ? d.id : d.entityType === "observation" ? d.sessionId! : "";
-    const locks = sid
-      ? ["obs:" + sid]
-      : d.entityType === "memory"
-        ? ["mem:remember", "mem:access:" + d.id]
-        : ["graph:persist"];
     try {
       return await lifecycle(() =>
         withKeyedLock("lifecycle:project:" + d.project, () =>
-          withKeyedLocks(locks, async () => transition(await pinGraphState(state), d, sid)),
+          lifecycleLocks(
+            sid ? [sid] : [],
+            d.entityType === "memory" ? d.id : undefined,
+            !sid && d.entityType !== "memory",
+            async () => transition(await pinGraphState(state), d, sid),
+          ),
         ),
       );
     } catch (err) {

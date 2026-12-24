@@ -1901,7 +1901,7 @@ export function registerApiTriggers(
     const authErr = checkAuth(req, secret);
     if (authErr) return authErr;
     const result = await sdk.trigger({ function_id: "mem::archive", payload: req.body ?? {} }) as {success:boolean};
-    return { status_code: result.success ? 200 : 409, body: result };
+    return { status_code: result.success ? 200 : String((result as {error?:string}).error).startsWith("invalid_") ? 400 : 409, body: result };
   });
   sdk.registerTrigger({
     type:"http",
@@ -1913,7 +1913,7 @@ export function registerApiTriggers(
     const authErr = checkAuth(req, secret);
     if (authErr) return authErr;
     const result = await sdk.trigger({ function_id: "mem::forget-plan", payload: req.body ?? {} }) as {success:boolean};
-    return { status_code: result.success ? 200 : 409, body: result };
+    return { status_code: result.success ? 200 : String((result as {error?:string}).error).startsWith("invalid_") ? 400 : 409, body: result };
   });
   sdk.registerTrigger({
     type:"http",
@@ -1958,7 +1958,8 @@ export function registerApiTriggers(
         function_id: "mem::forget",
         payload: { ...req.body, sessionId, observationIds, memoryId },
       });
-      return { status_code: (result as {success?:boolean})?.success === false && ("fingerprint" in req.body || "repairEmpty" in req.body) ? 409 : 200, body: result };
+      const refusal = result as {success?:boolean;error?:string};
+      return { status_code: refusal?.success === false ? refusal.error === "invalid_selector" ? 400 : 409 : 200, body: result };
     },
   );
   sdk.registerTrigger({

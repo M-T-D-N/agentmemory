@@ -31,6 +31,10 @@
       "description": "Endpoints under /agentmemory/actions"
     },
     {
+      "name": "archive",
+      "description": "Endpoints under /agentmemory/archive"
+    },
+    {
       "name": "audit",
       "description": "Endpoints under /agentmemory/audit"
     },
@@ -133,6 +137,10 @@
     {
       "name": "forget",
       "description": "Endpoints under /agentmemory/forget"
+    },
+    {
+      "name": "forget-plan",
+      "description": "Endpoints under /agentmemory/forget-plan"
     },
     {
       "name": "frontier",
@@ -730,6 +738,96 @@
           },
           "403": {
             "description": "Origin not allowed, or forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Content-Type must be application/json",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/agentmemory/archive": {
+      "post": {
+        "operationId": "postArchive",
+        "summary": "POST /agentmemory/archive",
+        "description": "POST /agentmemory/archive. Handled by the iii function `api::archive`, which calls `mem::archive`. Requires the bearer secret. The JSON body is forwarded to the function, so it may carry fields beyond the ones listed.",
+        "tags": [
+          "archive"
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "action": {},
+                  "entityType": {},
+                  "fingerprint": {},
+                  "id": {
+                    "type": "string"
+                  },
+                  "project": {
+                    "type": "string"
+                  },
+                  "requestId": {
+                    "type": "string"
+                  },
+                  "sessionId": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "JSON result. Its shape follows the function the endpoint calls."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Origin not allowed, or forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
             "content": {
               "application/json": {
                 "schema": {
@@ -3882,6 +3980,90 @@
           },
           "403": {
             "description": "Origin not allowed, or forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Content-Type must be application/json",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/agentmemory/forget-plan": {
+      "post": {
+        "operationId": "postForgetPlan",
+        "summary": "POST /agentmemory/forget-plan",
+        "description": "POST /agentmemory/forget-plan. Handled by the iii function `api::forget-plan`, which calls `mem::forget-plan`. Requires the bearer secret. The JSON body is forwarded to the function, so it may carry fields beyond the ones listed.",
+        "tags": [
+          "forget-plan"
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "JSON result. Its shape follows the function the endpoint calls."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Origin not allowed, or forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
             "content": {
               "application/json": {
                 "schema": {

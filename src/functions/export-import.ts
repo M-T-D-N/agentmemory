@@ -1,4 +1,5 @@
 import { pinGraphState } from "../state/graph-generation.js";
+import { allowsArchive, lifecycle } from "./lifecycle.js";
 import { persistGraphRecords, validateGraphRecords } from "../state/graph-ingestion.js";
 import { loadAgentScope, MAX_IMPORT_OBS_PER_SESSION } from "../config.js";
 import type { IIIClient } from "iii-sdk";
@@ -403,7 +404,7 @@ export function createImporter(
       strategy?: "merge" | "replace" | "skip";
       expectedEmbeddingProvider?: string;
       fileImport?: boolean;
-    }) => {
+    }) => lifecycle(async () => {
       if (data?.expectedEmbeddingProvider !== undefined && data.expectedEmbeddingProvider !== describeEmbeddingProvider()) {
         return { success: false, error: "embedding_provider_changed" };
       }
@@ -560,6 +561,7 @@ export function createImporter(
       if (snapshot?.checkOnly && strategy === "merge" && await conflictsWithRetained(kv, importData.observations)) {
         return { success: false, error: RETAINED_CONFLICT };
       }
+      if (!await allowsArchive(kv, importData)) return {success:false,error:"replay_blocked"};
       if (snapshot?.checkOnly) {
         for (const rows of Object.values(importData.observations)) {
           const planned = budgetImportedObservationSources(withOrigin(rows), [], strategy);
@@ -1023,6 +1025,6 @@ export function createImporter(
       // A restore still has stores to write, so a failed audit entry must not end it here.
       await (snapshot ? safeAudit : recordAudit)(kv, "import", "mem::import", [], { strategy, stats });
       return { success: true, strategy, ...stats };
-    }
+    })
   );
 }

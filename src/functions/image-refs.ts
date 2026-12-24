@@ -76,9 +76,24 @@ export async function restoreImageRef(
   });
 }
 
-export async function decrementImageRef(kv: StateKV, sdk: IIIClient, filePath: string, ownerId: string): Promise<void> {
+export async function decrementImageRef(
+  kv: StateKV, sdk: IIIClient, filePath: string, ownerId: string, releaseKey?: string,
+): Promise<void> {
   return withKeyedLock(`imgRef:${filePath}`, async () => {
     const current = await getImageRefCount(kv, filePath);
+    // A durable forget may resume after the count changed but before the reply arrived.
+    if (releaseKey) {
+      const progress = await kv.get<{ before: number; done?: boolean }>(KV.lifecycle, releaseKey);
+      if (progress?.done) return;
+      if (progress && progress.before > 1 && current === progress.before - 1) {
+        await kv.set(KV.lifecycle, releaseKey, { ...progress, done: true });
+        return;
+      }
+      if (progress && current !== progress.before && !(current === 0 && progress.before === 1)) {
+        throw Error("image_ref_conflict");
+      }
+      if (!progress) await kv.set(KV.lifecycle, releaseKey, { before: current });
+    }
     if (current <= 1) {
       await kv.delete(KV.imageEmbeddings, filePath);
       await kv.delete(KV.imageRefs, filePath);
@@ -97,6 +112,7 @@ export async function decrementImageRef(kv: StateKV, sdk: IIIClient, filePath: s
       if (left.length < owners.length) await kv.set(KV.imageEmbeddings, filePath, { ...row, owners: left });
       await kv.set(KV.imageRefs, filePath, current - 1);
     }
+    if (releaseKey) await kv.set(KV.lifecycle, releaseKey, { before: current, done: true });
   });
 }
 

@@ -31,6 +31,7 @@ export type McpToolDef = {
 };
 
 export const READ_ONLY_TOOLS = new Set([
+  "memory_forget_plan",
   "memory_recall",
   "memory_file_history",
   "memory_patterns",
@@ -57,6 +58,8 @@ export const READ_ONLY_TOOLS = new Set([
 ]);
 
 export const DESTRUCTIVE_TOOLS = new Set([
+  "memory_forget",
+  "memory_archive",
   "memory_action_update",
   "memory_compress_file",
   "memory_claude_bridge_sync",
@@ -138,6 +141,55 @@ export const CORE_TOOLS: McpToolDef[] = [
       },
       required: ["filePath"],
     },
+  },
+  {
+    name: "memory_archive",
+    description: "Archive an active record or restore its verified original using the returned fingerprint.",
+    inputSchema: {
+      type:"object", additionalProperties:false,
+      properties:{
+        entityType:{type:"string",enum:["memory","session","observation","node","edge"],description:"Record type."},
+        id:{type:"string",description:"Stable record ID."},
+        sessionId:{type:"string",description:"Required for observations."},
+        project:{type:"string",description:"Original project. Use global for unscoped records."},
+        action:{type:"string",enum:["archive","restore"],description:"Move into or out of the archive."},
+        requestId:{type:"string",description:"Unique operation ID. Reuse only for retries."},
+        fingerprint:{type:"string",description:"Archive version required for restore."}
+      },
+      required:["entityType","id","project","action","requestId"]
+    }
+  },
+  {
+    name: "memory_forget_plan",
+    description:"Preview counts and the exact version fingerprint for a deletion or an empty observation repair.",
+    inputSchema:{
+      type:"object", additionalProperties:false,
+      properties:{
+        memoryId:{type:"string",description:"Memory to remove."},
+        sessionId:{type:"string",description:"Session ID. Omitting observationIds selects the whole session."},
+        observationIds:{type:"array",items:{type:"string"},description:"Select these observations only."},
+        project:{type:"string",description:"Expected owner project."},
+        repairEmpty:{type:"boolean",description:"Repair a verified empty observation instead of deleting it."},
+        replacement:{type:"object",description:"Original address, capture key, title and narrative for repair."},
+      }
+    }
+  },
+  {
+    name: "memory_forget",
+    description:"Apply a reviewed deletion or repair using the exact preview fingerprint.",
+    inputSchema:{
+      type:"object", additionalProperties:false,
+      properties:{
+        memoryId:{type:"string",description:"Memory to remove."},
+        sessionId:{type:"string",description:"Session ID. Omitting observationIds selects the whole session."},
+        observationIds:{type:"array",items:{type:"string"},description:"Select these observations only."},
+        project:{type:"string",description:"Expected owner project."},
+        repairEmpty:{type:"boolean",description:"Repair a verified empty observation instead of deleting it."},
+        replacement:{type:"object",description:"Original address, capture key, title and narrative for repair."},
+        requestId:{type:"string",description:"Stable retry ID."},
+        fingerprint:{type:"string",description:"Exact value from memory_forget_plan."}
+      }, required:["requestId","fingerprint"]
+    }
   },
   {
     name: "memory_save",
@@ -1134,8 +1186,8 @@ export function getAllTools(mode?: "workspace"): McpToolDef[] {
 }
 
 // default switched from "core" (8 essential tools) to "all"
-// (full 54-tool surface). README and plugin manifests have always
-// advertised 54 tools "in proxy mode"; the old default left OpenCode /
+// (full 57-tool surface). README and plugin manifests have always
+// advertised 57 tools "in proxy mode"; the old default left OpenCode /
 // Claude Code users seeing 8 with no indication the other tools existed.
 // Users who want the lean essentials can still set AGENTMEMORY_TOOLS=core.
 export function getVisibleTools(): McpToolDef[] {

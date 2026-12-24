@@ -224,6 +224,18 @@ export function registerMcpEndpoints(
             };
           }
 
+          case "memory_forget_plan":
+          case "memory_forget":
+          case "memory_archive": {
+            const id = name === "memory_archive" ? "mem::archive" : name === "memory_forget_plan" ? "mem::forget-plan" : "mem::forget";
+            const result = proxyIsolated || (id === "mem::forget" && (!args.fingerprint || !args.requestId))
+              ? { success:false,error:proxyIsolated ? "isolated_scope" : "preview_required" }
+              : await sdk.trigger({function_id:id,payload:args}) as {success:boolean};
+            return {status_code:200,body:{
+              content:[{type:"text",text:JSON.stringify(result)}],
+              ...(!result.success ? {isError:true} : {})
+            }};
+          }
           case "memory_save": {
             if (typeof args.content !== "string" || !args.content.trim()) {
               return {

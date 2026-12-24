@@ -1,5 +1,7 @@
 import { TriggerAction, type IIIClient } from "iii-sdk";
 import { cancelForgottenCaptures, clearDeletedTurnPages, drainDeletedTurnPages, markCaptureEventDeleted } from "../capture/event-record.js";
+import { guardedForget, type ForgetInput } from "./guarded-forget.js";
+import { registerArchive } from "./archive.js";
 import type { Memory, Session } from "../types.js";
 import { KV, generateId, jaccardSimilarity } from "../state/schema.js";
 import { StateKV, collectAll } from "../state/kv.js";
@@ -255,7 +257,10 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
     },
   );
 
-  sdk.registerFunction("mem::forget",
+  registerArchive(sdk,kv);
+  sdk.registerFunction("mem::forget-plan", (input:ForgetInput) =>
+    guardedForget(sdk,kv,{...input,dryRun:true}, async () => { throw Error("preview only"); }));
+  sdk.registerFunction("mem::forget", (input:ForgetInput) => guardedForget(sdk,kv,input,
     async (data: {
       sessionId?: string;
       observationIds?: string[];
@@ -481,6 +486,6 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
         cleanupFailed: cleanupFailures.length,
         cleanupFailures: cleanupFailures.length > 0 ? cleanupFailures : undefined,
       };
-    },
+    }),
   );
 }

@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { hasCjk, segmentCjk } from "./cjk-segmenter.js";
 
 export const KV = {
+  lifecycle: "mem:lifecycle",
+  archiveRows: "mem:archive-rows",
   sessions: "mem:sessions",
   turnText: (session: string, id: string) =>
     "mem:turn-text:" + createHash("sha256").update(JSON.stringify([session, id])).digest("hex"),

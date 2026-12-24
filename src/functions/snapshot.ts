@@ -23,6 +23,7 @@ import { collectAll, observeSlotChanges } from "../state/kv.js";
 import type { SearchIndexRevision } from "../state/search-index.js";
 import { addSessionToProjectIndex } from "../state/session-index.js";
 import { withKeyedLock, withKeyedLocks, withReentrantKeyedLock } from "../state/keyed-mutex.js";
+import { allowsArchive, lifecycle } from "./lifecycle.js";
 import { isManagedImagePath } from "../utils/image-store.js";
 import { recordAudit, safeAudit } from "./audit.js";
 import { conflictsWithRetained, readTurnText, restoreObservation, RETAINED_CONFLICT, validateTurnTextData, validTurnText, TURN_TEXT_LIMIT, type TurnTextLoader } from "./observation-source.js";
@@ -530,6 +531,7 @@ export function registerSnapshotFunction(
       const archive = await readArchive(commitHash);
       const invalid = await validateTurnTextData(archive.observations, archive.turnTextData, archive.loadTurnText);
       if (invalid) return { success: false, error: invalid };
+      if (!await allowsArchive(kv,archive)) return {success:false,error:"replay_blocked"};
       const refusal = replaceRefusal(archive);
       if (refusal) return { success: false, error: `${refusal} Nothing was changed.` };
       const counts = archiveCounts(archive);
@@ -592,11 +594,13 @@ export function registerSnapshotFunction(
 
       restoring = true;
       try {
+        return await lifecycle(async () => {
         if (mode === "replace") return await replaceWithSnapshot(data.commitHash, data.force === true);
         const kv = await pinGraphState(state);
         const archive = await readArchive(data.commitHash);
         const invalid = await validateTurnTextData(archive.observations, archive.turnTextData, archive.loadTurnText);
         if (invalid) return { success: false, error: invalid };
+        if (!await allowsArchive(kv,archive)) return {success:false,error:"replay_blocked"};
         validateGraphRecords(archive.graphNodes ?? [], archive.graphEdges ?? []);
         const memoryIds = new Set<string>();
         const observationSessions = new Map<string, string>();
@@ -709,6 +713,7 @@ export function registerSnapshotFunction(
           mode: "merge" as const,
           note: "Records made after the snapshot were kept, and only sessions, observations, memories, access logs and the graph were restored. Use mode \"replace\" to return the whole store to the snapshot.",
         };
+        });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         logger.error("Snapshot restore failed", { error: msg });

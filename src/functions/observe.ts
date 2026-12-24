@@ -9,6 +9,7 @@ import { addSessionToProjectIndex } from "../state/session-index.js";
 import { indexObservationSession } from "../state/obs-index.js";
 import { scrubRecord } from "./privacy.js";
 import { DedupMap, recordDedupSkip } from "./dedup.js";
+import { blocked } from "./lifecycle.js";
 import { afterKeyedLock, withKeyedLock } from "../state/keyed-mutex.js";
 import { codexTurnsEnabled, MAX_IMPORT_OBS_PER_SESSION, getAgentId, getEnvVar, getFinalizeIdleMs, isAutoCompressEnabled } from "../config.js";
 import { buildSyntheticCompression } from "./compress-synthetic.js";
@@ -331,6 +332,9 @@ export function registerObserveFunction(
         // A forget can win the lock while the inbox worker is waiting for observe.
         if (durable && payload.captureAcceptedAt && await wasForgotten(kv, payload.sessionId, payload.captureAcceptedAt)) {
           return { success: false, code: "session_forgotten" };
+        }
+        if (await blocked(kv,payload.sessionId,obsId,payload.captureKey)) {
+          return {success:false,error:"replay_blocked"};
         }
         // In isolated mode, even a replay can update the index or consume a live prompt.
         const owner = isolated ? await kv.get<Session>(KV.sessions, payload.sessionId) : undefined;

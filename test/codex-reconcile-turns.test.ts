@@ -233,3 +233,23 @@ it("uses only filtered text in guarded recovery", async () => {
   expect(JSON.stringify(seen)).toContain("Use [REDACTED_SECRET]");
   expect(JSON.stringify(seen)).not.toContain("canary");
 });
+
+it("uses stored deletion decisions in the in-process recovery guard", async () => {
+  const { registerRememberFunction }=await import("../src/functions/remember.js");
+  vi.stubEnv("AGENTMEMORY_REPLAY_GUARD","true");
+  const sdk=mockSdk({looseTrigger:true}),kv=mockKV();
+  registerObserveFunction(sdk as never,kv as never,undefined,5000);
+  registerCaptureFunctions(sdk as never,kv as never,{durableAfterMs:0});
+  registerRememberFunction(sdk as never,kv as never);
+  const o={...options(),dryRun:false};
+  writeFileSync(o.path,line("session_meta",{id:"s"})+user("a")+user("b"));
+  const first=await sdk.trigger("mem::capture",{payload:{sessionId:"s",project:"p",hookType:"prompt_submit",
+    timestamp:time,data:{turn_id:"a",prompt:"same question"}}}) as { observationId: string };
+  await sdk.trigger("mem::forget",{sessionId:"s",observationIds:[first.observationId]});
+  const { recoveryService }=await import("../src/cli/import-conversations.js");
+  const saved:number[]=[];
+  expect(await reconcileTurns(o,recoveryService(kv as never,async (id,data)=>sdk.trigger(id,data),
+    async c=>{saved.push(c.index)}))).toMatchObject({confirmed:1,excluded:1});
+  expect(saved).toEqual([1,2]);
+  expect(await kv.list(KV.observations("s"))).toHaveLength(1);
+});

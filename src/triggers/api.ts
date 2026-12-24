@@ -1897,12 +1897,42 @@ export function registerApiTriggers(
     config: { api_path: "/agentmemory/remember", http_method: "POST" },
   });
 
+  sdk.registerFunction("api::archive", async (req: HttpRequest<Record<string, unknown>>): Promise<Response> => {
+    const authErr = checkAuth(req, secret);
+    if (authErr) return authErr;
+    const result = await sdk.trigger({ function_id: "mem::archive", payload: req.body ?? {} }) as {success:boolean};
+    return { status_code: result.success ? 200 : 409, body: result };
+  });
+  sdk.registerTrigger({
+    type:"http",
+    function_id:"api::archive",
+    config:{ api_path:"/agentmemory/archive", http_method:"POST" },
+  });
+
+  sdk.registerFunction("api::forget-plan", async (req: HttpRequest<Record<string, unknown>>): Promise<Response> => {
+    const authErr = checkAuth(req, secret);
+    if (authErr) return authErr;
+    const result = await sdk.trigger({ function_id: "mem::forget-plan", payload: req.body ?? {} }) as {success:boolean};
+    return { status_code: result.success ? 200 : 409, body: result };
+  });
+  sdk.registerTrigger({
+    type:"http",
+    function_id:"api::forget-plan",
+    config:{ api_path:"/agentmemory/forget-plan", http_method:"POST" },
+  });
+
   sdk.registerFunction("api::forget", 
     async (
       req: HttpRequest<{
         sessionId?: string;
         observationIds?: string[];
         memoryId?: string;
+        project?: string;
+        requestId?: string;
+        fingerprint?: string;
+        dryRun?: boolean;
+        repairEmpty?: boolean;
+        replacement?: import("../types.js").CompressedObservation;
       }>,
     ): Promise<Response> => {
       const authErr = checkAuth(req, secret);
@@ -1926,9 +1956,9 @@ export function registerApiTriggers(
       }
       const result = await sdk.trigger({
         function_id: "mem::forget",
-        payload: { sessionId, observationIds, memoryId },
+        payload: { ...req.body, sessionId, observationIds, memoryId },
       });
-      return { status_code: 200, body: result };
+      return { status_code: (result as {success?:boolean})?.success === false && ("fingerprint" in req.body || "repairEmpty" in req.body) ? 409 : 200, body: result };
     },
   );
   sdk.registerTrigger({

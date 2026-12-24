@@ -52,6 +52,7 @@ function fixture(options: { rejectPointRead?: boolean } = {}) {
       calls.push(structuredClone(call));
       if (!call.function_id.startsWith("state::")) return null;
       const scope = call.payload.scope!;
+      if (!data.has(scope) && call.function_id === "state::get") return null;
       if (!data.has(scope)) data.set(scope, new Map());
       const entries = data.get(scope)!;
       const key = call.payload.key!;

@@ -1218,3 +1218,13 @@ export interface StateScope {
 }
 
 export type StateScopeKey = keyof StateScope;
+
+export interface ArchiveManifest {
+  project: string;
+  generation: string | null;
+  fingerprint: string;
+  op: string;
+  input: string;
+  phase: "moving" | "hidden" | "restoring";
+  rows: Array<{ scope:string; id:string; hash:string; mask?: unknown }>;
+}

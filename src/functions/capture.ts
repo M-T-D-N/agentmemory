@@ -5,6 +5,7 @@ import type { IIIClient } from "iii-sdk";
 import type { CompressedObservation, HookPayload, Session } from "../types.js";
 import { KV, generateId } from "../state/schema.js";
 import type { StateKV } from "../state/kv.js";
+import { blocked } from "./lifecycle.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { codexTurnsEnabled, getEnvVar, getStateBackend } from "../config.js";
 import { logger } from "../logger.js";
@@ -457,6 +458,9 @@ export function registerCaptureFunctions(
       });
     }
     return withKeyedLock(`capture:${key}`, async () => {
+      if (await blocked(kv,payload.sessionId,turn ? "obs_turn_"+key.slice(4) : undefined,key)) {
+        return {status:"rejected",eventId,error:"replay_blocked",retryable:false};
+      }
       let storedObservationId: string | undefined;
       if (clientEventId) {
         const done = await kv.get<CompletedEvent>(eventScope(key), key);
@@ -524,6 +528,7 @@ export function registerCaptureFunctions(
     return withKeyedLock(`capture:${key}`, async () => {
       const rec = await queuedRecord(key);
       if (!rec || await cancelIfForgotten(rec)) return "gone";
+      if (await blocked(kv,rec.payload.sessionId,rec.observationId,key)) return "waiting";
       if (rec.recovery && guardedRecovery.getStore() !== key) return "waiting";
       if (rec.payload?.codexTurn && !codexTurnsEnabled()) return "waiting";
       if (rec.status === "dead" && !force) return "waiting";

@@ -66,6 +66,26 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice) {
     }
   }
 
+  async function pinQueue() {
+    const kv = await pinGraphState(state);
+    const key = "yield:" + ((await getGraphGeneration(kv)) ?? "legacy");
+    return { kv, key };
+  }
+
+  async function raceDeadline<T>(work: Promise<T>, deadline?: number): Promise<T | undefined> {
+    if (deadline === undefined) return work;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const limit = new Promise<undefined>(resolve => {
+      timer = setTimeout(() => resolve(undefined), Math.max(0, deadline - Date.now()));
+    });
+    try {
+      // The race keeps a rejection handler on the read even after expiry.
+      return await Promise.race([work, limit]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function dispatch(
     request?: Entry, initial?: (kv: StateKV) => Promise<GraphExtractResult>,
     { deadline }: { deadline?: number } = {},
@@ -73,11 +93,10 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice) {
     const expired = () => deadline !== undefined && Date.now() >= deadline;
     const timedOut = () => ({ ...empty(), queued: true });
     if (expired()) return timedOut();
-    const kv = await pinGraphState(state);
-    const key = "yield:" + ((await getGraphGeneration(kv)) ?? "legacy");
-    if (expired()) return timedOut();
+    const pinned = await raceDeadline(pinQueue(), deadline);
+    if (!pinned || expired()) return timedOut();
     const id = request?.sessionId;
-    const concurrent = [...flights].filter(f => f.key === key);
+    const concurrent = [...flights].filter(f => f.key === pinned.key);
     const running = concurrent.find(f => f.granted && (!id || f.granted === id));
     if (running && request) running.recheck = true;
     // A pending build can time out without acquiring the lock. A session
@@ -99,14 +118,26 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice) {
     if (active) return wait(active.promise);
 
     const flight: Flight = {
-      id, key, deadline,
+      id, key: pinned.key, deadline,
       promise: wait(withKeyedLock("graph:yield", async () => {
-        // Only acquisition is timed here. Once granted, the provider owns
-        // its bounded one-batch grace period.
-        clearTimeout(timeout);
         if (cancelled || expired()) return timedOut();
-        const shared = concurrent.find(f => f.granted && (!id || f.granted === id));
-        if (shared) return shared.promise;
+        // Reset publishes independently of graph:yield. Only the generation
+        // at grant time may receive this session's queued work and coverage.
+        const current = await raceDeadline(pinQueue(), deadline);
+        clearTimeout(timeout);
+        if (!current || cancelled || expired()) return timedOut();
+        const { kv, key } = current;
+        flight.key = key;
+        const matches = (f: Flight) => f !== flight && f.key === key && f.granted && (!id || f.granted === id);
+        const shared = [...flights].find(matches);
+        if (shared) {
+          if (request) shared.recheck = true;
+          return shared.promise;
+        }
+        // Simultaneous named and timer wakes can share a completed grant,
+        // but only if it ran against this same generation.
+        const completed = concurrent.find(matches);
+        if (completed) return completed.promise;
 
         const unsaved = pending.get(key);
         if (unsaved) {
@@ -165,7 +196,7 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice) {
             timer = undefined;
           }
         }
-        return result;
+        return flight.recheck ? { ...result, queued: true, recheck: true } : result;
       })).finally(() => flights.delete(flight)),
     };
     flights.add(flight);

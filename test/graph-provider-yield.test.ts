@@ -1,5 +1,6 @@
 import { graphResumeQueue } from "../src/functions/graph-resume.js";
 import { llmCallerDeadline } from "../src/providers/_fetch.js";
+import { pinGraphState } from "../src/state/graph-generation.js";
 import { foregroundDeferred } from "../src/providers/graph-yield.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createGraphIndexState } from "./helpers/graph-index-state.js";
@@ -121,6 +122,80 @@ it.each(["reset", "new observation"])("PR6-FIX-3 extracts a second stop after %s
 const waiting = (sessionId: string) => ({ sessionId, batchSize: 1 });
 const completed = { success: true, nodesAdded: 0, edgesAdded: 0, llm: true, batches: 1, failedBatches: 0, remaining: 0 };
 const queueKey = "yield:legacy";
+
+it("PR6-R3-1 pins a waiting stop to the active generation when its grant starts", async () => {
+  const entered = gate(), finish = gate();
+  const fn = vi.fn().mockImplementationOnce(async () => {
+    entered.release();
+    await finish.ready;
+    return answer;
+  }).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  const retired = await pinGraphState(f.kv);
+  await f.add("a", "one");
+  await f.add("b", "two");
+  const first = f.run("a");
+  await entered.ready;
+  const second = f.run("b");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(fn).toHaveBeenCalledOnce();
+  await f.handlers.get("mem::graph-reset")!({});
+  finish.release();
+  await Promise.all([first, second]);
+  expect((await f.coverage("b"))?.observations.two?.llm).toBe(true);
+  expect(await retired.get(KV.graphCoverage, "b")).toBeNull();
+});
+
+it.each([1, 2])("PR6-R3-2 times out generation read %i and ignores its late rejection", async stalledRead => {
+  const { kv, intercept } = createGraphIndexState();
+  const finish = gate();
+  let reads = 0;
+  intercept(async (op, p) => {
+    if (op === "state::get" && p.scope === KV.graphControl && p.key === "generation" && ++reads === stalledRead) {
+      await finish.ready;
+      throw Error("late generation read");
+    }
+  });
+  const run = vi.fn().mockResolvedValue(completed);
+  const q = graphResumeQueue(kv, true, run);
+  stops.push(q.stop);
+  let settled = false;
+  const attempt = q.dispatch(waiting("s"), undefined, { deadline: Date.now() + 50 })
+    .then(result => { settled = true; return result; }, () => undefined);
+  await vi.advanceTimersByTimeAsync(51);
+  const onTime = settled;
+  finish.release();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(onTime).toBe(true);
+  expect(await attempt).toMatchObject({ queued: true });
+  expect(run).not.toHaveBeenCalled();
+  await q.dispatch(waiting("s"));
+  expect(run).toHaveBeenCalledOnce();
+});
+
+it("PR6-R3-3 reports a recheck to the joining stop and the build without draining it inline", async () => {
+  const entered = gate(), finish = gate();
+  const fn = vi.fn().mockImplementationOnce(async () => {
+    entered.release();
+    await finish.ready;
+    return answer;
+  }).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("s", "first");
+  const build = f.handlers.get("mem::graph-build")!({});
+  await entered.ready;
+  await f.add("s", "second");
+  const stop = f.run("s");
+  await vi.advanceTimersByTimeAsync(0);
+  finish.release();
+  const [result, joined] = await Promise.all([build, stop]);
+  expect.soft(joined.queued).toBe(true);
+  expect(result).toMatchObject({ batches: 1, queued: true, truncated: true, remainingSessions: 1, llm: false });
+  expect(result.cursor).toBeUndefined();
+  expect(fn).toHaveBeenCalledOnce();
+  await vi.advanceTimersByTimeAsync(10);
+  expect((await f.coverage("s"))?.observations.second?.llm).toBe(true);
+});
 
 it.each(["initial", "queued"])("PR6-FIX-4 rotates a read failure (%s) behind healthy work", async kind => {
   const { kv } = createGraphIndexState();

@@ -214,6 +214,8 @@ describe("Worker Compose project", () => {
   it("forwards every provider selector and gate wherever provider keys are forwarded", () => {
     const selectors = {
       AGENTMEMORY_LLM_PROVIDER: "anthropic",
+      AGENTMEMORY_GRAPH_PROVIDER: "openai",
+      AGENTMEMORY_GRAPH_YIELD: "true",
       EMBEDDING_PROVIDER: "openai",
       AGENTMEMORY_ALLOW_AGENT_SDK: "true",
       AGENTMEMORY_INJECT_CONTEXT: "true",
@@ -235,7 +237,7 @@ describe("Worker Compose project", () => {
     };
     for (const [file, environment] of Object.entries(files)) {
       for (const key of Object.keys(selectors)) {
-        expect(environment[key], `${file} forwards ${key}`).toBe("${" + key + ":-}");
+        expect.soft(environment[key], `${file} forwards ${key}`).toBe("${" + key + ":-}");
       }
     }
   });

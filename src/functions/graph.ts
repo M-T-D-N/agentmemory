@@ -779,6 +779,7 @@ interface GraphBatchResult {
 export interface GraphExtractResult {
   retryAt?: number;
   queued?: boolean;
+  recheck?: boolean;
   deferred?: boolean;
   success: boolean;
   error?: string;
@@ -1047,12 +1048,12 @@ export function registerGraphFunction(
           // this grant on the oldest runnable waiter, then revisit the cursor.
           // A cooling session stays on the durable queue. It cannot hold up
           // independent sessions that the build has not visited yet.
-          if (result.queued && result.retryAt) {
+          if (result.queued && !result.recheck && result.retryAt) {
             firstSkippedQueued ??= next;
             queuedSessions++;
             continue;
           }
-          const servingQueue = result.queued;
+          const servingQueue = result.queued && !result.recheck;
           if (servingQueue) result = await queue.dispatch(undefined, undefined, { deadline });
           total.batches += result.batches;
           total.nodes += result.nodesAdded;

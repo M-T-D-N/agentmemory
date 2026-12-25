@@ -6,13 +6,20 @@ export function withGraphYield<T>(call: () => Promise<T>): Promise<T> {
   return cooperative.run(true, call);
 }
 export function foregroundDeferred(value: unknown): boolean {
-  if (!value || typeof value !== "object") return false;
-  const detail = "error" in value ? value.error : null;
-  return (
-    ("code" in value && value.code === "foreground_deferred") ||
-    !!(detail && typeof detail === "object" && "code" in detail && detail.code === "foreground_deferred")
-  );
+  const seen = new Set<object>();
+  function visit(item: unknown, depth: number): boolean {
+    if (!item || typeof item !== "object" || depth > 6 || seen.has(item)) return false;
+    seen.add(item);
+    return (
+      ("code" in item && item.code === "foreground_deferred") ||
+      ("error" in item && visit(item.error, depth + 1)) ||
+      ("cause" in item && visit(item.cause, depth + 1)) ||
+      ("body" in item && visit(item.body, depth + 1))
+    );
+  }
+  return visit(value, 0);
 }
+
 export function yielded(value: unknown): boolean {
   return !!cooperative.getStore() && foregroundDeferred(value);
 }
@@ -20,7 +27,11 @@ export function yielded(value: unknown): boolean {
 // Check the provider's structured error before transport retry or conversion
 // to text. A model message mentioning the code is ordinary model output.
 export async function checkGraphResponse(response: Response): Promise<Response> {
-  if (!cooperative.getStore() || response.ok || !response.headers.get("content-type")?.includes("json"))
+  if (
+    !cooperative.getStore() ||
+    response.ok ||
+    !response.headers.get("content-type")?.toLowerCase().includes("json")
+  )
     return response;
   const value: unknown = await response
     .clone()

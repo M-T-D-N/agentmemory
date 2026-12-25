@@ -1,3 +1,5 @@
+import { graphResumeQueue } from "../src/functions/graph-resume.js";
+import { foregroundDeferred } from "../src/providers/graph-yield.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createGraphIndexState } from "./helpers/graph-index-state.js";
 import { KV } from "../src/state/schema.js";
@@ -263,4 +265,232 @@ it("resumes a durable queue after a failed checkpoint without republishing cover
   error.mockRestore();
   await f.resume();
   expect(fn).toHaveBeenCalledTimes(2);
+});
+
+it("paces real failures and lets a healthy waiter proceed first", async () => {
+  const fn = vi
+    .fn()
+    .mockRejectedValueOnce(deferred)
+    .mockRejectedValueOnce(Error("network"))
+    .mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("s", "a", "b");
+  await f.run("s");
+  await f.resume();
+  await vi.advanceTimersByTimeAsync(100);
+  expect(fn).toHaveBeenCalledTimes(2);
+  expect((await f.coverage("s"))?.observations.a?.failures).toBe(1);
+  await f.add("next", "c");
+  await f.run("next");
+  await vi.advanceTimersByTimeAsync(10);
+  expect((await f.coverage("next"))?.observations.c?.llm).toBe(true);
+  expect(fn).toHaveBeenCalledTimes(3);
+  await vi.advanceTimersByTimeAsync(5100);
+  expect((await f.coverage("s"))?.observations.a?.llm).toBe(true);
+});
+
+it("keeps zero-progress storage failures across restart without spinning", async () => {
+  const { kv } = createGraphIndexState();
+  const ok = {
+    success: true,
+    batches: 0,
+    failedBatches: 0,
+    remaining: 1,
+    llm: false,
+    nodesAdded: 0,
+    edgesAdded: 0,
+  };
+  const run = vi
+    .fn()
+    .mockResolvedValueOnce({ ...ok, deferred: true })
+    .mockResolvedValueOnce({ ...ok, success: false, error: "temporary" })
+    .mockResolvedValue({ ...ok, remaining: 0 });
+  const q = graphResumeQueue(kv, true, run);
+  await q.dispatch({ sessionId: "s", batchSize: 1 });
+  await q.dispatch();
+  q.stop();
+  const restarted = graphResumeQueue(kv, true, run);
+  stops.push(restarted.stop);
+  await vi.advanceTimersByTimeAsync(200);
+  expect(run).toHaveBeenCalledTimes(2);
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(run).toHaveBeenCalledTimes(3);
+});
+
+it("keeps a refused last batch until the circuit opens for requests again", async () => {
+  const fn = vi
+    .fn()
+    .mockRejectedValueOnce(deferred)
+    .mockRejectedValueOnce(Error("circuit_breaker_open"))
+    .mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("s", "a");
+  await f.run("s");
+  await f.resume();
+  await vi.advanceTimersByTimeAsync(5100);
+  expect((await f.coverage("s"))?.observations.a?.llm).toBe(true);
+});
+
+it.each([true, false])(
+  "shares the head grant between named and generic wakes (named first %s)",
+  async (named) => {
+    const fn = vi.fn().mockRejectedValueOnce(deferred).mockResolvedValue(answer);
+    const f = await setup(provider(fn));
+    await f.add("s", "a", "b");
+    await f.run("s");
+    const direct = () => f.run("s");
+    const pair = named ? [direct(), f.resume()] : [f.resume(), direct()];
+    const [one, two] = await Promise.all(pair);
+    expect(fn).toHaveBeenCalledTimes(2);
+    expect(two).toEqual(one);
+    expect((await f.coverage("s"))?.observations.b).toBeUndefined();
+  },
+);
+
+it("build makes progress when the oldest waiter sorts after its first session", async () => {
+  const fn = vi.fn().mockRejectedValueOnce(deferred).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("z", "z1", "z2");
+  await f.add("a", "a1");
+  await f.run("z");
+  const build = f.handlers.get("mem::graph-build")!;
+  const first = await build({});
+  expect(first.batches).toBeGreaterThan(0);
+  expect(fn.mock.calls[1]?.[1]).toContain("recordz1");
+  if (first.truncated) await build({ cursor: first.cursor });
+  expect((await f.coverage("z"))?.observations.z2?.llm).toBe(true);
+  expect((await f.coverage("a"))?.observations.a1?.llm).toBe(true);
+  expect(fn).toHaveBeenCalledTimes(4);
+});
+
+it.each([{ cause: deferred }, { body: { error: deferred } }])(
+  "recognizes a wrapped provider refusal %j",
+  async (error) => {
+    const f = await setup(provider(vi.fn().mockRejectedValue(error)));
+    await f.add("s", "a");
+    expect(await f.run("s")).toMatchObject({ deferred: true, failedBatches: 0 });
+    expect(await f.coverage("s")).toBeNull();
+  },
+);
+it("bounds traversal and ignores cycles, text and arbitrary model output", () => {
+  const cycle: any = { body: { error: deferred } };
+  cycle.cause = cycle;
+  expect(foregroundDeferred(cycle)).toBe(true);
+  delete cycle.body;
+  expect(foregroundDeferred(cycle)).toBe(false);
+  let deep: unknown = deferred;
+  for (let i = 0; i < 20; i++) deep = { cause: deep };
+  expect(foregroundDeferred(deep)).toBe(false);
+  expect(foregroundDeferred({ message: deferred.code, content: deferred })).toBe(false);
+});
+it("recognizes mixed-case JSON on HTTP errors", async () => {
+  vi.stubEnv("OPENAI_API_KEY", "local-fixture-test-only-123456789");
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      Response.json(
+        { error: deferred },
+        {
+          status: 409,
+          headers: { "content-type": "APPLICATION/JSON; charset=UTF-8" },
+        },
+      ),
+    ),
+  );
+  const f = await setup(providers.createProvider({ provider: "openai", model: "fake", maxTokens: 100 }));
+  await f.add("s", "a");
+  expect((await f.run("s")).deferred).toBe(true);
+});
+
+it.each(["openai", "agent-sdk"])(
+  "graph route leaves the primary %s notice available exactly once",
+  async (route) => {
+    vi.resetModules();
+    vi.stubEnv("AGENTMEMORY_GRAPH_PROVIDER", route);
+    vi.stubEnv("AGENTMEMORY_LLM_PROVIDER", route);
+    vi.stubEnv("AGENTMEMORY_ALLOW_AGENT_SDK", "true");
+    vi.stubEnv("AGENTMEMORY_SUPPRESS_COST_WARNING", "0");
+    vi.stubEnv("OPENAI_MODEL", "gpt-4o");
+    vi.stubEnv("OPENAI_API_KEY", "local-fixture-test-only-123456789");
+    const { graphProviderConfig, loadConfig } = await import("../src/config.js");
+    const notice = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      expect(graphProviderConfig()?.provider).toBe(route);
+      expect(notice).not.toHaveBeenCalled();
+      loadConfig();
+      loadConfig();
+      expect(
+        notice.mock.calls.filter(([line]) => /premium tier|agent-sdk fallback/.test(String(line))),
+      ).toHaveLength(1);
+    } finally {
+      notice.mockRestore();
+    }
+  },
+);
+
+it("does not initialize or call a dedicated provider with extraction off", async () => {
+  vi.stubEnv("GRAPH_EXTRACTION_ENABLED", "false");
+  vi.stubEnv("AGENTMEMORY_GRAPH_PROVIDER", "openai");
+  vi.stubEnv("OPENAI_API_KEY", "local-fixture-test-only-123456789");
+  const base = provider(),
+    make = vi.fn(() => provider());
+  const f = await setup(select(base, make));
+  await f.add("s", "a");
+  await f.run("s");
+  expect(make).not.toHaveBeenCalled();
+  expect(base.compress).not.toHaveBeenCalled();
+});
+
+it("a different session stopping wakes the oldest waiter within 10ms", async () => {
+  const fn = vi.fn().mockRejectedValueOnce(deferred).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("S1", "a");
+  await f.add("S2", "b");
+  await f.run("S1");
+  registerEventTriggers(f.sdk as never, f.kv);
+  f.handlers.set("mem::summarize", async () => ({ unchanged: false }));
+  await f.handlers.get("event::session::stopped")!({ sessionId: "S2", skipConsolidation: true });
+  await vi.advanceTimersByTimeAsync(10);
+  expect(fn.mock.calls[1]?.[1]).toContain("recorda");
+  await vi.advanceTimersByTimeAsync(10);
+  expect((await f.coverage("S2"))?.observations.b?.llm).toBe(true);
+});
+
+it("holds the third failure for one hour and lets a build visit fresh sessions", async () => {
+  const fn = vi
+    .fn()
+    .mockRejectedValueOnce(deferred)
+    .mockRejectedValueOnce(Error("network"))
+    .mockRejectedValueOnce(Error("network"))
+    .mockRejectedValueOnce(Error("network"))
+    .mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("a", "first");
+  await f.run("a");
+  await f.resume();
+  await vi.advanceTimersByTimeAsync(10000);
+  expect((await f.coverage("a"))?.observations.first?.failures).toBe(3);
+  await vi.advanceTimersByTimeAsync(5000);
+  await f.add("b", "second");
+  await f.handlers.get("mem::graph-build")!({});
+  expect((await f.coverage("b"))?.observations.second?.llm).toBe(true);
+  await vi.advanceTimersByTimeAsync(GRAPH_LLM_RETRY_MS - 5001);
+  expect(fn).toHaveBeenCalledTimes(5);
+  await vi.advanceTimersByTimeAsync(1);
+  expect((await f.coverage("a"))?.observations.first?.llm).toBe(true);
+});
+
+it("keeps a build cursor before a different waiter that yields again", async () => {
+  const f = await setup(provider(vi.fn().mockRejectedValue(deferred)));
+  await f.add("z", "last");
+  await f.add("a", "first");
+  await f.run("z");
+  expect(await f.handlers.get("mem::graph-build")!({})).toMatchObject({
+    deferred: true,
+    batches: 0,
+    truncated: true,
+    remainingSessions: 2,
+  });
+  expect(await f.coverage("z")).toBeNull();
+  expect(await f.coverage("a")).toBeNull();
 });

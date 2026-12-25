@@ -777,6 +777,7 @@ interface GraphBatchResult {
 }
 
 export interface GraphExtractResult {
+  retryAt?: number;
   queued?: boolean;
   deferred?: boolean;
   success: boolean;
@@ -969,13 +970,15 @@ export function registerGraphFunction(
       extracting.add(sessionId);
       try {
         const kv = pinned ?? await pinGraphState(state);
-        const { known, pending, fresh } = await graphWork(kv, sessionId, llmPassEnabled());
+        const { known, pending, fresh, retryAt } = await graphWork(kv, sessionId, llmPassEnabled());
+        const backoff = options.single && retryAt ? { retryAt } : {};
         if (pending.length === 0) {
-          return { success: true, nodesAdded: 0, edgesAdded: 0, llm: llmPassEnabled(), batches: 0, failedBatches: 0, remaining: 0 };
+          return { ...backoff, success: true, nodesAdded: 0, edgesAdded: 0, llm: llmPassEnabled(), batches: 0, failedBatches: 0, remaining: 0 };
         }
-        return await extractAll(kv, pending, { ...options, fresh }, (batch, outcome) =>
+        const result = await extractAll(kv, pending, { ...options, fresh }, (batch, outcome) =>
           markGraphCoverage(kv, sessionId, known, batch, outcome),
         );
+        return { ...result, ...backoff };
       } finally {
         extracting.delete(sessionId);
       }
@@ -1035,9 +1038,16 @@ export function registerGraphFunction(
             total.busySessions++;
             continue;
           }
-          const result = await extractSession(sessionId, {
+          let result = await extractSession(sessionId, {
             batchSize: data?.batchSize, deadline, mayStopFirst: next > first,
           });
+          // A queued request made no progress on this sorted session. Spend
+          // this grant on the oldest runnable waiter, then revisit the cursor.
+          // A cooling session stays on the durable queue. It cannot hold up
+          // independent sessions that the build has not visited yet.
+          if (result.queued && result.retryAt) continue;
+          const servingQueue = result.queued;
+          if (servingQueue) result = await queue.dispatch();
           total.batches += result.batches;
           total.nodes += result.nodesAdded;
           total.edges += result.edgesAdded;
@@ -1050,7 +1060,11 @@ export function registerGraphFunction(
           }
           // Anything but a provider failure means that the store is in trouble.
           if (!result.success && result.error !== result.llmFailed) error = result.error;
-          if (error !== undefined || result.remaining > 0) break;
+          if (error !== undefined) break;
+          if (servingQueue) {
+            if (Date.now() >= deadline || result.failedBatches || !result.success) break;
+            next--;
+          } else if (result.remaining > 0) break;
         }
         const truncated = next < sessions.length;
         const summary = {

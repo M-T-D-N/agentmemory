@@ -5,8 +5,10 @@ import { withKeyedLock } from "../state/keyed-mutex.js";
 import { logger } from "../logger.js";
 import type { GraphExtractResult } from "./graph.js";
 
-type Entry = { sessionId: string; batchSize: number };
+type Entry = { sessionId: string; batchSize: number; notBefore?: number };
 type Slice = (kv: StateKV, entry: Entry, single: boolean) => Promise<GraphExtractResult>;
+type Flight = { promise: Promise<GraphExtractResult>; granted?: string };
+const RETRY_MS = 5000;
 const empty = (): GraphExtractResult => ({
   success: true,
   nodesAdded: 0,
@@ -17,21 +19,23 @@ const empty = (): GraphExtractResult => ({
   llm: false,
 });
 
-// The durable FIFO holds session addresses, never prompts. Coverage is the
-// checkpoint. A crash after publishing coverage but before moving the head
-// therefore re-reads only unfinished observations.
+// Coverage is the checkpoint. The queue only needs the session address,
+// batch size and the earliest time a failed request may run again.
 export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice) {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let wakeAt = 0;
   let stopped = false;
-  const flights = new Map<string | undefined, Promise<GraphExtractResult>>();
+  const flights = new Map<string | undefined, Flight>();
 
   function schedule(ms: number) {
-    if (!enabled || stopped) return;
+    if (!enabled || stopped || (timer && wakeAt <= Date.now() + ms)) return;
     clearTimeout(timer);
+    wakeAt = Date.now() + ms;
     timer = setTimeout(() => {
+      timer = undefined;
       void dispatch().catch(() => {
         logger.warn("Graph resume unavailable. Retrying the stored queue.");
-        schedule(5000);
+        schedule(RETRY_MS);
       });
     }, ms);
     timer.unref();
@@ -40,49 +44,70 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice) {
   function dispatch(request?: Entry, initial?: (kv: StateKV) => Promise<GraphExtractResult>) {
     const id = request?.sessionId;
     const active = flights.get(id);
-    if (active) return active;
-    const task = withKeyedLock("graph:yield", async () => {
-      const kv = await pinGraphState(state);
-      const key = "yield:" + ((await getGraphGeneration(kv)) ?? "legacy");
-      const queue = ((await kv.get<Entry[]>(KV.graphControl, key)) ?? []).slice();
-      const head = queue[0];
-      if (!head && !request) return empty();
-      if (head && request && head.sessionId !== request.sessionId) {
-        if (!queue.some((item) => item.sessionId === request.sessionId)) {
-          queue.push(request);
-          await kv.set(KV.graphControl, key, queue);
+    if (active) return active.promise;
+    // The head is known only after reading durable state. Remember overlapping
+    // calls until their actual grant is known, including a timer racing a stop.
+    const concurrent = id ? [flights.get(undefined)] : [...flights.values()];
+    const flight: Flight = {
+      promise: withKeyedLock("graph:yield", async () => {
+        const shared = concurrent.find((f) => f?.granted && (!id || f.granted === id));
+        if (shared) return shared.promise;
+
+        const kv = await pinGraphState(state);
+        const key = "yield:" + ((await getGraphGeneration(kv)) ?? "legacy");
+        const queue = ((await kv.get<Entry[]>(KV.graphControl, key)) ?? []).slice();
+        const now = Date.now();
+        const index = queue.findIndex((item) => (item.notBefore ?? 0) <= now);
+        const head = queue[index];
+        const waiting = request && queue.find((item) => item.sessionId === id);
+        if (request && head && head.sessionId !== id) {
+          if (!waiting) {
+            queue.push(request);
+            await kv.set(KV.graphControl, key, queue);
+          }
+          schedule(10);
+          return { ...empty(), queued: true };
         }
-        // New arrivals cannot postpone an existing wake-up.
-        if (!timer) schedule(5000);
-        return { ...empty(), queued: true };
-      }
-      const entry = head ?? request!;
-      const result = !head && initial ? await initial(kv) : await run(kv, entry, !!head);
-      if (head) {
-        // Repeated refusals can be session-specific. Grant the next waiter a
-        // turn even when this session was asked to yield again.
-        queue.shift();
-        if (result.deferred || (result.remaining > 0 && result.batches > 0)) queue.push(head);
-      }
-      if (!head && result.deferred) queue.push(entry);
-      if (head || result.deferred) {
-        if (queue.length) {
-          await kv.set(KV.graphControl, key, queue);
-          schedule(result.deferred ? 5000 : 10);
-        } else {
-          await kv.delete(KV.graphControl, key);
-          clearTimeout(timer);
-          timer = undefined;
+        if (!head && (!request || waiting)) {
+          if (!queue.length) return empty();
+          schedule(nextDelay(queue));
+          return { ...empty(), queued: true, retryAt: waiting?.notBefore };
         }
-      }
-      return result;
-    }).finally(() => flights.delete(id));
-    flights.set(id, task);
-    return task;
+        const entry = head ?? request!;
+        flight.granted = entry.sessionId;
+        const result = !head && initial ? await initial(kv) : await run(kv, entry, !!head);
+        if (head) queue.splice(index, 1);
+        const failed = !result.success || result.failedBatches > 0;
+        const stalled = result.batches === 0 && result.remaining > 0;
+        if (result.deferred || (head && (failed || result.remaining > 0 || result.retryAt))) {
+          const next: Entry = { sessionId: entry.sessionId, batchSize: entry.batchSize };
+          if (failed || (stalled && !result.deferred)) next.notBefore = Date.now() + RETRY_MS;
+          else if (!result.remaining && result.retryAt) next.notBefore = result.retryAt;
+          queue.push(next);
+        }
+        if (head || result.deferred) {
+          if (queue.length) {
+            await kv.set(KV.graphControl, key, queue);
+            schedule(result.deferred ? RETRY_MS : nextDelay(queue));
+          } else {
+            await kv.delete(KV.graphControl, key);
+            clearTimeout(timer);
+            timer = undefined;
+          }
+        }
+        return result;
+      }).finally(() => flights.delete(id)),
+    };
+    flights.set(id, flight);
+    return flight.promise;
   }
 
-  // Inspect persisted work once on startup. Empty queues do not poll.
-  schedule(5000);
+  function nextDelay(queue: Entry[]) {
+    const earliest = queue.reduce((min, row) => Math.min(min, row.notBefore ?? 0), Infinity);
+    return Math.max(10, earliest - Date.now());
+  }
+
+  schedule(RETRY_MS);
   return {
     dispatch,
     stop() {

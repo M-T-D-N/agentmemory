@@ -443,6 +443,26 @@ describe("viewer navigation and shared components", () => {
     expect(rebuild).not.toMatch(/loadGraph\(/);
   });
 
+  it.each(["deferred", "queued"])("PR6-FIX-8 pauses a %s build until the next click", async reason => {
+    const sent: unknown[] = [];
+    const state = { graph: { rebuildResult: "" } };
+    const rebuild = new Function("state", "window", "apiPost", "renderGraphOverview", "renderGraphView",
+      `var graphRebuilding = false; async ${extractFunction("rebuildGraph")}; return rebuildGraph;`,
+    )(state, { confirm: () => true }, async (path: string, body: unknown) => {
+      sent.push({ path, body });
+      return sent.length === 1
+        ? { success: true, [reason]: true, truncated: true, cursor: "s1", remainingSessions: 2 }
+        : { success: true, sessions: 3, truncated: false };
+    }, () => {}, () => {});
+    await rebuild();
+    expect(sent).toHaveLength(1);
+    expect(state.graph.rebuildResult).toMatch(/paused|waiting/i);
+    expect(state.graph.rebuildResult).not.toContain("Built from");
+    await rebuild();
+    expect(sent[1]).toEqual({ path: "graph/build", body: { timeBudgetMs: 15000, cursor: "s1" } });
+    expect(state.graph.rebuildResult).toContain("Built from");
+  });
+
   it("Rebuild Graph follows the cursor to the end, also through calls that only read finished sessions", async () => {
     const answers = [
       { success: true, sessions: 3, batches: 1, nodes: 2, edges: 1, remainingSessions: 2, truncated: true, cursor: "s1", llmFailed: "busy" },

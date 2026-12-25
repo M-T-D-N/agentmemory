@@ -122,6 +122,14 @@ describe("Worker Compose project", () => {
     expect(result.stdout).toBe("value with spaces;$(false)");
   });
 
+  it("PR6-FIX-1 forwards both shell graph settings to the worker", () => {
+    const text = renderWorkerCompose(options({ workerEnvironment: {
+      AGENTMEMORY_GRAPH_PROVIDER: "openai", AGENTMEMORY_GRAPH_YIELD: "true",
+    } }));
+    expect(text).toContain("AGENTMEMORY_GRAPH_PROVIDER: 'openai'");
+    expect(text).toContain("AGENTMEMORY_GRAPH_YIELD: 'true'");
+  });
+
   it("forwards CLI and viewer overrides from the shell ahead of env-file values", () => {
     const text = renderWorkerCompose(options({ workerEnvironment: {
       AGENTMEMORY_TOOLS: "core", AGENTMEMORY_VIEWER_HOST: "127.0.0.1",

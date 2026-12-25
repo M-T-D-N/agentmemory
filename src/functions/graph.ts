@@ -985,14 +985,14 @@ export function registerGraphFunction(
     });
   }
 
-  const queue = graphResumeQueue(state, cooperative, (kv, entry, single) =>
-    executeSession(entry.sessionId, { batchSize: entry.batchSize, single }, kv));
+  const queue = graphResumeQueue(state, cooperative, (kv, entry, single, deadline) =>
+    executeSession(entry.sessionId, { batchSize: entry.batchSize, single, deadline }, kv));
 
   function extractSession(sessionId: string, options: GraphExtractOptions) {
     if (!cooperative) return executeSession(sessionId, options);
     const size = batchSize(options.batchSize)!;
     return queue.dispatch({ sessionId, batchSize: size },
-      pinned => executeSession(sessionId, { ...options, batchSize: size }, pinned));
+      pinned => executeSession(sessionId, { ...options, batchSize: size }, pinned), { deadline: options.deadline });
   }
 
   sdk.registerFunction("mem::graph-extract",
@@ -1008,8 +1008,8 @@ export function registerGraphFunction(
 
   let building = false;
   // Runs until its budget ends and then reports what is left. Sessions are
-  // visited in ID order and every call finishes a session or a batch, so a caller
-  // that passes the cursor back always reaches the end.
+  // visited in ID order. When a queued session must wait, a later build
+  // resumes before that session even if others have made progress.
   sdk.registerFunction("mem::graph-build",
     async (data?: { batchSize?: number; budgetMs?: number; cursor?: string }): Promise<GraphBuildResult> => {
       if (building) {
@@ -1028,6 +1028,8 @@ export function registerGraphFunction(
         let next = first;
         let deferred = false;
         let queued = false;
+        let queuedSessions = 0;
+        let firstSkippedQueued: number | undefined;
         const total = { batches: 0, nodes: 0, edges: 0, failedBatches: 0, busySessions: 0 };
         let llmFailed: string | undefined;
         let error: string | undefined;
@@ -1045,9 +1047,13 @@ export function registerGraphFunction(
           // this grant on the oldest runnable waiter, then revisit the cursor.
           // A cooling session stays on the durable queue. It cannot hold up
           // independent sessions that the build has not visited yet.
-          if (result.queued && result.retryAt) continue;
+          if (result.queued && result.retryAt) {
+            firstSkippedQueued ??= next;
+            queuedSessions++;
+            continue;
+          }
           const servingQueue = result.queued;
-          if (servingQueue) result = await queue.dispatch();
+          if (servingQueue) result = await queue.dispatch(undefined, undefined, { deadline });
           total.batches += result.batches;
           total.nodes += result.nodesAdded;
           total.edges += result.edgesAdded;
@@ -1066,13 +1072,15 @@ export function registerGraphFunction(
             next--;
           } else if (result.remaining > 0) break;
         }
-        const truncated = next < sessions.length;
+        queued ||= queuedSessions > 0;
+        const truncated = next < sessions.length || queuedSessions > 0;
+        const resumeIndex = firstSkippedQueued ?? next;
         const summary = {
           sessions: sessions.length,
           ...total,
-          remainingSessions: sessions.length - next + total.busySessions,
+          remainingSessions: sessions.length - next + total.busySessions + queuedSessions,
           truncated,
-          ...(truncated && next > 0 ? { cursor: sessions[next - 1] } : {}),
+          ...(truncated && resumeIndex > 0 ? { cursor: sessions[resumeIndex - 1] } : {}),
           llm: llmPassEnabled() && !llmFailed && !deferred && !queued,
           ...(deferred && { deferred: true }),
           ...(queued && { queued: true }),

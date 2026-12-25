@@ -307,7 +307,9 @@ function detectProvider(env: Record<string, string>): ProviderConfig {
   const config = providerSettings(env, choice);
   if (choice.kind === "noop") {
     if (env.AGENTMEMORY_GRAPH_PROVIDER?.trim() && env.GRAPH_EXTRACTION_ENABLED === "true") {
-      writeProviderNoticeOnce("[agentmemory] No general LLM selected. Graph extraction uses its dedicated provider.\n");
+      writeProviderNoticeOnce(choice.hint
+        ? `[agentmemory] ${choice.warn ? "WARNING: " : ""}${choice.hint} General LLM is disabled; graph extraction uses its dedicated provider.\n`
+        : "[agentmemory] No general LLM selected. Graph extraction uses its dedicated provider.\n");
       return config;
     }
     writeProviderNoticeOnce(

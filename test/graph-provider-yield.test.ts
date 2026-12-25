@@ -1,4 +1,5 @@
 import { graphResumeQueue } from "../src/functions/graph-resume.js";
+import { llmCallerDeadline } from "../src/providers/_fetch.js";
 import { foregroundDeferred } from "../src/providers/graph-yield.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createGraphIndexState } from "./helpers/graph-index-state.js";
@@ -68,6 +69,190 @@ async function setup(model: MemoryProvider, store?: ReturnType<typeof createGrap
 }
 const select = (base: MemoryProvider, factory: any) =>
   "createGraphProvider" in providers ? (providers.createGraphProvider as any)(base, factory) : base;
+
+it("PR6-FIX-2 reports the missing general key even with a dedicated graph provider", async () => {
+  vi.resetModules();
+  vi.stubEnv("AGENTMEMORY_LLM_PROVIDER", "openai");
+  vi.stubEnv("OPENAI_API_KEY", "");
+  vi.stubEnv("AGENTMEMORY_GRAPH_PROVIDER", "anthropic");
+  vi.stubEnv("ANTHROPIC_API_KEY", "local-fixture-test-only-123456789");
+  const { graphProviderConfig, loadConfig } = await import("../src/config.js");
+  const notice = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+  try {
+    expect(graphProviderConfig()?.provider).toBe("anthropic");
+    loadConfig();
+    const message = notice.mock.calls.map(([text]) => text).join("");
+    expect(message).toContain("OPENAI_API_KEY");
+    expect(message).toContain("dedicated provider");
+    expect(message).not.toMatch(/No general LLM selected|Running zero-LLM/);
+  } finally {
+    notice.mockRestore();
+  }
+});
+
+function gate() {
+  let release!: () => void;
+  const ready = new Promise<void>(resolve => { release = resolve; });
+  return { ready, release };
+}
+
+it.each(["reset", "new observation"])("PR6-FIX-3 extracts a second stop after %s during a grant", async change => {
+  const entered = gate(), finish = gate();
+  const fn = vi.fn().mockImplementationOnce(async () => {
+    entered.release();
+    await finish.ready;
+    return answer;
+  }).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("s", "a");
+  const first = f.run("s");
+  await entered.ready;
+  if (change === "reset") await f.handlers.get("mem::graph-reset")!({});
+  else await f.add("s", "b");
+  const second = f.run("s");
+  await vi.advanceTimersByTimeAsync(0);
+  finish.release();
+  await Promise.all([first, second]);
+  await vi.advanceTimersByTimeAsync(10);
+  expect(fn).toHaveBeenCalledTimes(2);
+  expect((await f.coverage("s"))?.observations[change === "reset" ? "a" : "b"]?.llm).toBe(true);
+});
+
+const waiting = (sessionId: string) => ({ sessionId, batchSize: 1 });
+const completed = { success: true, nodesAdded: 0, edgesAdded: 0, llm: true, batches: 1, failedBatches: 0, remaining: 0 };
+const queueKey = "yield:legacy";
+
+it.each(["initial", "queued"])("PR6-FIX-4 rotates a read failure (%s) behind healthy work", async kind => {
+  const { kv } = createGraphIndexState();
+  const run = vi.fn(async (_state, entry) => {
+    if (entry.sessionId === "a") throw Error("unavailable coverage");
+    return completed;
+  });
+  const q = graphResumeQueue(kv, true, run);
+  stops.push(q.stop);
+  if (kind === "queued") {
+    await kv.set(KV.graphControl, queueKey, [waiting("a"), waiting("b")]);
+    await q.dispatch().catch(() => undefined);
+  } else {
+    await q.dispatch(waiting("a"), async () => { throw Error("unavailable coverage"); }).catch(() => undefined);
+  }
+  const queue = await kv.get(KV.graphControl, queueKey);
+  const delayed = { ...waiting("a"), notBefore: Date.now() + 5000 };
+  expect(queue).toEqual(kind === "queued" ? [waiting("b"), delayed] : [delayed]);
+  await q.dispatch(waiting("b"));
+  expect(run.mock.calls.at(-1)?.[1].sessionId).toBe("b");
+});
+
+it("PR6-FIX-5 retains the failed cooldown and retries the checkpoint before another grant", async () => {
+  const { kv, intercept } = createGraphIndexState();
+  await kv.set(KV.graphControl, queueKey, [waiting("a"), waiting("b")]);
+  let offline = true;
+  const events: string[] = [];
+  intercept(async (fn, p) => {
+    if (fn === "state::set" && p.key === queueKey) {
+      if (offline) throw Error("checkpoint unavailable");
+      events.push("saved");
+    }
+  });
+  const run = vi.fn(async (_state, entry) => {
+    events.push(entry.sessionId);
+    return entry.sessionId === "a" ? { ...completed, success: false, failedBatches: 1 } : completed;
+  });
+  const q = graphResumeQueue(kv, true, run);
+  stops.push(q.stop);
+  const wake = () => q.dispatch().catch(() => undefined);
+  await wake();
+  await wake();
+  expect(events).toEqual(["a", "b"]);
+  await q.dispatch(waiting("a")).catch(() => undefined);
+  vi.setSystemTime(Date.now() + 5001);
+  await wake();
+  expect(events).toEqual(["a", "b"]);
+  offline = false;
+  await wake();
+  expect(events.slice(2, 4)).toEqual(["saved", "a"]);
+});
+
+it.each(["same", "different"])("PR6-FIX-6 forwards the build deadline to the queued head (%s session)", async order => {
+  const deadlines: Array<number | undefined> = [];
+  const f = await setup(provider(vi.fn(async () => {
+    deadlines.push(llmCallerDeadline());
+    return answer;
+  })));
+  if (order === "different") await f.add("a", "first");
+  await f.add("s", "one", "two");
+  await f.kv.set(KV.graphControl, queueKey, [waiting("s")]);
+  const checkpoints: unknown[] = [];
+  f.state.intercept(async (fn, p) => {
+    if (fn === "state::set" && p.key === queueKey) checkpoints.push(p.value);
+  });
+  const now = Date.now();
+  await f.handlers.get("mem::graph-build")!({ budgetMs: 50 });
+  expect(deadlines[0]).toBe(now + 50 + 60_000);
+  expect(checkpoints.length).toBeGreaterThan(0);
+  expect(JSON.stringify(checkpoints)).not.toContain("deadline");
+});
+
+it("PR6-FIX-6 stops a hung queued batch at the build deadline plus one batch of grace", async () => {
+  const finish = gate();
+  const f = await setup(provider(vi.fn(async () => { await finish.ready; return answer; })));
+  await f.add("s", "one");
+  await f.kv.set(KV.graphControl, queueKey, [waiting("s")]);
+  let settled = false;
+  const build = f.handlers.get("mem::graph-build")!({ budgetMs: 50 }).then(result => {
+    settled = true;
+    return result;
+  });
+  await vi.advanceTimersByTimeAsync(60_051);
+  const onTime = settled;
+  finish.release();
+  const result = await build;
+  expect(onTime).toBe(true);
+  expect(result.failedBatches).toBe(1);
+});
+
+it("PR6-FIX-6 expires a build waiting for the yield lock without a late callback", async () => {
+  const entered = gate(), finish = gate();
+  const fn = vi.fn().mockImplementationOnce(async () => {
+    entered.release();
+    await finish.ready;
+    return answer;
+  }).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("z", "active");
+  await f.add("a", "waiting");
+  const active = f.run("z");
+  await entered.ready;
+  let settled = false;
+  const build = f.handlers.get("mem::graph-build")!({ budgetMs: 50 }).then(result => {
+    settled = true;
+    return result;
+  });
+  await vi.advanceTimersByTimeAsync(51);
+  const onTime = settled;
+  finish.release();
+  const [result] = await Promise.all([build, active]);
+  await vi.advanceTimersByTimeAsync(20);
+  expect(onTime).toBe(true);
+  expect(result).toMatchObject({ truncated: true, queued: true });
+  expect(result.cursor).toBeUndefined();
+  expect(fn).toHaveBeenCalledOnce();
+});
+
+it("PR6-FIX-7 reports cooling sessions and resumes before the first skipped session", async () => {
+  const f = await setup(provider());
+  await f.add("a", "first");
+  await f.add("b", "cooling");
+  await f.add("c", "healthy");
+  await f.kv.set(KV.graphControl, queueKey, [{ ...waiting("b"), notBefore: Date.now() + 5000 }]);
+  const build = f.handlers.get("mem::graph-build")!;
+  const result = await build({});
+  expect((await f.coverage("c"))?.observations.healthy?.llm).toBe(true);
+  expect(result).toMatchObject({ queued: true, truncated: true, remainingSessions: 1, llm: false, cursor: "a" });
+  vi.setSystemTime(Date.now() + 5000);
+  expect(await build({ cursor: result.cursor })).toMatchObject({ truncated: false, remainingSessions: 0 });
+  expect((await f.coverage("b"))?.observations.cooling?.llm).toBe(true);
+});
 
 it("isolates the explicit graph provider from the general model", async () => {
   vi.stubEnv("AGENTMEMORY_GRAPH_PROVIDER", "openai");

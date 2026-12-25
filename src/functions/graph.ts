@@ -26,7 +26,9 @@ import {
   withCleanFields,
   type GraphPassOutcome,
 } from "./graph-extraction.js";
-import { isGraphExtractionEnabled } from "../config.js";
+import { getGraphBatchSize, isGraphExtractionEnabled, isGraphYieldEnabled } from "../config.js";
+import { foregroundDeferred, withGraphYield } from "../providers/graph-yield.js";
+import { graphResumeQueue } from "./graph-resume.js";
 import { recordAudit, safeAudit } from "./audit.js";
 import { logger } from "../logger.js";
 import { scrubRecord } from "./privacy.js";
@@ -755,6 +757,7 @@ export async function compactGraphProvenance(
 }
 
 interface GraphExtractOptions {
+  single?: boolean;
   batchSize?: number;
   // After this time only the first batch starts, and not even that one when the
   // caller has made progress elsewhere (`mayStopFirst`).
@@ -774,6 +777,8 @@ interface GraphBatchResult {
 }
 
 export interface GraphExtractResult {
+  queued?: boolean;
+  deferred?: boolean;
   success: boolean;
   error?: string;
   nodesAdded: number;
@@ -787,6 +792,8 @@ export interface GraphExtractResult {
 }
 
 export interface GraphBuildResult {
+  deferred?: boolean;
+  queued?: boolean;
   success: boolean;
   busy?: boolean;
   error?: string;
@@ -810,9 +817,20 @@ export interface GraphBuildResult {
 export function registerGraphFunction(
   sdk: IIIClient,
   state: StateKV,
-  provider: MemoryProvider,
-): void {
+  primary: MemoryProvider,
+): () => void {
   const kv = state;
+  const cooperative = isGraphYieldEnabled() && isGraphExtractionEnabled() && !primary.name.includes("noop");
+  const provider = cooperative ? {
+    name: primary.name,
+    compress: (system: string, prompt: string) => withGraphYield(async () => {
+      const response = await primary.compress(system, prompt);
+      if (foregroundDeferred(response)) throw response;
+      return response;
+    }),
+  } : primary;
+  const batchSize = (size?: number) => cooperative
+    ? Math.max(1, Math.min(size ?? getGraphBatchSize(), 25)) : size;
   const llmPassEnabled = () =>
     isGraphExtractionEnabled() && !provider.name.includes("noop");
 
@@ -859,6 +877,9 @@ export function registerGraphFunction(
         edges = edges.concat(parsed.edges);
         outcome = "llm";
       } catch (err) {
+        if (cooperative && foregroundDeferred(err)) {
+          return { nodes: 0, edges: 0, newNodes: 0, newEdges: 0, outcome: "deferred" };
+        }
         llmError = (err instanceof Error ? err.message : String(err)) || "LLM graph extraction failed";
         // An open breaker refused the call before the provider saw this batch.
         outcome = llmError === "circuit_breaker_open" ? "unavailable" : "failed";
@@ -898,6 +919,7 @@ export function registerGraphFunction(
     let failedBatches = 0;
     let llmFailed: string | undefined;
     let error: string | undefined;
+    let deferred = false;
     let refused = false;
     for (const batch of batches) {
       if ((done > 0 || mayStopFirst) && deadline !== undefined && Date.now() >= deadline) break;
@@ -908,6 +930,10 @@ export function registerGraphFunction(
           failedBatches++;
           llmFailed ??= result.llmError;
         }
+        if (result.outcome === "deferred") {
+          deferred = true;
+          break;
+        }
         refused ||= result.outcome === "unavailable";
         await onStored?.(batch.observations, result.outcome);
       } catch (err) {
@@ -917,12 +943,14 @@ export function registerGraphFunction(
       }
       done++;
       handled += batch.observations.length;
+      if (options.single) break;
     }
     if (error === undefined && llmFailed && total.nodes === 0 && total.edges === 0) error = llmFailed;
     const summary = {
       nodesAdded: total.nodes,
       edgesAdded: total.edges,
-      llm: llmEnabled && !llmFailed,
+      llm: llmEnabled && !llmFailed && !deferred,
+      ...(deferred && { deferred: true }),
       ...(llmFailed ? { llmFailed } : {}),
       batches: done,
       failedBatches,
@@ -936,11 +964,11 @@ export function registerGraphFunction(
 
   const extracting = new Set<string>();
 
-  function extractSession(sessionId: string, options: GraphExtractOptions): Promise<GraphExtractResult> {
+  function executeSession(sessionId: string, options: GraphExtractOptions, pinned?: StateKV): Promise<GraphExtractResult> {
     return withKeyedLock(`graph:extract:${sessionId}`, async () => {
       extracting.add(sessionId);
       try {
-        const kv = await pinGraphState(state);
+        const kv = pinned ?? await pinGraphState(state);
         const { known, pending, fresh } = await graphWork(kv, sessionId, llmPassEnabled());
         if (pending.length === 0) {
           return { success: true, nodesAdded: 0, edgesAdded: 0, llm: llmPassEnabled(), batches: 0, failedBatches: 0, remaining: 0 };
@@ -954,10 +982,21 @@ export function registerGraphFunction(
     });
   }
 
+  const queue = graphResumeQueue(state, cooperative, (kv, entry, single) =>
+    executeSession(entry.sessionId, { batchSize: entry.batchSize, single }, kv));
+
+  function extractSession(sessionId: string, options: GraphExtractOptions) {
+    if (!cooperative) return executeSession(sessionId, options);
+    const size = batchSize(options.batchSize)!;
+    return queue.dispatch({ sessionId, batchSize: size },
+      pinned => executeSession(sessionId, { ...options, batchSize: size }, pinned));
+  }
+
   sdk.registerFunction("mem::graph-extract",
-    async (data: { observations?: CompressedObservation[]; sessionId?: string }) => {
+    async (data: { observations?: CompressedObservation[]; sessionId?: string; resume?: boolean }) => {
+      if (cooperative && data?.resume === true) return queue.dispatch();
       if (Array.isArray(data?.observations) && data.observations.length > 0) {
-        return extractAll(await pinGraphState(state), data.observations.map(withCleanFields), {});
+        return extractAll(await pinGraphState(state), data.observations.map(withCleanFields), { batchSize: batchSize() });
       }
       if (typeof data?.sessionId === "string" && data.sessionId) return extractSession(data.sessionId, {});
       return { success: false, error: "No observations provided" };
@@ -984,6 +1023,8 @@ export function registerGraphFunction(
         const after = data?.cursor;
         const first = after === undefined ? 0 : sessions.filter((id) => id <= after).length;
         let next = first;
+        let deferred = false;
+        let queued = false;
         const total = { batches: 0, nodes: 0, edges: 0, failedBatches: 0, busySessions: 0 };
         let llmFailed: string | undefined;
         let error: string | undefined;
@@ -1002,6 +1043,11 @@ export function registerGraphFunction(
           total.edges += result.edgesAdded;
           total.failedBatches += result.failedBatches;
           llmFailed ??= result.llmFailed;
+          if (result.deferred || result.queued) {
+            deferred = !!result.deferred;
+            queued = !!result.queued;
+            break;
+          }
           // Anything but a provider failure means that the store is in trouble.
           if (!result.success && result.error !== result.llmFailed) error = result.error;
           if (error !== undefined || result.remaining > 0) break;
@@ -1013,7 +1059,9 @@ export function registerGraphFunction(
           remainingSessions: sessions.length - next + total.busySessions,
           truncated,
           ...(truncated && next > 0 ? { cursor: sessions[next - 1] } : {}),
-          llm: llmPassEnabled() && !llmFailed,
+          llm: llmPassEnabled() && !llmFailed && !deferred && !queued,
+          ...(deferred && { deferred: true }),
+          ...(queued && { queued: true }),
           ...(llmFailed ? { llmFailed } : {}),
         };
         return error === undefined ? { success: true, ...summary } : { success: false, error, ...summary };
@@ -1229,4 +1277,5 @@ export function registerGraphFunction(
       tookMs,
     };
   });
+  return queue.stop;
 }

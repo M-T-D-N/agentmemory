@@ -29,6 +29,7 @@ import {
 import {
   createProvider,
   createFallbackProvider,
+  createGraphProvider,
   extractionProviderIdentity,
   createEmbeddingProvider,
   createImageEmbeddingProvider,
@@ -222,6 +223,7 @@ async function main() {
     fallbackConfig.providers.length > 0 && config.provider.provider !== "noop"
       ? createFallbackProvider(config.provider, fallbackConfig)
       : createProvider(config.provider);
+  const graphProvider = createGraphProvider(provider);
 
   const embeddingProvider = await createEmbeddingProvider();
   const imageEmbeddingProvider = createImageEmbeddingProvider();
@@ -359,7 +361,7 @@ async function main() {
     );
   }
 
-  registerGraphFunction(sdk, kv, provider);
+  const stopGraphResume = registerGraphFunction(sdk, kv, graphProvider);
   const graphIndexMigration = registerGraphIndexMigrationFunctions(sdk, kv);
   registerGraphImportFunction(sdk, kv);
   bootLog(
@@ -863,6 +865,7 @@ async function main() {
     healthMonitor.stop();
     dedupMap.stop();
     capture.stop();
+    stopGraphResume();
     stopKeywordRebuildRetry();
     clearInterval(sessionFinalizeTimer);
     await settleWithin(graphIndexMigration.stop(), SHUTDOWN_FLUSH_TIMEOUT_MS);

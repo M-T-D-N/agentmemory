@@ -11,6 +11,7 @@ import {
   getConsolidationCooldownMs,
   isAgentScopeIsolated,
   isConsolidationEnabled,
+  isGraphYieldEnabled,
 } from "../config.js";
 import { logger } from "../logger.js";
 import { nameSession } from "../functions/session-title.js";
@@ -54,7 +55,6 @@ export function registerEventTriggers(sdk: IIIClient, kv: StateKV): void {
       payload: data,
       timeoutMs: getSummaryTriggerTimeoutMs(),
     });
-    if (summary?.unchanged === true) return summary;
     const fireVoid = (function_id: string, payload: unknown) =>
       sdk
         .trigger({ function_id, payload, action: TriggerAction.Void() })
@@ -64,6 +64,10 @@ export function registerEventTriggers(sdk: IIIClient, kv: StateKV): void {
             error: err instanceof Error ? err.message : String(err),
           }),
         );
+    if (summary?.unchanged === true) {
+      if (isGraphYieldEnabled()) await fireVoid("mem::graph-extract", { resume: true });
+      return summary;
+    }
     if (isReflectEnabled()) {
       fireVoid("mem::slot-reflect", { sessionId: data.sessionId });
     }

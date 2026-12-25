@@ -1,0 +1,266 @@
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { createGraphIndexState } from "./helpers/graph-index-state.js";
+import { KV } from "../src/state/schema.js";
+import { initializeGraphIndex } from "../src/state/graph-retrieval-index.js";
+import { registerGraphFunction } from "../src/functions/graph.js";
+import { registerEventTriggers } from "../src/triggers/events.js";
+import { graphWork, GRAPH_LLM_RETRY_MS } from "../src/functions/graph-extraction.js";
+import * as providers from "../src/providers/index.js";
+import { ResilientProvider } from "../src/providers/resilient.js";
+import { FallbackChainProvider } from "../src/providers/fallback-chain.js";
+import type { MemoryProvider, GraphCoverage } from "../src/types.js";
+
+const answer = "<entities></entities>";
+const deferred = { code: "foreground_deferred" };
+const provider = (compress = vi.fn().mockResolvedValue(answer)) => ({
+  name: "test",
+  compress,
+  summarize: vi.fn(),
+});
+const stops: Array<() => void> = [];
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  vi.stubEnv("GRAPH_EXTRACTION_ENABLED", "true");
+  vi.stubEnv("GRAPH_EXTRACTION_BATCH_SIZE", "1");
+  vi.stubEnv("AGENTMEMORY_GRAPH_YIELD", "true");
+});
+afterEach(() => {
+  stops.splice(0).forEach((fn) => fn());
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
+async function setup(model: MemoryProvider, store?: ReturnType<typeof createGraphIndexState>) {
+  const state = store ?? createGraphIndexState();
+  const { kv } = state;
+  if (!store) await initializeGraphIndex(kv, { status: "ready" });
+  const handlers = new Map<string, (x: any) => Promise<any>>();
+  const sdk = {
+    registerFunction: (id: string, fn: any) => handlers.set(id, fn),
+    registerTrigger: () => {},
+    trigger: async ({ function_id: id, payload }: any) => handlers.get(id)?.(payload),
+  };
+  const stop: unknown = registerGraphFunction(sdk as never, kv, model);
+  if (typeof stop === "function") stops.push(stop as () => void);
+  const add = async (sid: string, ...ids: string[]) => {
+    await kv.set(KV.sessions, sid, { id: sid, project: "p" });
+    for (const id of ids)
+      await kv.set(KV.observations(sid), id, {
+        id,
+        sessionId: sid,
+        title: "record" + id,
+        type: "note",
+        timestamp: new Date().toISOString(),
+        narrative: "text",
+        facts: [],
+        files: [],
+        concepts: [],
+        importance: 3,
+      });
+  };
+  const call = (data: object) => handlers.get("mem::graph-extract")!(data);
+  const run = (sessionId: string) => call({ sessionId });
+  const resume = () => call({ resume: true });
+  const coverage = (id: string) => kv.get<GraphCoverage>(KV.graphCoverage, id);
+  return { state, kv, add, run, resume, coverage, handlers, sdk };
+}
+const select = (base: MemoryProvider, factory: any) =>
+  "createGraphProvider" in providers ? (providers.createGraphProvider as any)(base, factory) : base;
+
+it("isolates the explicit graph provider from the general model", async () => {
+  vi.stubEnv("AGENTMEMORY_GRAPH_PROVIDER", "openai");
+  vi.stubEnv("OPENAI_API_KEY", "local-fixture-test-only-123456789");
+  const base = provider(),
+    graph = provider(),
+    factory = vi.fn(() => graph);
+  const f = await setup(select(base, factory));
+  await f.add("s", "a");
+  await f.run("s");
+  expect(graph.compress).toHaveBeenCalledOnce();
+  expect(factory).toHaveBeenCalledWith(expect.objectContaining({ provider: "openai" }));
+  expect(base.compress).not.toHaveBeenCalled();
+  expect(base.summarize).not.toHaveBeenCalled();
+  expect(graph.summarize).not.toHaveBeenCalled();
+});
+it("fails closed for invalid routes and initialization failures", () => {
+  const base = provider(),
+    factory = vi.fn(() => {
+      throw Error("cannot initialize");
+    });
+  vi.stubEnv("AGENTMEMORY_GRAPH_PROVIDER", "invalid");
+  expect(() => select(base, factory)).toThrow(/GRAPH_PROVIDER/);
+  expect(factory).not.toHaveBeenCalled();
+  vi.stubEnv("AGENTMEMORY_GRAPH_PROVIDER", "openai");
+  vi.stubEnv("OPENAI_API_KEY", "local-fixture-test-only-123456789");
+  expect(() => select(base, factory)).toThrow(/cannot initialize/);
+  expect(base.compress).not.toHaveBeenCalled();
+});
+it("retains the default route and ordinary errors when disabled", async () => {
+  vi.stubEnv("AGENTMEMORY_GRAPH_PROVIDER", "");
+  vi.stubEnv("AGENTMEMORY_GRAPH_YIELD", "false");
+  const base = provider(vi.fn().mockRejectedValue(deferred));
+  expect(select(base, vi.fn())).toBe(base);
+  const f = await setup(base);
+  await f.add("s", "a");
+  expect((await f.run("s")).failedBatches).toBe(1);
+  expect((await f.coverage("s"))?.observations.a?.failures).toBe(1);
+});
+it.each(["throw", "result"])("does not commit or charge a deferred request (%s)", async (mode) => {
+  const fn = vi.fn();
+  if (mode === "throw") fn.mockRejectedValue(deferred);
+  else fn.mockResolvedValue(deferred);
+  const f = await setup(provider(fn));
+  await f.add("s", "a");
+  expect(await f.run("s")).toMatchObject({
+    deferred: true,
+    failedBatches: 0,
+    batches: 0,
+    remaining: 1,
+    llm: false,
+  });
+  expect(await f.coverage("s")).toBeNull();
+});
+it("preserves prior failures and timestamps exactly", async () => {
+  const fn = vi.fn().mockRejectedValueOnce(Error("network")).mockRejectedValue(deferred);
+  const f = await setup(provider(fn));
+  await f.add("s", "a");
+  await f.run("s");
+  const prior = structuredClone(await f.coverage("s"));
+  vi.setSystemTime(Date.now() + 500);
+  const second = await f.run("s");
+  expect(second.failedBatches).toBe(0);
+  expect(second.llmFailed).toBeUndefined();
+  expect(await f.coverage("s")).toEqual(prior);
+});
+it("commits the first batch once and resumes the next after worker restart", async () => {
+  const fn = vi.fn().mockResolvedValueOnce(answer).mockRejectedValueOnce(deferred).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("s", "a", "b");
+  expect(await f.run("s")).toMatchObject({ batches: 1, deferred: true, remaining: 1, failedBatches: 0 });
+  expect(Object.keys((await f.coverage("s"))!.observations)).toEqual(["a"]);
+  stops.pop()?.();
+  const next = await setup(provider(fn), f.state);
+  await vi.advanceTimersByTimeAsync(5100);
+  expect((await next.coverage("s"))?.observations.b?.llm).toBe(true);
+  expect(fn.mock.calls.filter(([, v]) => v.includes("recorda"))).toHaveLength(1);
+  expect(fn.mock.calls.filter(([, v]) => v.includes("recordb"))).toHaveLength(2);
+});
+it("resumes in arrival order, one batch per grant, coalescing simultaneous wakes", async () => {
+  const fn = vi.fn().mockRejectedValueOnce(deferred).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  for (const s of ["z", "a", "m"]) {
+    await f.add(s, s + "1", s + "2");
+    await f.run(s);
+    vi.setSystemTime(Date.now() + 100);
+  }
+  expect(fn).toHaveBeenCalledTimes(1);
+  await Promise.all([f.resume(), f.resume(), f.resume()]);
+  expect(fn).toHaveBeenCalledTimes(2);
+  for (let i = 0; i < 5; i++) await f.resume();
+  expect(fn.mock.calls.slice(1).map(([, v]) => v.match(/record([zam]\d)/)?.[1])).toEqual([
+    "z1",
+    "a1",
+    "m1",
+    "z2",
+    "a2",
+    "m2",
+  ]);
+  await f.resume();
+  expect(fn).toHaveBeenCalledTimes(7);
+});
+it("keeps a deferred build cursor before the interrupted session", async () => {
+  const f = await setup(provider(vi.fn().mockRejectedValue(deferred)));
+  await f.add("z", "one");
+  const result = await f.handlers.get("mem::graph-build")!({});
+  expect(result).toMatchObject({ deferred: true, failedBatches: 0, truncated: true, remainingSessions: 1 });
+  expect(result.cursor).toBeUndefined();
+});
+it.each(["transport", "xml", "unknown"])("backs off real %s errors for an hour", async (kind) => {
+  const fn = vi.fn();
+  if (kind === "xml") fn.mockResolvedValue("refusal");
+  else fn.mockRejectedValue(kind === "transport" ? Error("foreground_deferred") : { code: "other" });
+  const f = await setup(provider(fn));
+  await f.add("s", "a");
+  for (let n = 1; n <= 3; n++) {
+    expect((await f.run("s")).failedBatches).toBe(1);
+    expect((await f.coverage("s"))?.observations.a?.failures).toBe(n);
+  }
+  vi.setSystemTime(Date.now() + GRAPH_LLM_RETRY_MS - 1);
+  expect((await graphWork(f.kv, "s", true)).pending).toHaveLength(0);
+  vi.setSystemTime(Date.now() + 1);
+  expect((await graphWork(f.kv, "s", true)).pending).toHaveLength(1);
+});
+it("does not fall through a chain or charge its circuit breaker on yield", async () => {
+  const first = provider(vi.fn().mockRejectedValue(deferred)),
+    second = provider();
+  const model = new ResilientProvider(new FallbackChainProvider([first, second]));
+  const f = await setup(model);
+  await f.add("s", "a");
+  await f.run("s");
+  for (let i = 0; i < 6; i++) await f.resume();
+  expect(second.compress).not.toHaveBeenCalled();
+  expect(first.compress).toHaveBeenCalledTimes(7);
+  expect(await f.coverage("s")).toBeNull();
+});
+it("recognizes a structured HTTP refusal before retrying the transport", async () => {
+  vi.stubEnv("OPENAI_API_KEY", "local-fixture-test-only-123456789");
+  const transport = vi.fn(async () => Response.json({ error: deferred }, { status: 409 }));
+  vi.stubGlobal("fetch", transport);
+  const f = await setup(providers.createProvider({ provider: "openai", model: "fake", maxTokens: 100 }));
+  await f.add("s", "a");
+  expect((await f.run("s")).deferred).toBe(true);
+  expect(transport).toHaveBeenCalledOnce();
+});
+it("wakes deferred work even when a repeated session stop has an unchanged summary", async () => {
+  const fn = vi.fn().mockRejectedValueOnce(deferred).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("s", "a");
+  await f.run("s");
+  registerEventTriggers(f.sdk as never, f.kv);
+  f.handlers.set("mem::summarize", async () => ({ unchanged: true }));
+  await f.handlers.get("event::session::stopped")!({ sessionId: "s" });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(fn).toHaveBeenCalledTimes(2);
+});
+
+it("rotates a waiting session if a second refusal applies only to its request", async () => {
+  const fn = vi
+    .fn()
+    .mockRejectedValueOnce(deferred)
+    .mockRejectedValueOnce(deferred)
+    .mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  for (const s of ["a", "b"]) {
+    await f.add(s, s);
+    await f.run(s);
+  }
+  await f.resume();
+  await f.resume();
+  expect((await f.coverage("b"))?.observations.b?.llm).toBe(true);
+  expect(await f.coverage("a")).toBeNull();
+});
+it("leaves non-graph fallback enabled on a shared provider", async () => {
+  const first = provider(vi.fn().mockRejectedValue(deferred)),
+    second = provider();
+  const model = new ResilientProvider(new FallbackChainProvider([first, second]));
+  const f = await setup(model);
+  await f.add("s", "a");
+  await f.run("s");
+  expect(await model.compress("not graph", "text")).toBe(answer);
+  expect(second.compress).toHaveBeenCalledTimes(1);
+});
+it("resumes a durable queue after a failed checkpoint without republishing coverage", async () => {
+  const fn = vi.fn().mockRejectedValueOnce(deferred).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("s", "a");
+  await f.run("s");
+  const remove = f.kv.delete.bind(f.kv);
+  const error = vi.spyOn(f.kv, "delete").mockImplementation(async (s, k) => {
+    if (s === KV.graphControl && k.startsWith("yield:")) throw Error("lost checkpoint");
+    return remove(s, k);
+  });
+  await expect(f.resume()).rejects.toThrow("lost checkpoint");
+  error.mockRestore();
+  await f.resume();
+  expect(fn).toHaveBeenCalledTimes(2);
+});

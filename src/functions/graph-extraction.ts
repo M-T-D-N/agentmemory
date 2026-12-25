@@ -121,7 +121,7 @@ function textFingerprint(observation: CompressedObservation): string {
     .slice(0, 12);
 }
 
-export type GraphPassOutcome = "llm" | "heuristic" | "failed" | "unavailable";
+export type GraphPassOutcome = "llm" | "heuristic" | "failed" | "unavailable" | "deferred";
 
 /**
  * The session's titled observations, and those that still need graph extraction. The
@@ -160,6 +160,7 @@ export async function markGraphCoverage(
   batch: CompressedObservation[],
   outcome: GraphPassOutcome,
 ): Promise<void> {
+  if (outcome === "deferred") return;
   const saved = await kv.get<GraphCoverage>(KV.graphCoverage, sessionId);
   // Evicted and forgotten observations leave the record with the next write.
   const observations = Object.fromEntries(

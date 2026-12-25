@@ -277,6 +277,10 @@ function detectProvider(env: Record<string, string>): ProviderConfig {
   const maxTokens = parseInt(env["MAX_TOKENS"] || "4096", 10);
   const choice = resolveLlmChoice(env);
   if (choice.kind === "noop") {
+    if (env.AGENTMEMORY_GRAPH_PROVIDER?.trim() && env.GRAPH_EXTRACTION_ENABLED === "true") {
+      writeProviderNoticeOnce("[agentmemory] No general LLM selected. Graph extraction uses its dedicated provider.\n");
+      return { provider: "noop", model: "noop", maxTokens };
+    }
     writeProviderNoticeOnce(
       choice.hint
         ? `[agentmemory] ${choice.warn ? "WARNING: " : ""}${choice.hint} Running zero-LLM.\n`
@@ -606,6 +610,21 @@ export function loadSnapshotConfig(): {
 
 export function isGraphExtractionEnabled(): boolean {
   return getMergedEnv()["GRAPH_EXTRACTION_ENABLED"] === "true";
+}
+
+export function isGraphYieldEnabled(): boolean {
+  return getEnvVar("AGENTMEMORY_GRAPH_YIELD") === "true";
+}
+
+export function graphProviderConfig(): ProviderConfig | undefined {
+  const env = getMergedEnv();
+  const route = env.AGENTMEMORY_GRAPH_PROVIDER?.trim();
+  if (!route) return;
+  const scoped = { ...env, AGENTMEMORY_LLM_PROVIDER: route };
+  if (resolveLlmChoice(scoped).kind === "noop") {
+    throw new Error("Invalid or unavailable AGENTMEMORY_GRAPH_PROVIDER. Check the provider and its configuration.");
+  }
+  return detectProvider(scoped);
 }
 
 export function getGraphBatchSize(): number {

@@ -103,6 +103,40 @@ describe("graph prompt batches", () => {
 });
 
 describe("mem::graph-extract", () => {
+  it.each(["stale", "missing", "renamed", "live"])("R13 checks a %s decoded lookup before binding a legacy name", async lookup => {
+    const { kv, call, compress } = await setup();
+    const legacy: GraphNode = { id: "legacy", name: "A&amp;B", type: "concept", properties: {},
+      sourceObservationIds: ["a"], createdAt: "2026-10-02" };
+    const decoded = { ...legacy, id: "decoded", name: lookup === "renamed" ? "other" : "A&B", stale: lookup === "stale" };
+    await persistGraphRecords(kv, [legacy, { ...legacy, type: "function", id: "main", name: "main" }], [{
+      id: "link", sourceNodeId: "main", targetNodeId: legacy.id, type: "uses", weight: 0.5,
+      sourceObservationIds: ["a"], createdAt: legacy.createdAt,
+    }]);
+    if (lookup !== "missing") await kv.set(KV.graphNodes, decoded.id, decoded);
+    await kv.set(KV.graphNameIndex, "concept|A&B", decoded.id);
+    for (const concepts of [[], ["A&B"]]) {
+      compress.mockResolvedValueOnce(`<entities><entity type="concept" name="A&amp;B" source_refs="1"/>
+        <entity type="function" name="main" source_refs="1"/></entities>
+        <relationships><relationship type="uses" source="main" target="A&amp;B" source_refs="1"/></relationships>`);
+      const result = await call<GraphExtractResult>("mem::graph-extract", {
+        observations: [observation("a", { files: [], concepts })],
+      });
+      expect(result.success, result.error).toBe(true);
+      const winner = lookup === "live" ? decoded.id : legacy.id;
+      expect(await kv.get(KV.graphNameIndex, "concept|A&B")).toBe(winner);
+      const active = (await kv.list<GraphNode>(KV.graphNodes)).filter(n => n.name === "A&B" && !n.stale);
+      expect(active.map(n => n.id)).toEqual([winner]);
+      if (lookup !== "live") {
+        expect(await kv.get(KV.graphNameIndex, "concept|A&amp;B")).toBeNull();
+        expect(await kv.list(KV.graphEdges)).toEqual([expect.objectContaining({ id: "link", targetNodeId: legacy.id })]);
+      }
+    }
+    if (lookup !== "live") {
+      await persistGraphRecords(kv, [{ ...legacy, name: "moved" }], []);
+      expect(await kv.get(KV.graphNameIndex, "concept|A&B")).toBeNull();
+    }
+  });
+
   it.each([5, 9])("R12 repairs one name alongside a %i MiB overview without losing its sample", async mib => {
     const { kv, call, compress, intercept } = await setup();
     const legacy: GraphNode = { id: "legacy", name: "A&amp;B", type: "concept", properties: {},

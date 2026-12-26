@@ -697,9 +697,19 @@ async function persistExtractedGraph(
     // same edge-index key instead of duplicating.
     const idRemap = new Map<string, string>();
 
+    const liveNode = async (id: string, type: GraphNode["type"]) => {
+      const row = await kv.get<GraphNode>(KV.graphNodes, id);
+      if (!row || row.id !== id || row.stale || row.type !== type ||
+          (legacyResetAt && typeof row.createdAt === "string" && row.createdAt < legacyResetAt)) return null;
+      return row;
+    };
     for (const node of nodes) {
       const indexKey = nameIndexKey(node.type, node.name);
-      let existingId = await kv.get<string>(KV.graphNameIndex, indexKey);
+      const existingId = await kv.get<string>(KV.graphNameIndex, indexKey);
+      // A superseded or moved row can still be in the name index. Only
+      // a live exact match may take precedence over a cited legacy name.
+      const indexed = existingId ? await liveNode(existingId, node.type) : null;
+      let existing = indexed?.name === node.name ? indexed : null;
       const legacy = legacyNames?.get(indexKey);
       const original = legacy?.spelling;
       const legacyKey = original && nameIndexKey(node.type, original);
@@ -709,30 +719,14 @@ async function persistExtractedGraph(
       let repair: string | undefined;
       if (legacy && legacyKey && legacyKey !== indexKey) {
         const prior = await kv.get<string>(KV.graphNameIndex, legacyKey);
-        if (prior && (!existingId || existingId === prior)) {
-          const candidate = await kv.get<GraphNode>(KV.graphNodes, prior);
-          if (candidate?.type === node.type && !candidate.stale &&
+        if (prior && (!existing || existing.id === prior)) {
+          const candidate = prior === existingId ? indexed : await liveNode(prior, node.type);
+          if (candidate &&
               (candidate.name === node.name || (!candidate.literalName && candidate.name === original)) &&
               candidate.sourceObservationIds?.some(id => legacy.sources.has(id))) {
-            existingId = prior;
+            existing = candidate;
             repair = legacyKey;
           }
-        }
-      }
-
-      let existing: GraphNode | null = null;
-      if (existingId) {
-        existing = await kv.get<GraphNode>(KV.graphNodes, existingId);
-        // A stale row can still own a legacy lookup. Do not map fresh
-        // endpoints to a row that the index excludes from live membership.
-        if (existing && (existing.stale || existing.type !== node.type || (!repair && existing.name !== node.name))) existing = null;
-        if (
-          existing &&
-          legacyResetAt &&
-          typeof existing.createdAt === "string" &&
-          existing.createdAt < legacyResetAt
-        ) {
-          existing = null;
         }
       }
 

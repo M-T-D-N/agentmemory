@@ -110,6 +110,12 @@ export async function persistGraphRecords(
           const canonical = await get<string>(scope, key);
           const ids = new Set(saved?.ids ?? []);
           if (canonical) ids.add(canonical);
+          // A rename must not turn an obsolete lookup into a fallback
+          // owner. Otherwise moving the repaired row revives the bad key.
+          if (add && canonical && canonical !== id && scope === KV.graphNameIndex) {
+            const prior = await get<GraphNode>(KV.graphNodes, canonical);
+            if (!prior || prior.stale || prior.id !== canonical || nodeKey(prior) !== key) ids.delete(canonical);
+          }
           if (add) ids.add(id); else ids.delete(id);
           const members = [...ids];
           set(KV.graphMembership, memberKey, members.length ? { ids: members } : null);

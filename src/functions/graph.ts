@@ -412,15 +412,20 @@ function parseGraphXml(
     }
     // File observations use literal paths. Even a shared observation
     // cannot establish that an independently stored path was encoded.
-    if (type !== "file" && original.name && original.name !== name) {
+    const key = nameIndexKey(type, name);
+    if (type === "file" || !original.name || original.name === name) {
+      // A raw declaration of the decoded name is a competing spelling,
+      // regardless of which one was encountered first.
+      legacyNames.set(key, null);
+    } else {
       // Only citations for this encoded spelling can identify its old row.
       // Different encodings of the same name make that repair ambiguous.
-      const key = nameIndexKey(type, name);
       const spelling = scrubRecord(original.name);
       const known = legacyNames.get(key);
       if (known === undefined) legacyNames.set(key, { spelling, sources: new Set(sourceObservationIds) });
-      else if (known?.spelling === spelling) for (const id of sourceObservationIds) known.sources.add(id);
-      else legacyNames.set(key, null);
+      else if (known?.spelling === spelling) {
+        for (const id of sourceObservationIds) known.sources.add(id);
+      } else legacyNames.set(key, null);
     }
     const properties: Record<string, string> = {};
     for (const match of propsBlock.matchAll(/<property\b([^<>]*)>([^<]*)<\/property\s*>/g)) {
@@ -550,6 +555,12 @@ function parseGraphXml(
     });
   }
 
+  // Heuristics, aliases and model literals can veto a repair but never
+  // contribute evidence to one. Only the XML spelling's own refs qualify.
+  for (const entry of [...observed, ...nodes]) {
+    const decoded = decodeXmlText(entry.name);
+    if (decoded !== entry.name) legacyNames.delete(nameIndexKey(entry.type, decoded));
+  }
   return { nodes: resolved, edges, malformed, legacyNames };
 }
 
@@ -684,7 +695,6 @@ async function persistExtractedGraph(
     // endpoints to the persisted ids so edges never dangle and re-runs hit the
     // same edge-index key instead of duplicating.
     const idRemap = new Map<string, string>();
-    const batchNames = new Set(legacyNames?.size ? nodes.map(n => nameIndexKey(n.type, n.name)) : []);
 
     for (const node of nodes) {
       const indexKey = nameIndexKey(node.type, node.name);
@@ -696,7 +706,7 @@ async function persistExtractedGraph(
       // evidence and no literal spelling in the batch. Never decode a
       // stored name a second time or conflate unrelated literal filenames.
       let repair: string | undefined;
-      if (legacy && legacyKey && !batchNames.has(legacyKey)) {
+      if (legacy && legacyKey && legacyKey !== indexKey) {
         const prior = await kv.get<string>(KV.graphNameIndex, legacyKey);
         if (prior && (!existingId || existingId === prior)) {
           const candidate = await kv.get<GraphNode>(KV.graphNodes, prior);

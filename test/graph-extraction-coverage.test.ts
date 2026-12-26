@@ -203,6 +203,24 @@ describe("mem::graph-extract", () => {
     expect((await kv.list<GraphNode>(KV.graphNodes)).map(n => n.name).sort()).toEqual(["A&B", "A&amp;B"]);
   });
 
+  it.each([false, true])("keeps both names when raw and encoded declarations compete, raw first=%s", async rawFirst => {
+    const { kv, call, compress } = await setup();
+    const literal: GraphNode = { id: "literal", name: "O&apos;Brien", type: "person", properties: {},
+      createdAt: "2026-10-02T00:00:00.000Z", sourceObservationIds: ["a"] };
+    await persistGraphDelta(kv, [literal], []);
+    const entities = [
+      '<entity type="person" name="O&apos;Brien" source_refs="1"/>',
+      `<entity type="person" name="O'Brien" source_refs="2"/>`,
+    ];
+    if (rawFirst) entities.reverse();
+    compress.mockResolvedValueOnce(`<entities>${entities.join("")}</entities><relationships></relationships>`);
+    await call("mem::graph-extract", { observations: ["a", "b"].map(id => observation(id, { files: [] })) });
+    expect(await kv.get(KV.graphNodes, literal.id)).toEqual(literal);
+    const decoded = await kv.get<string>(KV.graphNameIndex, "person|O'Brien");
+    expect(decoded).toBeTruthy();
+    expect(decoded).not.toBe(literal.id);
+  });
+
   it("leaves an unrelated literal name containing an XML entity alone", async () => {
     const { kv, call, compress } = await setup();
     await persistGraphDelta(kv, [{ id: "literal", type: "concept", name: "A&amp;B", properties: {},

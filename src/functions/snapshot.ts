@@ -26,7 +26,7 @@ import { isKeyedLockHeld, withKeyedLock, withReentrantKeyedLock } from "../state
 import { isManagedImagePath } from "../utils/image-store.js";
 import { recordAudit, safeAudit } from "./audit.js";
 import { createImporter, EXPORT_COLLECTIONS } from "./export-import.js";
-import { archiveGraphKey, collectGraphRows, projectGraph, projectScoped, writeGraph } from "../state/graph-project.js";
+import { archiveGraphKey, collectGraphRows, isGraphProject, projectGraph, projectScoped, writeGraph } from "../state/graph-project.js";
 import { allSources, expandCollectedSources, expandSources, exportGraphSources, planSources } from "../state/graph-provenance.js";
 import { persistGraphRecords, validateGraphImport } from "../state/graph-ingestion.js";
 import { getImageRefCount, imageRefsOf, restoreImageRef } from "./image-refs.js";
@@ -90,7 +90,9 @@ type SnapshotArchive = Partial<ExportData> & {
 async function projectProgress(root: StateKV, sessions: Session[]) {
   const grouped = new Map<string, string[]>();
   for (const { project, id } of sessions) {
-    if (!project) continue;
+    // Imported directory names can contain surrounding whitespace. Keep
+    // the original session without borrowing a different partition's work.
+    if (!isGraphProject(project)) continue;
     const ids = grouped.get(project) ?? [];
     ids.push(id);
     grouped.set(project, ids);
@@ -117,7 +119,7 @@ function validateProjectProgress(archive: SnapshotArchive) {
   const pending = new Map((archive.sessions ?? []).map(s => [s.id, s.project]));
   for (const entry of saved) {
     const coverage = entry?.coverage;
-    if (!coverage || typeof entry.project !== "string" || !entry.project.trim() || entry.project !== entry.project.trim() ||
+    if (!coverage || !isGraphProject(entry.project) ||
         typeof coverage.sessionId !== "string" || pending.get(coverage.sessionId) !== entry.project ||
         !coverage.observations || typeof coverage.observations !== "object" || Array.isArray(coverage.observations) ||
         Object.values(coverage.observations).some(row => typeof row?.text !== "string" || typeof row.llm !== "boolean")) {

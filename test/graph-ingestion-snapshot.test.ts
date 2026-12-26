@@ -314,6 +314,32 @@ describe("Git snapshot ingestion", () => {
     } finally { vi.unstubAllEnvs(); }
   });
 
+  it.each(["project ", "   "])("R25 preserves a non-graph session with project %j during snapshot and undo", async project => {
+    const r = await setup();
+    try {
+      vi.stubEnv("AGENTMEMORY_GRAPH_SCOPE", "project");
+      const session = { id: "session", project, cwd: "/" + project, startedAt: timestamp, endedAt: timestamp,
+        status: "completed", observationCount: 1 };
+      await r.kv.set(KV.sessions, session.id, session);
+      await r.kv.set(KV.observations("session"), "seed", observation("seed", "Topic"));
+      await r.kv.set(KV.sessions, "other", { ...session, id: "other", project: "project", observationCount: 0 });
+      const partition = await projectGraph(r.kv, "project");
+      const coverage = { sessionId: "other", observations: {}, updatedAt: timestamp };
+      await partition.set(KV.graphCoverage, "other", coverage);
+      const made = await r.call("mem::snapshot-create");
+      expect(made.success, made.error).toBe(true);
+      const commitHash = made.snapshot.commitHash;
+      const archive = JSON.parse(r.git("show", commitHash + ":state.json"));
+      expect(archive.projectGraphCoverage).toEqual([{ project: "project", coverage }]);
+      const restored = await r.call("mem::snapshot-restore", { mode: "replace", commitHash });
+      expect(restored.success, restored.error).toBe(true);
+      expect(await r.kv.get(KV.sessions, "session")).toMatchObject({ project });
+      expect(await r.kv.get(KV.observations("session"), "seed")).toMatchObject({ title: "Topic" });
+      expect(await (await projectGraph(r.kv, "project")).get(KV.graphCoverage, "session")).toBeNull();
+      expect((await r.call("mem::snapshot-restore", { mode: "replace", commitHash: restored.previousCommit })).success).toBe(true);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it.each([true, false])("R24 keeps project extraction progress across replace with records=%s", async records => {
     const r = await setup();
     try {

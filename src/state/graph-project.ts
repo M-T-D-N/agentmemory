@@ -9,9 +9,13 @@ import { digest, expandCollectedSources, exportGraphSources, protectedSources } 
 
 export const projectScoped = () => getGraphScope() === "project";
 
+export function isGraphProject(project: unknown): project is string {
+  return typeof project === "string" && !!project && project === project.trim();
+}
+
 export function projectKey(project?: string): string {
   if (!projectScoped()) return "";
-  if (typeof project !== "string" || !project.trim() || project !== project.trim()) throw Error("Graph project is required");
+  if (!isGraphProject(project)) throw Error("Graph project is required");
   return Buffer.byteLength(project) + ":" + project + ":";
 }
 

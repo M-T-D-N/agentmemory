@@ -61,8 +61,12 @@ function isCompressedObservation(
   );
 }
 
-// Recovery names a session that has no title yet. That is no new activity.
-function sessionRevision({ title: _title, titleAt: _titleAt, agentTitleAt: _agentTitleAt, fallbackTitle: _fallbackTitle, ...rest }: Session): string {
+// Recovery can assign a title and admit the first graph grant. Check a
+// previously established graph identity separately from session activity.
+function sessionRevision({
+  title: _title, titleAt: _titleAt, agentTitleAt: _agentTitleAt, fallbackTitle: _fallbackTitle,
+  graphInstanceId: _instance, ...rest
+}: Session): string {
   return JSON.stringify(rest);
 }
 
@@ -182,6 +186,7 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
             if (!observations) continue;
 
             const revision = sessionRevision(session);
+            const instance = session.graphInstanceId;
             const observationsRevision = JSON.stringify(observations);
             let recovered = false;
             const hasCompressedObservations = observations.some(
@@ -202,6 +207,7 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
               const removed = await withKeyedLock(`obs:${session.id}`, async () => {
                 const current = await kv.get<Session>(KV.sessions, session.id);
                 if (!current || sessionRevision(current) !== revision) return false;
+                if (instance !== current.graphInstanceId && (!recovered || instance !== undefined)) return false;
                 const currentObservations = await kv.list(KV.observations(session.id));
                 if (JSON.stringify(currentObservations) !== observationsRevision) return false;
                 await kv.delete(KV.summaryRepairs, session.id);

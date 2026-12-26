@@ -164,6 +164,45 @@ describe("mem::graph-extract", () => {
     expect(await kv.get(KV.graphNameIndex, "function|run&lt;A&gt;")).toBeNull();
   });
 
+  it.each([false, true])("never borrows citations from a different XML spelling, raw first=%s", async rawFirst => {
+    const { kv, call, compress } = await setup();
+    const literal: GraphNode = { id: "literal", name: "A&amp;B", type: "concept", properties: {},
+      createdAt: "2026-10-02T00:00:00.000Z", sourceObservationIds: ["literal-source"] };
+    const main: GraphNode = { ...literal, id: "main", name: "main", type: "function" };
+    await persistGraphDelta(kv, [literal, main], [{ id: "old-edge", sourceNodeId: main.id,
+      targetNodeId: literal.id, type: "uses", weight: 1, createdAt: literal.createdAt,
+      sourceObservationIds: ["literal-source"] }]);
+    const entities = [
+      '<entity type="concept" name="A&amp;B" source_refs="2"/>',
+      '<entity type="concept" name="A&B" source_refs="1"/>',
+    ];
+    if (rawFirst) entities.reverse();
+    compress.mockResolvedValueOnce(`<entities>${entities.join("")}</entities><relationships></relationships>`);
+    await call("mem::graph-extract", { observations: [
+      observation("literal-source", { files: [], concepts: ["A&B"] }),
+      observation("other", { files: [] }),
+    ] });
+    expect(await kv.get(KV.graphNodes, literal.id)).toEqual(literal);
+    expect(await kv.get(KV.graphNameIndex, "concept|A&amp;B")).toBe(literal.id);
+    const decoded = await kv.get<string>(KV.graphNameIndex, "concept|A&B");
+    expect(decoded).toBeTruthy();
+    expect(decoded).not.toBe(literal.id);
+    expect(await kv.get(KV.graphEdges, "old-edge")).toMatchObject({ targetNodeId: literal.id });
+  });
+
+  it("never decodes a known literal concept again when its earlier spelling is omitted", async () => {
+    const { kv, call, compress } = await setup();
+    const input = { observations: [observation("a", { files: [] })] };
+    compress.mockResolvedValueOnce(answer("A&amp;amp;B"));
+    await call("mem::graph-extract", input);
+    const literal = await kv.get<string>(KV.graphNameIndex, "concept|A&amp;B");
+    expect(literal).toBeTruthy();
+    compress.mockResolvedValueOnce(answer("A&amp;B"));
+    await call("mem::graph-extract", input);
+    expect(await kv.get(KV.graphNameIndex, "concept|A&amp;B")).toBe(literal);
+    expect((await kv.list<GraphNode>(KV.graphNodes)).map(n => n.name).sort()).toEqual(["A&B", "A&amp;B"]);
+  });
+
   it("leaves an unrelated literal name containing an XML entity alone", async () => {
     const { kv, call, compress } = await setup();
     await persistGraphDelta(kv, [{ id: "literal", type: "concept", name: "A&amp;B", properties: {},

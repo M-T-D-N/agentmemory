@@ -344,6 +344,8 @@ function addsNothing(
     Object.entries(incoming.properties ?? {}).every(([key, value]) => existing.properties?.[key] === value);
 }
 
+type LegacySpellings = Map<string, { spelling: string; sources: Set<string> } | null>;
+
 function parseGraphXml(
   response: string,
   observationIds: string[],
@@ -353,7 +355,7 @@ function parseGraphXml(
   nodes: GraphNode[];
   edges: GraphEdge[];
   malformed: boolean;
-  legacyNames: Map<string, string>;
+  legacyNames: LegacySpellings;
 } {
   const xml = answerText(response, "entities", "relationships");
   const nodes: GraphNode[] = [];
@@ -378,7 +380,7 @@ function parseGraphXml(
   };
 
   const observed = [...heuristicNodes, ...aliases];
-  const legacyNames = new Map<string, string>();
+  const legacyNames: LegacySpellings = new Map();
   const uncitedTypes = new Map<string, Set<string>>();
   const invalidCitations = new Set<string>();
   const addEntity = (rawAttrs: string, propsBlock = ""): void => {
@@ -411,7 +413,14 @@ function parseGraphXml(
     // File observations use literal paths. Even a shared observation
     // cannot establish that an independently stored path was encoded.
     if (type !== "file" && original.name && original.name !== name) {
-      legacyNames.set(nameIndexKey(type, name), scrubRecord(original.name));
+      // Only citations for this encoded spelling can identify its old row.
+      // Different encodings of the same name make that repair ambiguous.
+      const key = nameIndexKey(type, name);
+      const spelling = scrubRecord(original.name);
+      const known = legacyNames.get(key);
+      if (known === undefined) legacyNames.set(key, { spelling, sources: new Set(sourceObservationIds) });
+      else if (known?.spelling === spelling) for (const id of sourceObservationIds) known.sources.add(id);
+      else legacyNames.set(key, null);
     }
     const properties: Record<string, string> = {};
     for (const match of propsBlock.matchAll(/<property\b([^<>]*)>([^<]*)<\/property\s*>/g)) {
@@ -654,7 +663,7 @@ async function persistExtractedGraph(
   kv: StateKV,
   rawNodes: GraphNode[],
   rawEdges: GraphEdge[],
-  legacyNames?: ReadonlyMap<string, string>,
+  legacyNames?: LegacySpellings,
 ): Promise<{ newNodeCount: number; newEdgeCount: number }> {
   kv = await pinGraphState(kv);
   const nodes = rawNodes.map((node) => scrubRecord(node));
@@ -675,31 +684,24 @@ async function persistExtractedGraph(
     // endpoints to the persisted ids so edges never dangle and re-runs hit the
     // same edge-index key instead of duplicating.
     const idRemap = new Map<string, string>();
-    // Decide identity before the first mention can create the decoded
-    // name. A later citation in this batch may be the one that overlaps.
-    const batchNames = new Map<string, Set<string>>();
-    if (legacyNames?.size) for (const node of nodes) {
-      const key = nameIndexKey(node.type, node.name);
-      const sources = batchNames.get(key) ?? new Set<string>();
-      for (const id of node.sourceObservationIds ?? []) sources.add(id);
-      batchNames.set(key, sources);
-    }
+    const batchNames = new Set(legacyNames?.size ? nodes.map(n => nameIndexKey(n.type, n.name)) : []);
 
     for (const node of nodes) {
       const indexKey = nameIndexKey(node.type, node.name);
       let existingId = await kv.get<string>(KV.graphNameIndex, indexKey);
-      const original = legacyNames?.get(indexKey);
+      const legacy = legacyNames?.get(indexKey);
+      const original = legacy?.spelling;
       const legacyKey = original && nameIndexKey(node.type, original);
       // Only repair a spelling seen in this XML response, with shared
       // evidence and no literal spelling in the batch. Never decode a
       // stored name a second time or conflate unrelated literal filenames.
       let repair: string | undefined;
-      if (legacyKey && !batchNames.has(legacyKey)) {
+      if (legacy && legacyKey && !batchNames.has(legacyKey)) {
         const prior = await kv.get<string>(KV.graphNameIndex, legacyKey);
         if (prior && (!existingId || existingId === prior)) {
           const candidate = await kv.get<GraphNode>(KV.graphNodes, prior);
-          if (candidate?.type === node.type && (candidate.name === original || candidate.name === node.name) &&
-              candidate.sourceObservationIds?.some(id => batchNames.get(indexKey)?.has(id))) {
+          if (candidate?.type === node.type && (candidate.name === node.name || (!candidate.literalName && candidate.name === original)) &&
+              candidate.sourceObservationIds?.some(id => legacy.sources.has(id))) {
             existingId = prior;
             repair = legacyKey;
           }
@@ -722,8 +724,9 @@ async function persistExtractedGraph(
 
       if (existing) {
         idRemap.set(node.id, existing.id);
-        if (!repair && addsNothing(existing, node)) continue;
+        if (!repair && (!node.literalName || existing.literalName) && addsNothing(existing, node)) continue;
         const merged = mergeNode(existing, node, capturedAt);
+        if (node.literalName) merged.literalName = true;
         if (repair) {
           // Install the new lookup before retiring the old spelling so a
           // retry after an interrupted write can finish the same repair.
@@ -1061,7 +1064,7 @@ export function registerGraphFunction(
     let nodes: GraphNode[] = [];
     let edges: GraphEdge[] = [];
     let conceptAliases: GraphNode[] = [];
-    let legacyNames: Map<string, string> | undefined;
+    let legacyNames: LegacySpellings | undefined;
     try {
       ({ nodes, edges, conceptAliases } = extractGraphHeuristics(observations));
     } catch (err) {
@@ -1092,6 +1095,9 @@ export function registerGraphFunction(
 
     const counts = { nodes: nodes.length, edges: edges.length };
     if (counts.nodes === 0 && counts.edges === 0) return { ...counts, newNodes: 0, newEdges: 0, outcome, llmError };
+    // These names are already decoded or came directly from observations.
+    // Remember the distinction only where another decode could change one.
+    for (const node of nodes) if (decodeXmlText(node.name) !== node.name) node.literalName = true;
     const { newNodeCount, newEdgeCount } = await persistExtractedGraph(kv, nodes, edges, legacyNames);
     await recordAudit(kv, "observe", "mem::graph-extract", obsIds, {
       nodesExtracted: counts.nodes,

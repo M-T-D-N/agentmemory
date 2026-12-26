@@ -216,6 +216,59 @@ it("does not guess the identity of an old clipped prompt from its prefix, size o
   expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
 });
 
+async function clippedBeforeUpgrade(message: string, visible: string) {
+  const fixture = legacyPrompt(message);
+  const { kv, publish, observationId } = fixture;
+  await publish();
+  const row = (await kv.get<CompressedObservation>(KV.observations("s"), observationId))!;
+  const { normalizeObservationSource } = await import("../src/functions/observation-source.js");
+  const size = Buffer.byteLength(JSON.stringify({ ...row.source, userPrompt: visible, truncated: true }));
+  const source = normalizeObservationSource(row.source, size);
+  expect(source).toMatchObject({ truncated: true, userPrompt: visible });
+  await kv.set(KV.observations("s"), observationId, {
+    ...row, source, codexTurn: { turnId: "a", role: "user", event: "prompt_submit" },
+  });
+  return fixture;
+}
+
+it.each(["pass", "password=", "[REDACT"])("defers a legacy replay clipped during redaction at %s", async cut => {
+  const prefix = "please check\r\n";
+  const secret = cut.startsWith("[") ? "<private>test</private>" : "password=canary";
+  const { kv, send, recover } = await clippedBeforeUpgrade(prefix + secret + "\nmore", prefix + cut);
+  expect(await send()).toMatchObject({ status: "rejected", retryable: true });
+  await expect(recover()).rejects.toThrow("Codex capture refused");
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(1);
+});
+
+it.each([
+  ["cafe\u0301 and more", "cafe", "café and more"],
+  ["\u1112\u1161\u11ab글", "\u1112\u1161", "한글"],
+])("defers a normalized replay cut within a combining character in %s", async (message, visible, replay) => {
+  const { kv, send } = await clippedBeforeUpgrade(message, visible);
+  expect(await send(replay)).toMatchObject({ status: "rejected", retryable: true });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(1);
+});
+
+it("accepts a change after a complete redaction marker in the visible prefix", async () => {
+  const { kv, send } = await clippedBeforeUpgrade("password=canary\nfirst words", "password=canary\nfirst");
+  expect(await send("[REDACTED_SECRET]\nsecond")).toMatchObject({ status: "accepted" });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+});
+
+it.each(["short", "short…", "short\n"])("accepts a shorter follow-up before the end of a clipped legacy preview %j", async prompt => {
+  const { kv, send, sdk } = await clippedBeforeUpgrade(prompt + " more text", prompt + " more");
+  writeFileSync(options().path, line("session_meta", { id: "s" }) +
+    line("event_msg", { type: "user_message", turn_id: "a", message: prompt }));
+  const save = vi.fn(async (_cursor: TurnCheckpoint) => {});
+  const result = await reconcileTurns({ ...options(), dryRun: false }, {
+    withExclusionGuard: async (_, work) => work(), invoke: (name, input) => sdk.trigger(name, input), save,
+  });
+  expect(result.confirmed).toBe(1);
+  expect(save).toHaveBeenCalledOnce();
+  expect(await send(prompt)).toMatchObject({ status: "duplicate" });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+});
+
 it("persists the address of a clipped legacy inbox retry before the prompt ledger is pruned", async () => {
   const prefix = "word ".repeat(6000);
   const { sdk, kv, rec, send, observationId } = legacyPrompt(prefix + "one");

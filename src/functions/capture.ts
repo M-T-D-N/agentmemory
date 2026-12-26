@@ -357,6 +357,27 @@ export function registerCaptureFunctions(
 
   const ambiguousPrompt = new Error("Cannot verify clipped legacy prompt");
 
+  // A historical prefix can disprove a replay, never prove one. Test the
+  // literal prefix before scrubbing it: clipping can split a credential.
+  function distinctFromPreview(input: string, preview: string) {
+    if (stripPrivateData(input).startsWith(preview)) return false;
+    // Decomposition keeps the visible portion comparable if a combining
+    // mark or the rest of a Hangul syllable fell outside the byte budget.
+    const prefix = scrubImportText(preview).trim().normalize("NFD");
+    const prompt = scrubImportText(input).trim().normalize("NFD");
+    if (prompt.startsWith(prefix)) return false;
+    if (prefix.startsWith(prompt)) return true;
+
+    // Reconciliation may already have replaced the entire field with a
+    // marker. A mismatch inside that marker leaves the prefix ambiguous.
+    let at = 0;
+    while (at < prefix.length && at < prompt.length && prefix[at] === prompt[at]) at++;
+    const marker = prompt.lastIndexOf("[REDACTED", at);
+    return marker < 0 || !["[REDACTED]", "[REDACTED_SECRET]"].some(
+      token => prompt.startsWith(token, marker) && at < marker + token.length,
+    );
+  }
+
   // Before follow-ups, one key identified every user message in the turn.
   // An expired receipt must not cause a second observation on replay.
   async function priorTurnPrompt(project: string, sessionId: string, prior: string, key: string, input: unknown) {
@@ -393,9 +414,10 @@ export function registerCaptureFunctions(
     }
     // Pre-upgrade previews may rule out a match. Neither their byte count
     // nor a whitespace-folded ledger proves that the unseen suffix matches.
-    const prefix = scrubImportText(preview?.split("…", 1)[0] ?? "").trim();
-    const prompt = scrubImportText(input).trim();
-    if (prefix && !prompt.startsWith(prefix) && !prefix.startsWith(prompt)) return;
+    // Only retained previews splice their tail onto the first 2000 code
+    // units. The split can drop a dangling surrogate at the join.
+    const visible = row.turnText ? preview?.slice(0, 1999) : preview;
+    if (visible && distinctFromPreview(input, visible)) return;
     throw ambiguousPrompt;
   }
 

@@ -1,3 +1,4 @@
+import { recallError, recallOptions } from "../state/recall-filter.js";
 import type { IIIClient } from "iii-sdk";
 import type { HttpRequest } from "@iii-dev/helpers/http";
 import type { StateKV } from "../state/kv.js";
@@ -137,6 +138,10 @@ export function registerMcpEndpoints(
       const proxyIsolated =
         req.body.agentScope === "isolated" && proxyAgentId !== undefined;
 
+      if (["memory_recall", "memory_smart_search", "memory_timeline"].includes(name)) {
+        const error = recallError(args);
+        if (error) return { status_code: 400, body: { isError: true, content: [{ type: "text", text: error }] } };
+      }
       if (isSlotTool(name) && !slotsEnabled) return slotsDisabledResponse();
 
       try {
@@ -192,7 +197,7 @@ export function registerMcpEndpoints(
               callerAgentId: proxyIsolated ? proxyAgentId : undefined,
               project: asNonEmptyString(args.project),
               cwd: asNonEmptyString(args.cwd),
-              targetLayer: args.targetLayer ?? "all",
+              targetLayer: args.targetLayer ?? "all", ...recallOptions(args),
             } });
             const text = JSON.stringify(result, null, format === "evidence" ? 0 : 2);
             return {
@@ -381,7 +386,7 @@ export function registerMcpEndpoints(
                 sessionId: asNonEmptyString(args.sessionId),
                 source: asNonEmptyString(args.source),
                 includeLessons: typeof args.includeLessons === "boolean" ? args.includeLessons : undefined,
-                targetLayer: args.targetLayer ?? "all",
+                targetLayer: args.targetLayer ?? "all", ...recallOptions(args),
               },
             });
             return {
@@ -428,6 +433,7 @@ export function registerMcpEndpoints(
               };
             }
             const result = await sdk.trigger({ function_id: "mem::timeline", payload: {
+              ...recallOptions(args),
               anchor: args.anchor,
               project: (args.project as string) || undefined,
               before: (args.before as number) || 5,

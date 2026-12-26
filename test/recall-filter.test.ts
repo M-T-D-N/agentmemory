@@ -1,0 +1,394 @@
+import { afterEach, expect, it, vi } from "vitest";
+import { mockSdk, mockKV } from "./helpers/mocks.js";
+import { KV } from "../src/state/schema.js";
+import { registerSearchFunction, getSearchIndex, setHybridRanker } from "../src/functions/search.js";
+import { registerSmartSearchFunction } from "../src/functions/smart-search.js";
+import { registerTimelineFunction } from "../src/functions/timeline.js";
+import { HybridSearch } from "../src/state/hybrid-search.js";
+import { GraphRetrieval } from "../src/functions/graph-retrieval.js";
+import { VectorIndex } from "../src/state/vector-index.js";
+import * as access from "../src/functions/access-tracker.js";
+import { writeTurnText } from "../src/functions/observation-source.js";
+import { createGraphIndexState } from "./helpers/graph-index-state.js";
+import { initializeGraphIndex } from "../src/state/graph-retrieval-index.js";
+import { registerApiTriggers } from "../src/triggers/api.js";
+import { registerMcpEndpoints } from "../src/mcp/server.js";
+import { address } from "../src/functions/lifecycle.js";
+
+const idx = getSearchIndex();
+const query = "midpointfixture";
+const stamp = "2026-12-01T00:00:00Z";
+const user = { author: "user", sourceKind: "question", trackAccess: false };
+function row(id: string, role = "assistant", sessionId = "s"): any {
+  return {
+    id,
+    type: "conversation",
+    timestamp: stamp,
+    title: role === "user" ? "short" : query,
+    narrative: role === "user" ? query : query.repeat(4),
+    sessionId,
+    importance: 1,
+    concepts: [],
+    facts: [],
+    files: [],
+    ...(role ? { codexTurn: { turnId: id, role, event: role === "user" ? "prompt_submit" : "stop" } } : {}),
+  };
+}
+afterEach(() => {
+  setHybridRanker(null);
+  idx.clear();
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
+function setup() {
+  const kv = mockKV(),
+    sdk = mockSdk({ looseTrigger: true });
+  const hybrid = new HybridSearch(idx, null, null, kv as never, 1, 0, 0);
+  registerSearchFunction(sdk as never, kv as never);
+  registerSmartSearchFunction(sdk as never, kv as never, hybrid.search.bind(hybrid));
+  registerTimelineFunction(sdk as never, kv as never);
+  const call = (id: string, data: object) => sdk.trigger("mem::" + id, data) as Promise<any>;
+  return { kv, sdk, call };
+}
+const corpus = () => [
+  ...Array.from({ length: 100 }, (_, i) => row("obs_" + i)),
+  row("obs_unknown", ""),
+  row("obs_user", "user"),
+];
+it.each(["keyword", "hybrid", "vector", "graph"])("selects the question before topK in %s", async (mode) => {
+  const { kv } = createGraphIndexState();
+  const vectors = new VectorIndex();
+  const all = corpus();
+  for (const r of all) {
+    await kv.set(KV.observations("s"), r.id, r);
+    if (mode !== "vector") idx.add(r);
+    vectors.add(r.id, "s", new Float32Array([1, r.id === "obs_user" ? 0.1 : 0]));
+  }
+  const accepts = idx.scopeFilter(undefined, undefined, user as any);
+  if (mode === "keyword") {
+    expect(idx.search(query, 1, "all", accepts).map((x) => x.obsId)).toEqual(["obs_user"]);
+    expect(idx.search(query, 200, "all", accepts)).toHaveLength(1);
+  } else if (mode === "graph") {
+    await initializeGraphIndex(kv, { status: "ready" });
+    await kv.set(KV.graphNodes, "n", {
+      id: "n",
+      name: "fixture",
+      type: "concept",
+      properties: {},
+      createdAt: stamp,
+      sourceObservationIds: all.map((r) => r.id),
+    });
+    const graph = new GraphRetrieval(
+      kv,
+      () => "observation",
+      () => "s",
+    );
+    const results = await graph.createQuery(undefined, user as any).searchByEntities(["fixture"], 1, 1);
+    expect(results.map((r) => r.obsId)).toEqual(["obs_user"]);
+  } else {
+    const hybrid = new HybridSearch(
+      idx,
+      vectors,
+      { embed: async () => new Float32Array([1, 0]) } as never,
+      kv,
+      0.4,
+      0.6,
+      0,
+    );
+    const hits = await hybrid.search(query, 1, "all", undefined, { ...user, accepts } as any);
+    expect(hits.map((h) => h.observation.id)).toEqual(["obs_user"]);
+  }
+});
+it.each(["search", "timeline", "smart-search"])(
+  "never schedules access for %s read-only calls",
+  async (name) => {
+    const { kv, call } = setup(),
+      r = row("obs_user", "user");
+    await kv.set(KV.sessions, "s", { id: "s", project: "p" });
+    await kv.set(KV.observations("s"), r.id, r);
+    idx.add(r);
+    const log = { memoryId: r.id, count: 9, lastAt: stamp, recent: [1, 2] };
+    await kv.set(KV.accessLog, r.id, structuredClone(log));
+    const writes = vi.spyOn(kv, "set");
+    const spy = vi.spyOn(access, "recordAccessBatch");
+    const args = { query, anchor: stamp, includeLessons: false };
+    const reply = await call(name, { ...args, ...user });
+    expect(reply.results ?? reply.entries).toHaveLength(1);
+    expect(spy).not.toHaveBeenCalled();
+    await new Promise((r) => setImmediate(r));
+    expect(await kv.get(KV.accessLog, r.id)).toEqual(log);
+    expect(writes.mock.calls.filter(([scope]) => scope === KV.accessLog)).toHaveLength(0);
+    await call(name, args);
+    expect(spy).toHaveBeenCalledTimes(1);
+  },
+);
+it("separates matching middle passages of retained questions and final answers", async () => {
+  const { kv, call } = setup();
+  for (const role of ["assistant", "user"]) {
+    const r = row("obs_" + role, role);
+    r.title = r.narrative = "preview";
+    const text = await writeTurnText(
+      kv as never,
+      r,
+      "문".repeat(15000) + " " + query + " " + "끝".repeat(15000),
+    );
+    await kv.set(KV.observations("s"), r.id, r);
+    idx.add(r, "observation", undefined, text);
+  }
+  for (const [sourceKind, author] of [
+    ["question", "user"],
+    ["answer", "assistant"],
+  ]) {
+    const result = await call("smart-search", {
+      query,
+      sourceKind,
+      author,
+      trackAccess: false,
+      includeLessons: false,
+    });
+    expect(result.results.map((x: any) => x.obsId)).toEqual(["obs_" + author]);
+  }
+});
+it.each([
+  ["search", "memory_recall"],
+  ["smart-search", "memory_smart_search"],
+  ["timeline", "memory_timeline"],
+])("validates and forwards options on %s", async (route, name) => {
+  const { kv, sdk } = setup();
+  registerApiTriggers(sdk as never, kv as never);
+  registerMcpEndpoints(sdk as never, kv as never);
+  const handler = vi.fn(async () => ({ entries: [], results: [] }));
+  sdk.registerFunction("mem::" + route, handler);
+  const request = async (extra: object) => {
+    const args = { query, anchor: stamp, ...extra };
+    return [
+      await sdk.trigger("api::" + route, { headers: {}, body: args }),
+      await sdk.trigger("mcp::tools::call", { headers: {}, body: { name, arguments: args } }),
+    ] as any;
+  };
+  for (const invalid of [
+    { trackAccess: "false" },
+    { trackAccess: null },
+    { author: "self" },
+    { sourceKind: "prompt" },
+  ]) {
+    const [http, mcp] = await request(invalid);
+    expect(http.status_code).toBe(400);
+    expect(mcp.body.isError).toBe(true);
+  }
+  expect(handler).not.toHaveBeenCalled();
+  await request(user);
+  expect(handler).toHaveBeenCalledTimes(2);
+  for (const args of handler.mock.calls) expect((args as any)[0]).toMatchObject(user);
+});
+
+it("revalidates project, exclusions, live versions and turn identity before injection", async () => {
+  const { call, kv } = setup();
+  const r = row("obs_answer"),
+    other = row("obs_other", "assistant", "b");
+  for (const [project, rec] of [
+    ["p", r],
+    ["b", other],
+  ] as const) {
+    await kv.set(KV.sessions, rec.sessionId, { id: rec.sessionId, project });
+    await kv.set(KV.observations(rec.sessionId), rec.id, {
+      ...rec,
+      narrative: project === "p" ? "first version" : "foreign",
+    });
+    idx.add(rec);
+  }
+  const ask = (turnId: string) =>
+    call("search", {
+      query,
+      project: "p",
+      trackAccess: false,
+      promptRecall: { sessionId: "thread", turnId },
+    });
+  const outputs = await Promise.all([ask("t"), ask("t")]);
+  expect(outputs.filter((x) => x.context)).toHaveLength(1);
+  expect(outputs.find((x) => x.context).context).toContain("first version");
+  expect(outputs.find((x) => x.context).context).not.toContain("foreign");
+  expect((await ask("unchanged")).context).toBe("");
+  const scope = KV.observations("s");
+  await kv.set(scope, r.id, { ...r, narrative: "second version" });
+  expect((await ask("t2")).context).toContain("second version");
+  await kv.set(KV.lifecycle, "active", true);
+  const key = address("p", "observation", r.id, "s");
+  await kv.set(KV.lifecycle, key, { phase: "hidden" });
+  expect((await ask("t3")).context).toBe("");
+  await kv.set(KV.lifecycle, key, { op: "forget:job" });
+  expect((await ask("t4")).context).toBe("");
+  await kv.delete(KV.lifecycle, key);
+  await kv.delete(scope, r.id);
+  expect((await ask("t5")).context).toBe("");
+  await kv.set(scope, r.id, { ...r, narrative: "latest" });
+  const get = kv.get.bind(kv);
+  const spy = vi.spyOn(kv, "get").mockImplementation(async (s, k) => {
+    if (s === KV.lifecycle) throw Error("offline");
+    return get(s, k) as any;
+  });
+  await expect(ask("retry")).rejects.toThrow("offline");
+  spy.mockRestore();
+  expect((await ask("retry")).context).toContain("latest");
+});
+
+it("hydrates legacy keyword origins before hybrid ranking", async () => {
+  const { kv, call } = setup();
+  for (const r of corpus()) {
+    await kv.set(KV.observations("s"), r.id, r);
+    idx.add(r);
+  }
+  const old = JSON.parse(idx.serialize());
+  for (const [, entry] of old.entries) delete entry.origin;
+  idx.restoreFrom(
+    (await import("../src/state/search-index.js")).SearchIndex.deserialize(JSON.stringify(old)),
+  );
+  await kv.delete(KV.observations("s"), "obs_0");
+  const reply = await call("smart-search", { query, limit: 1, ...user });
+  expect(reply.results.map((x: any) => x.obsId)).toEqual(["obs_user"]);
+  expect(idx.scopeFilter(undefined, undefined, user as any)!("obs_0")).toBe(false);
+});
+it("blocks interrupted archive rows before search, expansion and timeline delivery", async () => {
+  const { kv, call } = setup(),
+    r = row("obs_user", "user");
+  await kv.set(KV.sessions, "s", { id: "s", project: "p" });
+  await kv.set(KV.observations("s"), r.id, r);
+  idx.add(r);
+  await kv.set(KV.lifecycle, "active", true);
+  await kv.set(KV.lifecycle, address("p", "observation", r.id, "s"), { phase: "moving" });
+  const args = { query, project: "p", anchor: stamp, ...user };
+  expect((await call("search", args)).results).toEqual([]);
+  expect((await call("smart-search", { ...args, expandIds: [r.id] })).results).toEqual([]);
+  expect((await call("timeline", args)).entries).toEqual([]);
+});
+it("treats memory as derived and never assumes an unknown author is a user", async () => {
+  const { call, kv } = setup(),
+    r = row("obs_unknown", "");
+  await kv.set(KV.observations("s"), r.id, r);
+  idx.add(r);
+  const args = { query, includeLessons: false, trackAccess: false };
+  expect((await call("smart-search", { ...args, author: "user" })).results).toHaveLength(0);
+  expect(
+    (await call("smart-search", { ...args, sourceKind: "derived", author: "unknown" })).results,
+  ).toHaveLength(1);
+});
+
+it.each([false, true])("retries failed prompt lookups with fresh text (hybrid=%s)", async (hybrid) => {
+  const { call, kv } = setup();
+  if (hybrid) {
+    const ranker = new HybridSearch(idx, null, null, kv as never, 1, 0, 0);
+    setHybridRanker(ranker.search.bind(ranker));
+  }
+  const r = row("obs_offline");
+  const scope = KV.observations("s");
+  await kv.set(KV.sessions, "s", { id: "s", project: "p" });
+  await kv.set(scope, r.id, r);
+  idx.add(r);
+  const read = kv.get.bind(kv);
+  const fault = vi.spyOn(kv, "get").mockImplementation(async (s, k) => {
+    if (s === scope) throw Error("source unavailable");
+    return read(s, k) as any;
+  });
+  const ask = () =>
+    call("search", {
+      query,
+      project: "p",
+      trackAccess: false,
+      promptRecall: { sessionId: "thread", turnId: "read-fault" },
+    });
+  await expect(ask()).rejects.toThrow("source unavailable");
+  fault.mockRestore();
+  await kv.set(scope, r.id, { ...r, narrative: "recovered text" });
+  expect((await ask()).context).toBe("recovered text");
+});
+
+it("hides interrupted archives by default across ordinary recall", async () => {
+  const { kv, call } = setup(), r = row("obs_visible");
+  await kv.set(KV.sessions, "s", { id: "s", project: "p" });
+  await kv.set(KV.observations("s"), r.id, r);
+  idx.add(r);
+  await kv.set(KV.lifecycle, "active", true);
+  await kv.set(KV.lifecycle, address("p", "observation", r.id, "s"), { phase: "moving" });
+  const args = { query, project: "p", anchor: stamp };
+  expect.soft((await call("search", args)).results).toEqual([]);
+  expect.soft((await call("smart-search", { ...args, expandIds: [r.id] })).results).toEqual([]);
+  expect.soft((await call("timeline", args)).entries).toEqual([]);
+});
+it("keeps looking when final graph authorization changes", async () => {
+  const { kv } = createGraphIndexState();
+  await initializeGraphIndex(kv, {status:"ready"});
+  const ids = ["obs_first", "obs_second"];
+  for (const id of ids) await kv.set(KV.observations("s"), id, row(id,"user"));
+  await kv.set(KV.graphNodes, "n", {id:"n", name:"fixture", type:"concept", createdAt:stamp,
+    properties:{}, sourceObservationIds:ids});
+  const graph = new GraphRetrieval(kv, () => "observation", () => "s");
+  let checks = 0;
+  const hits = await graph.createQuery(async r => r.id !== ids[0] || ++checks === 1, user as any)
+    .searchByEntities(["fixture"],1,1);
+  expect(hits.map(h=>h.obsId)).toEqual(["obs_second"]);
+});
+it("uses the synthetic memory owner for vector hits even with an attached session", async () => {
+  const { kv } = setup(), v = new VectorIndex();
+  const mem = {id:"mem_item", content:query, title:"derived", sessionId:"attached", createdAt:stamp,
+    tags:[], type:"fact", isLatest:true};
+  await kv.set(KV.memories,mem.id,mem);
+  v.add(mem.id,"memory",new Float32Array([1,0]));
+  const h = new HybridSearch(idx,v,{embed: async()=>new Float32Array([1,0])} as never,kv as never,0,1,0);
+  expect((await h.search(query,1,"all",undefined,{sourceKind:"derived"})).map(r=>r.observation.id)).toEqual([mem.id]);
+});
+it("retires missing legacy origins after one lookup", async () => {
+  const { kv } = setup();
+  idx.add(row("obs_missing"));
+  const old = JSON.parse(idx.serialize());
+  for (const [,entry] of old.entries) delete entry.origin;
+  idx.restoreFrom((await import("../src/state/search-index.js")).SearchIndex.deserialize(JSON.stringify(old)));
+  const reads = vi.spyOn(kv,"get");
+  await idx.prepareOrigins(kv as never,user as any);
+  await idx.prepareOrigins(kv as never,user as any);
+  expect(reads.mock.calls.filter(([,k])=>k==="obs_missing")).toHaveLength(1);
+});
+it("retains verified versions across topics and fills past cached prompt hits", async () => {
+  const { promptContext } = await import("../src/functions/prompt-context.js");
+  const { kv } = setup();
+  await kv.set(KV.sessions,"s",{id:"s",project:"p"});
+  const hits = Array.from({length:7},(_,i)=>({observation:{...row("obs_"+i),narrative:"text"+i},sessionId:"s",layer:"observation"}));
+  for(const h of hits) await kv.set(KV.observations("s"),h.observation.id,h.observation);
+  const ask = async (turnId:string, list:typeof hits) => (await promptContext(kv as never,list as never,"p",{sessionId:"s",turnId})).context;
+  expect(await ask("a",hits.slice(0,5))).toContain("text4");
+  expect.soft(await ask("b",hits)).toBe("text5\n\ntext6");
+  await ask("c",hits.slice(6));
+  expect.soft(await ask("d",hits.slice(0,1))).toBe("");
+  await kv.set(KV.observations("s"),"obs_0",{...hits[0].observation,eventId:"self"});
+  expect.soft(await ask("self",hits.slice(0,1))).toBe("");
+  expect((await promptContext(kv as never,hits.slice(0,1) as never,"p",
+    {sessionId:"s",turnId:"legacy",eventId:"self"}))?.context).toBe("");
+});
+it("fills prompt context beyond the requested five cached results via mem::search", async () => {
+  const {kv,call}=setup();
+  await kv.set(KV.sessions,"s",{id:"s",project:"p"});
+  for(let i=0;i<6;i++){
+    const r={...row("obs_"+i),narrative:"body"+i};
+    await kv.set(KV.observations("s"),r.id,r); idx.add(r);
+  }
+  const ask = (turnId:string) => call("search",{query,project:"p",limit:5,trackAccess:false,promptRecall:{sessionId:"s",turnId}});
+  const first=(await ask("one")).context.split("\n\n");
+  expect(first).toHaveLength(5);
+  expect(new Set([...first,(await ask("two")).context].filter(Boolean)).size).toBe(6);
+});
+it("uses retained middle text as a timeline anchor", async () => {
+  const {kv,call}=setup(), r=row("obs_long","user");
+  await kv.set(KV.sessions,"s",{id:"s",project:"p"});
+  r.narrative="short";
+  await writeTurnText(kv as never,r,"한".repeat(20000)+query+"끝".repeat(20000));
+  await kv.set(KV.observations("s"),r.id,r);
+  expect((await call("timeline",{anchor:query,...user})).entries).toHaveLength(1);
+});
+it("rejects malformed MCP arguments before dispatch", async () => {
+  const {kv,sdk}=setup();
+  registerMcpEndpoints(sdk as never,kv as never);
+  for(const args of [null, [], 2, "invalid", false]){
+    const result:any=await sdk.trigger("mcp::tools::call",{headers:{},body:{name:"memory_recall",arguments:args}});
+    expect(result.body.isError).toBe(true);
+    expect(result.body.content[0].text).toMatch(/object/);
+  }
+});

@@ -6,6 +6,9 @@ import { lookupObservationSession } from "../state/obs-index.js";
 import { memoryToObservation } from "../state/memory-utils.js";
 import { createGraphIndexReader, getGraphIndexStatus, normalizeGraphIndexText, type GraphIndexReader } from "../state/graph-retrieval-index.js";
 
+import { recallVisibility } from "./recall-visibility.js";
+import { matchesRecall, type RecallOptions } from "../state/recall-filter.js";
+
 export interface GraphRetrievalResult {
   obsId: string;
   sessionId: string;
@@ -45,8 +48,14 @@ export class GraphRetrieval {
     private sessionOf?: (id: string) => string | undefined,
   ) {}
 
-  createQuery(authorize?: GraphObservationAuthorization): GraphQuery {
-    return new GraphQuery(this.kv, this.resolveLayer, this.sessionOf, authorize);
+  createQuery(authorize?: GraphObservationAuthorization, options?: RecallOptions): GraphQuery {
+    const allowed: GraphObservationAuthorization = async (row, sid, read) => {
+      if (!matchesRecall(row, options)) return false;
+      const visible = await recallVisibility({ get: read });
+      if (visible && !await visible(row, sid)) return false;
+      return !authorize || authorize(row, sid, read);
+    };
+    return new GraphQuery(this.kv, this.resolveLayer, this.sessionOf, allowed);
   }
 
   searchByEntities(...args: Parameters<GraphQuery["searchByEntities"]>): Promise<GraphRetrievalResult[]> {
@@ -98,20 +107,22 @@ export class GraphQuery {
 
   private truncated(): void { this.diagnostic.truncated = true; }
 
-  private async finish(reader: GraphIndexReader, results: GraphRetrievalResult[]): Promise<GraphRetrievalResult[]> {
+  private async finish(reader: GraphIndexReader, results: GraphRetrievalResult[], maxResults: number): Promise<GraphRetrievalResult[]> {
     this.controller.signal.throwIfAborted();
     if (reader.exhausted) this.truncated();
     const current: GraphRetrievalResult[] = [];
     const read = reader.read.bind(reader) as GraphIndexReader["read"];
-    for (const result of results.slice(0, MAX_RESULTS)) {
+    for (const result of results) {
+      if (current.length >= Math.min(maxResults, MAX_RESULTS) || reader.exhausted) break;
       const prior = await this.evidence.get(result.obsId);
       if (!prior) continue;
       const record = prior.layer === "memory"
         ? await read<Memory>(KV.memories, result.obsId)
         : await read<CompressedObservation>(KV.observations(result.sessionId), result.obsId);
       if (!record || record.id !== result.obsId || ("isLatest" in record && record.isLatest === false)) continue;
-      if ("sessionId" in record && record.sessionId !== result.sessionId) continue;
+      if (!("content" in record) && record.sessionId !== result.sessionId) continue;
       if (this.authorize && !await this.authorize(record, result.sessionId, read)) continue;
+      if (reader.exhausted) break;
       current.push({ ...result, graphContext: `[graph evidence] ${record.title.slice(0, 512)}` });
     }
     if (reader.exhausted || results.length > MAX_RESULTS) this.truncated();
@@ -246,7 +257,7 @@ export class GraphQuery {
         }
       }
       const ranked = [...results.values()].sort((a, b) => b.score - a.score);
-      return this.finish(reader, ranked.slice(0, maxResults));
+      return this.finish(reader, ranked, maxResults);
     });
   }
 
@@ -276,7 +287,7 @@ export class GraphQuery {
         }
       }
       const ranked = [...results.values()].sort((a, b) => b.score - a.score);
-      return this.finish(reader, ranked.slice(0, maxResults));
+      return this.finish(reader, ranked, maxResults);
     });
   }
 

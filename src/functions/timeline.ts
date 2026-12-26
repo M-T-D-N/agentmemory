@@ -8,16 +8,20 @@ import { KV } from "../state/schema.js";
 import { StateKV } from "../state/kv.js";
 import { recordAccessBatch } from "./access-tracker.js";
 import { logger } from "../logger.js";
-import { withoutObservationSource } from "./observation-source.js";
+import { readTurnText, withoutObservationSource } from "./observation-source.js";
 
+import { recallVisibility } from "./recall-visibility.js";
+import { matchesRecall, recallOptions, type RecallOptions } from "../state/recall-filter.js";
 export function registerTimelineFunction(sdk: IIIClient, kv: StateKV): void {
   sdk.registerFunction("mem::timeline", 
-    async (data: {
+    async (data: RecallOptions & {
       anchor: string;
       project?: string;
       before?: number;
       after?: number;
     }) => {
+      const options = recallOptions(data);
+      const visible = await recallVisibility(kv);
       const before = Math.max(0, Math.floor(data.before ?? 5));
       const after = Math.max(0, Math.floor(data.after ?? 5));
 
@@ -37,6 +41,7 @@ export function registerTimelineFunction(sdk: IIIClient, kv: StateKV): void {
           kv,
           data.anchor,
           data.project,
+          options,
         );
         if (searchResults.length === 0) {
           return { entries: [], anchor: data.anchor, reason: "no_match" };
@@ -55,7 +60,7 @@ export function registerTimelineFunction(sdk: IIIClient, kv: StateKV): void {
           KV.observations(session.id),
         );
         for (const obs of observations) {
-          if (obs.title && obs.timestamp) {
+          if (matchesRecall(obs, options) && (!visible || await visible(obs, session.id)) && obs.title && obs.timestamp) {
             allObs.push({ ...obs, sid: session.id });
           }
         }
@@ -92,7 +97,7 @@ export function registerTimelineFunction(sdk: IIIClient, kv: StateKV): void {
         });
       }
 
-      void recordAccessBatch(
+      if (data.trackAccess !== false) void recordAccessBatch(
         kv,
         entries.map((e) => e.observation.id),
       );
@@ -110,12 +115,14 @@ async function findByKeyword(
   kv: StateKV,
   keyword: string,
   project?: string,
+  options?: RecallOptions,
 ): Promise<CompressedObservation[]> {
   const sessions = await kv.list<Session>(KV.sessions);
   const filtered = project
     ? sessions.filter((s) => s.project === project)
     : sessions;
 
+  const visible = await recallVisibility(kv);
   const lower = keyword.toLowerCase();
   const matches: CompressedObservation[] = [];
 
@@ -124,10 +131,12 @@ async function findByKeyword(
       KV.observations(session.id),
     );
     for (const obs of observations) {
+      if (!matchesRecall(obs, options) || (visible && !await visible(obs, session.id))) continue;
       if (
         obs.title?.toLowerCase().includes(lower) ||
         obs.narrative?.toLowerCase().includes(lower) ||
-        obs.concepts?.some((c) => c.toLowerCase().includes(lower))
+        obs.concepts?.some((c) => c.toLowerCase().includes(lower)) ||
+        (obs.turnText && (await readTurnText(kv, obs)).toLowerCase().includes(lower))
       ) {
         matches.push(obs);
       }

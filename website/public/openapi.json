@@ -9882,6 +9882,16 @@
                   "agentId": {
                     "type": "string"
                   },
+                  "author": {
+                    "type": "string",
+                    "enum": [
+                      "any",
+                      "user",
+                      "assistant",
+                      "unknown"
+                    ],
+                    "default": "any"
+                  },
                   "callerAgentId": {
                     "type": "string"
                   },
@@ -9895,11 +9905,73 @@
                   "project": {
                     "type": "string"
                   },
+                  "promptRecall": {
+                    "type": "object",
+                    "required": [
+                      "sessionId",
+                      "turnId"
+                    ],
+                    "additionalProperties": false,
+                    "properties": {
+                      "sessionId": {
+                        "type": "string",
+                        "pattern": "\\S",
+                        "maxLength": 512,
+                        "not": {
+                          "const": "unknown"
+                        }
+                      },
+                      "turnId": {
+                        "type": "string",
+                        "pattern": "\\S",
+                        "maxLength": 512
+                      },
+                      "eventId": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      }
+                    }
+                  },
                   "query": {
                     "type": "string"
                   },
+                  "sourceKind": {
+                    "type": "string",
+                    "enum": [
+                      "all",
+                      "question",
+                      "answer",
+                      "derived"
+                    ],
+                    "default": "all"
+                  },
                   "targetLayer": {},
-                  "token_budget": {}
+                  "token_budget": {},
+                  "trackAccess": {
+                    "type": "boolean",
+                    "default": true
+                  }
+                },
+                "if": {
+                  "required": [
+                    "promptRecall"
+                  ]
+                },
+                "then": {
+                  "required": [
+                    "project",
+                    "trackAccess"
+                  ],
+                  "properties": {
+                    "trackAccess": {
+                      "const": false
+                    },
+                    "project": {
+                      "type": "string",
+                      "pattern": "\\S"
+                    }
+                  }
                 },
                 "required": [
                   "query"
@@ -12247,6 +12319,16 @@
                   "agentId": {
                     "type": "string"
                   },
+                  "author": {
+                    "type": "string",
+                    "enum": [
+                      "any",
+                      "user",
+                      "assistant",
+                      "unknown"
+                    ],
+                    "default": "any"
+                  },
                   "callerAgentId": {
                     "type": "string"
                   },
@@ -12271,7 +12353,21 @@
                   "source": {
                     "type": "string"
                   },
-                  "targetLayer": {}
+                  "sourceKind": {
+                    "type": "string",
+                    "enum": [
+                      "all",
+                      "question",
+                      "answer",
+                      "derived"
+                    ],
+                    "default": "all"
+                  },
+                  "targetLayer": {},
+                  "trackAccess": {
+                    "type": "boolean",
+                    "default": true
+                  }
                 },
                 "additionalProperties": true
               }
@@ -12931,8 +13027,32 @@
                   "anchor": {
                     "type": "string"
                   },
+                  "author": {
+                    "type": "string",
+                    "enum": [
+                      "any",
+                      "user",
+                      "assistant",
+                      "unknown"
+                    ],
+                    "default": "any"
+                  },
                   "before": {},
-                  "project": {}
+                  "project": {},
+                  "sourceKind": {
+                    "type": "string",
+                    "enum": [
+                      "all",
+                      "question",
+                      "answer",
+                      "derived"
+                    ],
+                    "default": "all"
+                  },
+                  "trackAccess": {
+                    "type": "boolean",
+                    "default": true
+                  }
                 },
                 "required": [
                   "anchor"

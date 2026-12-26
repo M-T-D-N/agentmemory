@@ -103,7 +103,8 @@ function isConfigurationError(error: unknown): boolean {
     (error instanceof ProxyCallError && (error.status === 401 || error.status === 403));
 }
 
-interface Validated {
+import { acceptsOrigin, recallOptions, type RecallOptions } from "../state/recall-filter.js";
+interface Validated extends RecallOptions {
   tool: string;
   content?: string;
   type?: string;
@@ -181,6 +182,7 @@ function validate(toolName: string, args: Record<string, unknown>): Validated {
       if (args.targetLayer !== undefined && !isSearchLayer(args.targetLayer)) {
         throw new Error("targetLayer must be one of: all, memory, observation");
       }
+      Object.assign(v, recallOptions(args));
       v.targetLayer = args.targetLayer ?? "all";
       for (const field of ["project", "cwd", "agentId", "sessionId", "source"] as const) {
         if (args[field] !== undefined && typeof args[field] !== "string") {
@@ -276,6 +278,7 @@ async function handleProxy(
         query: v.query,
         limit: v.limit,
         format: v.format ?? "full",
+        ...recallOptions(v),
         targetLayer: v.targetLayer,
         project: v.project,
         cwd: v.cwd,
@@ -293,6 +296,7 @@ async function handleProxy(
       const body: Record<string, unknown> = {
         query: v.query,
         limit: v.limit,
+        ...recallOptions(v),
         targetLayer: v.targetLayer,
         project: v.project,
         agentId: v.agentId,
@@ -425,7 +429,7 @@ async function handleLocal(
       }
       const query = (v.query || "").toLowerCase();
       const limit = Math.min(v.limit ?? DEFAULT_LIMIT, MAX_RECALL_LIMIT);
-      const all = v.targetLayer === "observation" ? [] : await liveLocalMemories(kvInstance);
+      const all = v.targetLayer === "observation" || !acceptsOrigin("derived", v) ? [] : await liveLocalMemories(kvInstance);
       const sessions = v.project || v.cwd ? await kvInstance.list<Session>("mem:sessions") : [];
       const sessionsById = new Map(sessions.map((session) => [session.id, session]));
       const scoped = all.filter((memory) => {

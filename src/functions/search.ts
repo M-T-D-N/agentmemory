@@ -1069,11 +1069,15 @@ export function vectorBacklogPauseReason(result: VectorBacklogResult, deferred: 
   return `${result.remaining} documents changed or were skipped while the run was in progress.`
 }
 
+import { recallVisibility } from "./recall-visibility.js";
+import { matchesRecall, recallOptions, restricted, type RecallOptions } from "../state/recall-filter.js";
+import { promptContext, type PromptIdentity } from "./prompt-context.js";
 export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
   sdk.registerFunction(
     'mem::search',
-    async (data: {
+    async (data: RecallOptions & {
       query: string
+      promptRecall?: PromptIdentity
       limit?: number
       project?: string
       cwd?: string
@@ -1083,6 +1087,7 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
       agentId?: string
       callerAgentId?: string
     }) => {
+      const options = recallOptions(data)
       const idx = getSearchIndex()
 
       // Input validation / normalization.
@@ -1157,23 +1162,25 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
               logger.warn('Index rebuild failed', {
                 error: err instanceof Error ? err.message : String(err),
               })
-              return 0
+              return -1
             })
             .finally(() => {
               rebuildPromise = null
             })
         }
-        await rebuildPromise
+        if (await rebuildPromise === -1 && data.promptRecall) throw new Error("Recall index unavailable")
       }
 
       // Legacy entries and session-derived scopes still need post-ranking checks.
-      const accepts = idx.scopeFilter(projectFilter, filterAgentId)
-      const filtering = !!(projectFilter || cwdFilter || filterAgentId)
+      const visible = await recallVisibility(kv)
+      await idx.prepareOrigins(kv, options)
+      const accepts = idx.scopeFilter(projectFilter, filterAgentId, options)
+      const filtering = !!(projectFilter || cwdFilter || filterAgentId || restricted(options) || visible)
       let fetchLimit = filtering ? Math.max(effectiveLimit * 10, 100) : Math.max(effectiveLimit * 4, effectiveLimit + 20)
       const question = targetLayer === "memory" && effectiveLimit > 1 && !currentEmbeddingProvider && process.env.RERANK_ENABLED !== "true"
         ? memoryQuestion(query)
         : undefined
-      const window = question ? Math.max(effectiveLimit, LINK_WINDOW) : effectiveLimit
+      const window = data.promptRecall ? MAX_CANDIDATES : question ? Math.max(effectiveLimit, LINK_WINDOW) : effectiveLimit
       let hybridLimit = filtering ? fetchLimit : effectiveLimit
       // Hybrid results carry the observation the ranker already loaded,
       // so the load pass below doesn't refetch every record it just
@@ -1186,6 +1193,7 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
         layer?: SearchResultLayer
       }>
       const authorizeGraph: GraphObservationAuthorization = async (record, sessionId, read) => {
+        if (!matchesRecall(record, options)) return false
         if (filterAgentId !== undefined && record.agentId !== filterAgentId) return false
         const memoryProject = "content" in record ? record.project : undefined
         if (projectFilter && memoryProject !== undefined && memoryProject !== projectFilter) return false
@@ -1219,8 +1227,8 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
         observation: CompressedObservation
         layer: SearchResultLayer
       } | null>>()
-      const hybridRequest: HybridSearchRequest = { accepts }
-      if (window > hybridLimit) hybridRequest.candidateWindow = window
+      const hybridRequest: HybridSearchRequest = { ...options, accepts, ...(data.promptRecall && { strictReads: true }) }
+      if (!data.promptRecall && window > hybridLimit) hybridRequest.candidateWindow = window
       let enriched: SearchResult[] = []
       let useHybridRanker = hybridRanker !== null
       const searchKeyword = () => hybridRequest.literalFallback
@@ -1239,6 +1247,7 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
               layer: r.layer,
             }))
           } catch (err) {
+            if (data.promptRecall) throw err
             hybridRequest.candidateCount = undefined
             logger.warn("hybrid ranking failed", {
               error: err instanceof Error ? err.message : String(err),
@@ -1283,11 +1292,11 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
                   if (r.observation) return { observation: r.observation, layer: r.layer ?? idx.layerOf(r.obsId) ?? getSearchResultLayer(r.obsId, r.sessionId) }
                   const obs = await kv
                     .get<CompressedObservation>(KV.observations(r.sessionId), r.obsId)
-                    .catch(() => null)
+                    .catch(error => { if (data.promptRecall) throw error; return null })
                   if (obs) return { observation: obs, layer: "observation" as const }
                   const mem = await kv
                     .get<Memory>(KV.memories, r.obsId)
-                    .catch(() => null)
+                    .catch(error => { if (data.promptRecall) throw error; return null })
                   return mem && mem.isLatest !== false ? { observation: memoryToObservation(mem), layer: "memory" as const } : null
                 })()
                 observationCache.set(key, pending)
@@ -1299,6 +1308,7 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
             const resolved = obsResults[i]
             if (!resolved) continue
             const obs = resolved.observation
+            if (!matchesRecall(obs, options) || (visible && !await visible(obs, obs.sessionId, resolved.layer))) continue
             if (!matchesSearchLayer(obs.id, obs.sessionId, targetLayer, resolved.layer)) continue
             if (filterAgentId !== undefined && obs.agentId !== filterAgentId) continue
             if (enriched.length >= window) break
@@ -1312,7 +1322,7 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
           batchSize = Math.min(10, Math.max(window - enriched.length, batchSize * 2))
         }
         const candidateLimit = useHybridRanker ? hybridLimit : fetchLimit
-        if (enriched.length >= effectiveLimit || (hybridRequest.candidateCount ?? results.length) < candidateLimit || fetchLimit >= MAX_CANDIDATES) {
+        if (enriched.length >= (data.promptRecall ? window : effectiveLimit) || (hybridRequest.candidateCount ?? results.length) < candidateLimit || fetchLimit >= MAX_CANDIDATES) {
           if (!filtering || enriched.length > 0 || !idx.canSearchLiteralFallback(query)) break
           if (!hybridRequest.literalFallback) {
             hybridRequest.literalFallback = true
@@ -1322,18 +1332,26 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
           } else break
           continue
         }
+        if (data.promptRecall && projectFilter && data.trackAccess === false && enriched.length >= 5) {
+          const page = await promptContext(kv, enriched, projectFilter, data.promptRecall, filterAgentId, true)
+          if (page) return page
+        }
         fetchLimit = Math.min(fetchLimit * 2, MAX_CANDIDATES)
         hybridLimit = fetchLimit
       }
 
+      if (data.promptRecall) {
+        if (!projectFilter || data.trackAccess !== false) throw new Error("Scoped read-only recall required")
+        return promptContext(kv, enriched, projectFilter, data.promptRecall, filterAgentId)
+      }
       if (question) enriched = rankLinkedMemories(question, enriched).slice(0, effectiveLimit)
       if (format === "evidence") {
         const packet = await buildEvidenceResponse(enriched, query, tokenBudget, hybridRequest.graphSkipped, undefined, data.limit)
-        void recordAccessBatch(kv, packet.evidence.map(([source]) => typeof source === "string" ? source : source.obsId))
+        if (data.trackAccess !== false) void recordAccessBatch(kv, packet.evidence.map(([source]) => typeof source === "string" ? source : source.obsId))
         return packet
       }
       const response = buildRecallResponse(enriched, format as RecallFormat, tokenBudget, query, data.limit)
-      void recordAccessBatch(
+      if (data.trackAccess !== false) void recordAccessBatch(
         kv,
         enriched.slice(0, response.results.length).map((result) => result.observation.id),
       )

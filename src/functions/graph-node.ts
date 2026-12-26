@@ -61,20 +61,31 @@ export async function describeGraphNode(
   const node = await reader.getNode(nodeId);
   if (!node || node.stale) return null;
   const limit = Math.max(1, Math.min(MAX_RELATIONS, options.limit ?? MAX_RELATIONS));
-  const page = await reader.posting("adjacency", nodeId, { cursor: options.cursor, limit });
-  const edges: GraphEdge[] = [];
+  let page = await reader.posting("adjacency", nodeId, { cursor: options.cursor, limit });
+  const edges: { edge: GraphEdge; neighbor: GraphNode }[] = [];
+  let consumed = 0;
   for (const id of page.ids) {
     const edge = await reader.getEdge(id);
-    if (!edge || edge.stale || edge.isLatest === false || edge.sourceNodeId === edge.targetNodeId) continue;
-    if (edge.sourceNodeId === nodeId || edge.targetNodeId === nodeId) edges.push(edge);
+    if (reader.exhausted) break;
+    if (edge && !edge.stale && edge.isLatest !== false && edge.sourceNodeId !== edge.targetNodeId &&
+        (edge.sourceNodeId === nodeId || edge.targetNodeId === nodeId)) {
+      const neighbor = await reader.getNode(edge.sourceNodeId === nodeId ? edge.targetNodeId : edge.sourceNodeId);
+      if (reader.exhausted) break;
+      if (neighbor && !neighbor.stale) edges.push({ edge, neighbor });
+    }
+    consumed++;
   }
-  edges.sort((a, b) => b.weight - a.weight || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  if (reader.exhausted) {
+    if (!consumed) return { graphIndex: { status: "partial" }, error: "Cannot read this relation page within the graph budget." };
+    // Reuse cached postings to resume at the first unread ID. Sort only
+    // the fully inspected prefix so a heavy neighbor cannot create gaps.
+    page = await reader.posting("adjacency", nodeId, { cursor: options.cursor, limit: consumed });
+  }
+  edges.sort(({ edge: a }, { edge: b }) => b.weight - a.weight || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const relations: GraphNodeRelation[] = [];
   const sourceIds = new Set(node.sourceObservationIds ?? []);
-  for (const edge of edges) {
+  for (const { edge, neighbor } of edges) {
     const out = edge.sourceNodeId === nodeId;
-    const neighbor = await reader.getNode(out ? edge.targetNodeId : edge.sourceNodeId);
-    if (!neighbor || neighbor.stale) continue;
     for (const id of edge.sourceObservationIds ?? []) {
       if (sourceIds.size >= MAX_OBSERVATIONS) break;
       sourceIds.add(id);

@@ -152,6 +152,36 @@ describe("GET /agentmemory/graph/node", () => {
 });
 
 
+it.each(["edge", "neighbor"])("resumes at the first unread %s after budget exhaustion", async stage => {
+  const { GraphIndexReader } = await import("../src/state/graph-retrieval-index.js");
+  const graphNodes = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`n${i}`, node(`n${i}`, `Node ${i}`, "concept")]));
+  const graphEdges = Object.fromEntries(Array.from({ length: 7 }, (_, i) => [`e${i}`, {
+    id: `e${i}`, sourceNodeId: "n0", targetNodeId: `n${i + 1}`, type: "uses", weight: i / 10,
+    sourceObservationIds: [], createdAt: "2026-01-01",
+  }]));
+  const call = await setup({ [KV.graphNodes]: graphNodes, [KV.graphEdges]: graphEdges });
+  const read = GraphIndexReader.prototype.readFresh;
+  let seen = 0;
+  const spy = vi.spyOn(GraphIndexReader.prototype, "readFresh").mockImplementation(async function (
+    this: InstanceType<typeof GraphIndexReader>, scope: string, key: string,
+  ) {
+    const value = await read.call(this, scope, key);
+    const id = (value as { row?: { id?: string } } | null)?.row?.id;
+    if (id && id !== "n0" && id.startsWith(stage === "edge" ? "e" : "n") && ++seen === 3) {
+      this.exhausted = true;
+      return null;
+    }
+    return value;
+  });
+  const first = await call({ id: "n0", limit: "5" }).finally(() => spy.mockRestore());
+  expect(first.status_code).toBe(200);
+  expect(first.body.relations).toHaveLength(2);
+  expect(first.body.relationsCursor).toBeTruthy();
+  const next = await call({ id: "n0", limit: "5", cursor: first.body.relationsCursor as string });
+  const ids = [first, next].flatMap(page => (page.body.relations as { edgeId: string }[]).map(row => row.edgeId));
+  expect(ids.sort()).toEqual(Object.keys(graphEdges).sort());
+});
+
 it("paginates high-degree adjacency without full graph or memory lists", async () => {
   const graphNodes = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`n${i}`, node(`n${i}`, `Node ${i}`, "concept")]));
   const graphEdges = Object.fromEntries(Array.from({ length: 7 }, (_, i) => [`e${i}`, {

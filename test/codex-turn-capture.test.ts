@@ -1,4 +1,5 @@
 import { getSearchIndex, rebuildKeywordIndex } from "../src/functions/search.js";
+import * as search from "../src/functions/search.js";
 import { markCaptureEventDeleted, clearDeletedTurnPages } from "../src/capture/event-record.js";
 import { readTurnText } from "../src/functions/observation-source.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -799,4 +800,116 @@ it("drains abandoned generations without deleting live pages", async () => {
   expect(await kv.get(pages, "dead:0")).toBeNull();
   expect(await readTurnText(kv as never, row)).toBe("same sentence");
   expect(await kv.list(KV.turnPageCleanup)).toHaveLength(0);
+});
+
+it("R5 retries a lost cleanup marker without failing a committed restore", async () => {
+  const { kv } = retained();
+  const set = kv.set;
+  let attempts = 0;
+  kv.set = async (scope, key, value) => {
+    if (scope === KV.turnPageCleanup && !attempts++) throw Error("transient");
+    return set(scope, key, value);
+  };
+  const { deferTurnPageCleanup } = await import("../src/capture/event-record.js");
+  await deferTurnPageCleanup(kv as never, "s", "o");
+  expect(await kv.get(KV.turnPageCleanup, "s:o")).toMatchObject({ sessionId: "s", obsId: "o" });
+  expect(attempts).toBe(2);
+});
+
+it("R5 clears orphaned pages when a restored row has no manifest", async () => {
+  const { kv } = retained();
+  await kv.set(KV.observations("s"), "x", { id: "x", sessionId: "s" });
+  await kv.set(KV.turnText("s", "x"), "old:0", { text: "stale" });
+  await kv.set(KV.turnPageCleanup, "s:x", { sessionId: "s", obsId: "x" });
+  const { drainDeletedTurnPages } = await import("../src/capture/event-record.js");
+  expect(await drainDeletedTurnPages(kv as never)).toEqual([]);
+  expect(await kv.listKeys(KV.turnText("s", "x"))).toEqual([]);
+  expect(await kv.list(KV.turnPageCleanup)).toEqual([]);
+});
+
+it("R5 preserves an existing vector and keyword entry on a failed stage", async () => {
+  const { kv, send } = retained();
+  const id = (await send("stagefailure", "stop", "healthyoriginal")).observationId!;
+  const original = (await kv.get<CompressedObservation>(KV.observations("s"), id))!;
+  const incoming = { ...original, title: "replacement" };
+  await writeTurnText(mockKV() as never, incoming, "proposed");
+  const archive: ExportData = {
+    version: VERSION, exportedAt: new Date().toISOString(), sessions: [], memories: [], summaries: [],
+    observations: { s: [incoming] }, turnTextData: { s: { [id]: "proposed" } },
+  };
+  const set = kv.set;
+  kv.set = async (scope, key, value) => {
+    if (scope === KV.turnText("s", id)) throw Error("staging failed");
+    return set(scope, key, value);
+  };
+  const remove = vi.spyOn(search, "vectorIndexRemove");
+  const keyword = vi.spyOn(getSearchIndex(), "remove");
+  try {
+    await expect(createImporter(kv as never)({ exportData: archive, strategy: "merge" })).rejects.toThrow("staging failed");
+    expect(remove).not.toHaveBeenCalledWith(id);
+    expect(keyword).not.toHaveBeenCalledWith(id);
+    expect(await kv.get(KV.observations("s"), id)).toEqual(original);
+  } finally { remove.mockRestore(); keyword.mockRestore(); }
+});
+
+it.each(["deleted", "replaced"])("R5 skips a %s retained row without stopping later indexing", async change => {
+  const { kv, send } = retained();
+  const stale = (await send("retired", "stop", "retiredrevision")).observationId!;
+  const fresh = (await send("fresh", "stop", "freshrevision")).observationId!;
+  const bucket = KV.observations("s");
+  const rows = await kv.list<CompressedObservation>(bucket);
+  getSearchIndex().remove(stale);
+  getSearchIndex().remove(fresh);
+  if (change === "deleted") {
+    await kv.delete(bucket, stale);
+    for (const key of await kv.listKeys(KV.turnText("s", stale))) await kv.delete(KV.turnText("s", stale), key);
+  } else {
+    const current = { ...rows.find(o => o.id === stale)! };
+    await writeTurnText(kv as never, current, "newrevision");
+    await kv.set(bucket, stale, current);
+  }
+  expect(await indexRecords(rows, [], kv as never)).toBe(1);
+  expect(getSearchIndex().has(stale)).toBe(false);
+  expect(getSearchIndex().has(fresh)).toBe(true);
+});
+
+it("R5 distinguishes follow-ups on one turn but preserves prompt replay and a single final", async () => {
+  const { send, kv } = retained();
+  const first = await send("same", "prompt_submit", "first");
+  const second = await send("same", "prompt_submit", "follow up");
+  expect(second.observationId).not.toBe(first.observationId);
+  expect(await send("same", "prompt_submit", "follow up")).toMatchObject({ status: "duplicate", observationId: second.observationId });
+  const final = await send("same", "stop", "reply");
+  expect(await send("same", "stop", "reply again")).toMatchObject({ status: "duplicate", observationId: final.observationId });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(3);
+});
+
+it("R5 respects deletion of a pre-follow-up prompt address", async () => {
+  const { kv, send } = retained();
+  const { captureKey } = await import("../src/capture/event-id.js");
+  const { createHash } = await import("node:crypto");
+  const identity = JSON.stringify(["p", "s", "legacy", "user", "prompt_submit"]);
+  const key = captureKey("p", "s", "evc_" + createHash("sha256").update(identity).digest("hex").slice(0, 32));
+  await markCaptureEventDeleted(kv as never, { id: "obs_turn_" + key.slice(4), sessionId: "s", captureKey: key });
+  expect(await send("legacy", "prompt_submit", "previously removed")).toMatchObject({ status: "duplicate" });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(0);
+});
+
+it("R5 retains a long follow-up at the 5000th slot and queues the next without eviction", async () => {
+  const { kv, send } = retained();
+  const bucket = KV.observations("s");
+  for (let i = 0; i < 4998; i++) await kv.set(bucket, "seed" + i, { id: "seed" + i, timestamp: "2025-01-01" });
+  const long = "한글🙂".repeat(65000);
+  const first = await send("long", "prompt_submit", long + "1");
+  const last = await send("long", "prompt_submit", long + "2");
+  expect(first.observationId).not.toBe(last.observationId);
+  expect(await send("long", "prompt_submit", long + "2")).toMatchObject({ status: "duplicate" });
+  expect(await send("long", "prompt_submit", long + "3")).toMatchObject({ state: "retrying" });
+  expect(await kv.listKeys(bucket)).toHaveLength(5000);
+  expect(await readTurnText(kv as never, (await kv.get<CompressedObservation>(bucket, last.observationId!))!)).toBe(long + "2");
+});
+
+it("R5 keeps prompt addresses stable across redaction and normalized line endings", () => {
+  const bind = (prompt: string) => codexEvent("p", "s", "prompt_submit", { turn_id: "x", prompt })?.eventId;
+  expect(bind("hi\r\npassword=hidden")).toEqual(bind("hi\n[REDACTED_SECRET]"));
 });

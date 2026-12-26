@@ -459,6 +459,13 @@ export function registerCaptureFunctions(
     return withKeyedLock(`capture:${key}`, async () => {
       let storedObservationId: string | undefined;
       if (clientEventId) {
+        // A pre-follow-up deletion covered the whole prompt slot. It has no
+        // retained text with which to distinguish a replay from a follow-up.
+        if (turn?.legacyEventId) {
+          const prior = captureKey(payload.project, payload.sessionId, turn.legacyEventId);
+          const marker = await kv.get<CompletedEvent>(eventScope(prior), prior);
+          if (marker?.state === "deleted") return duplicate("completed", marker.observationId);
+        }
         const done = await kv.get<CompletedEvent>(eventScope(key), key);
         if (done?.state === "deleted") return duplicate("completed", done.observationId);
         if (done) {

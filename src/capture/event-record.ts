@@ -46,9 +46,15 @@ export async function clearTurnPages(
 }
 
 export async function deferTurnPageCleanup(kv: StateKV, sessionId: string, obsId: string) {
-  await kv.set(KV.turnPageCleanup, `${sessionId}:${obsId}`, {
-    sessionId, obsId, failedAt: new Date().toISOString(),
-  }).catch(() => {});
+  const entry = { sessionId, obsId, failedAt: new Date().toISOString() };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await kv.set(KV.turnPageCleanup, `${sessionId}:${obsId}`, entry);
+      return;
+    } catch {
+      if (attempt) logger.warn("Could not record deferred turn page cleanup", { sessionId, obsId });
+    }
+  }
 }
 
 export async function markCaptureEventDeleted(
@@ -103,7 +109,7 @@ export async function drainDeletedTurnPages(kv: StateKV, sessionId?: string) {
     const drain = async () => {
       // An import may have restored this observation since the cleanup failed.
       const live = await kv.get<{ turnText?: { gen?: string } }>(KV.observations(session), obsId);
-      if (live === null) {
+      if (live === null || (live && live.turnText === undefined)) {
         await clearTurnPages(kv, session, obsId);
       } else if (live?.turnText?.gen) {
         const gen = live.turnText.gen;
@@ -112,7 +118,7 @@ export async function drainDeletedTurnPages(kv: StateKV, sessionId?: string) {
       } else if (live?.turnText && live.turnText.gen === undefined) {
         // Legacy live rows still own their unprefixed numeric pages.
         await clearTurnPages(kv, session, obsId, key => /^[0-9a-f]{1,32}:\d+$/i.test(key));
-      }
+      } else throw new Error("Cannot determine retained page ownership");
       await kv.delete(KV.turnPageCleanup, `${session}:${obsId}`);
     };
     try {

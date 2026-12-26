@@ -4,7 +4,7 @@ import { dirname, resolve } from "node:path";
 import { guardedRecovery } from "../capture/event-record.js";
 import { captureKey, codexEvent } from "../capture/event-id.js";
 import type { HookPayload } from "../types.js";
-import { HARNESS_TEXT } from "../capture/harness-text.js";
+import { HARNESS_TEXT, outsideCodeFences } from "../capture/harness-text.js";
 import { readImportFile, filterImportText, object, parseJson, parseJsonLines, restrictedMetadata, type Row } from "./import-input.js";
 
 export const conversationSources = [
@@ -45,9 +45,10 @@ function text(value: unknown, generic = false): string {
     result = result.slice(request.index + request[0].length).trim();
   }
   // Native logs can embed harness context mid-turn. Generic messages can quote these tags.
-  const wrapper = generic ? result.split(/[\r\n]/, 1)[0] : result;
+  const prose = outsideCodeFences(result);
+  const wrapper = generic ? result.split(/[\r\n]/, 1)[0] : prose;
   if (HARNESS_TEXT.test(result) || /^<instructions\b/i.test(result) ||
-      /^(?:#\s*AGENTS\.md instructions\b|\[redacted:text:)/im.test(result) ||
+      /^(?:#\s*AGENTS\.md instructions\b|\[redacted:text:)/im.test(prose) ||
       /^<(?:environment_context|session_context|hook_context|turn_aborted|subagent_notification|permissions instructions|app-context|collaboration_mode|skills_instructions|user_instructions|system-reminder|task-notification)\b/im.test(wrapper)) return "";
   return result;
 }

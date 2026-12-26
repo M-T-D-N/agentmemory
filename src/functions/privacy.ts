@@ -62,6 +62,11 @@ export function stripImportData(input: string): string {
   return redactSecrets(redactPrivateBlocks(input), true);
 }
 
+export function scrubImportText(text: string): string {
+  const normalized = text.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "").normalize("NFC");
+  return stripImportData(normalized);
+}
+
 export function stripSecrets(input: string): string {
   return redactSecrets(input, false);
 }

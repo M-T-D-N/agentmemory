@@ -30,6 +30,40 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
+it("R5 recovers distinct follow-ups in a single turn once, with the original live event addresses", async () => {
+  const follow = line("event_msg", { type: "user_message", turn_id: "a", message: "another question" });
+  writeFileSync(options().path, log + follow + follow);
+  const sdk = mockSdk({ looseTrigger: true });
+  const kv = mockKV();
+  registerObserveFunction(sdk as never, kv as never, undefined, 5000);
+  registerCaptureFunctions(sdk as never, kv as never, { durableAfterMs: 0 });
+  const live = await sdk.trigger("mem::capture", { payload: {
+    sessionId: "s", project: "p", hookType: "prompt_submit", timestamp: time,
+    data: { turn_id: "a", prompt: "another question" },
+  } });
+  const service = {
+    withExclusionGuard: async (_event: unknown, work: () => Promise<void>) => work(),
+    invoke: vi.fn(async (id: string, payload: unknown) => sdk.trigger(id, payload)),
+    save: vi.fn(async () => {}),
+  };
+  expect(live).toMatchObject({ state: "completed" });
+  expect(await reconcileTurns({ ...options(), dryRun: false }, service)).toMatchObject({ candidates: 3 });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(3);
+});
+
+it.each([
+  ["explain\n```xml\n<environment_context>demo</environment_context>\n```", 1],
+  ["explain\n~~~\n<system-reminder>quoted</system-reminder>\n~~~", 1],
+  ["> <environment_context>example</environment_context>", 1],
+  ["explain\n```\nexample\n```\n<environment_context>real</environment_context>", 0],
+  ["explain\n<environment_context>real</environment_context>", 0],
+  ["explain\n```xml\n<environment_context>incomplete", 0],
+] as const)("R5 separates quoted context from host text in %s", async (message, count) => {
+  writeFileSync(options().path, line("session_meta", { id: "s" }) +
+    line("event_msg", { type: "user_message", turn_id: "a", message }));
+  expect(await reconcileTurns(options())).toMatchObject({ candidates: count });
+});
+
 it("previews through the CLI and refuses unguarded writes, missing range, session mismatch and incomplete input", async () => {
   const o = options();
   const report = vi.fn();

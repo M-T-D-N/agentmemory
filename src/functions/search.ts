@@ -440,9 +440,19 @@ function getRebuildEmbedBatchSize(): number {
 // jobs it would immediately discard.
 async function indexRetained(idx: SearchIndex, kv: StateKV, obs: CompressedObservation) {
   const lease = idx.watchRevision(obs.id)
+  const stillOwned = async () => {
+    const live = await kv.get<CompressedObservation>(KV.observations(obs.sessionId), obs.id)
+    return !!live?.turnText && live.turnText.gen === obs.turnText?.gen && live.turnText.sha256 === obs.turnText?.sha256
+  }
   try {
-    const text = await readTurnText(kv, obs)
-    if (!lease.isCurrent()) return false
+    let text: string
+    try {
+      text = await readTurnText(kv, obs)
+    } catch (error) {
+      if (!lease.isCurrent() || !await stillOwned()) return false
+      throw error
+    }
+    if (!await stillOwned() || !lease.isCurrent()) return false
     idx.add(obs, "observation", undefined, text)
     return true
   } finally {

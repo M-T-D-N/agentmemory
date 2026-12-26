@@ -801,19 +801,14 @@ export function createImporter(
               stats.observations++;
               indexObs.push(published);
             }, importData.observations[sessionId]![index], o.turnText ? async () => {
-              try {
-                published = await restoreObservation(kv, o, importData.turnTextData, snapshot?.loadTurnText);
-              } catch (error) {
-                // A lost acknowledgement can leave the replacement visible in KV.
-                const committed = await kv.get<CompressedObservation>(KV.observations(sessionId), o.id).catch(() => null);
-                if (committed) {
-                  getSearchIndex().remove(o.id);
-                  vectorIndexRemove(o.id);
-                  indexObs.push(committed);
-                  await indexObservationSession(kv, o.id, sessionId).catch(() => {});
-                }
-                throw error;
-              }
+              // A failed stage still owns its old search entries. Only the writer
+              // knows which generation proves a lost acknowledgement.
+              published = await restoreObservation(kv, o, importData.turnTextData, snapshot?.loadTurnText, async committed => {
+                getSearchIndex().remove(o.id);
+                vectorIndexRemove(o.id);
+                indexObs.push(committed);
+                await indexObservationSession(kv, o.id, sessionId).catch(() => {});
+              });
             } : undefined);
           };
           // Keep at most one retained body in flight, including during a snapshot replace.

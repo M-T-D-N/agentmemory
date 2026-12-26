@@ -43,15 +43,37 @@ function checkOwner(row: Owner, project: string) {
   if (graphOwnerProject(row) !== project) conflict();
 }
 
+function endpointIdentity(node: GraphNode) {
+  const project = graphOwnerProject(node);
+  return { id: node.id, project, identity: digest([node.id, project, node.type, node.name, node.createdAt]) };
+}
+
 async function resolveRows(kv: StateKV, d: Input, sid: string) {
   const rows: Row[] = [];
+  const endpoints = new Map<string, ReturnType<typeof endpointIdentity>>();
   const add = async (scope: string, id: string, required = false, mask?: unknown) => {
     const value = await kv.get(scope, id);
     if (value === null) {
       if (required) conflict();
       return;
     }
-    rows.push({ scope, id, hash: digest(value), mask });
+    const row: Row = { scope, id, hash: digest(value), mask };
+    if (scope === KV.graphEdges || scope === KV.graphEdgeHistory) {
+      const edge = value as GraphEdge;
+      row.endpoints = [];
+      for (const end of new Set([edge.sourceNodeId, edge.targetNodeId])) {
+        if (!end) continue;
+        let identity = endpoints.get(end);
+        if (!identity) {
+          const node = await kv.get<GraphNode>(KV.graphNodes, end);
+          if (!node || node.id !== end) return conflict();
+          identity = endpointIdentity(node);
+          endpoints.set(end, identity);
+        }
+        row.endpoints.push(identity);
+      }
+    }
+    rows.push(row);
   };
   const bucket = KV.observations(sid);
   if (sid) {
@@ -154,7 +176,8 @@ type Deferred = { row: Row; vault: string; parent: string };
 type Manifest = ArchiveManifest & { deferred?: Deferred[]; at: string; restoringGeneration?: string | null };
 const maskedFields = ["fallbackTitle", "firstPrompt", "firstPromptAt", "title", "titleAt", "agentTitleAt", "summary"] as const;
 const metadata = (header: Session) => Object.fromEntries(maskedFields.map(key => [key, header[key]]));
-async function transition(kv: StateKV, d: Input, sid: string) {
+async function transition(root: StateKV, d: Input, sid: string) {
+  const kv = await pinGraphState(root);
   const restoring = d.action === "restore";
   const id = address(d.project, d.entityType, d.id, d.entityType === "observation" ? sid : "");
   const input = digest(d);
@@ -293,14 +316,26 @@ async function transition(kv: StateKV, d: Input, sid: string) {
       if (item.row.scope !== KV.graphEdges && item.row.scope !== KV.graphEdgeHistory) continue;
       const edge = item.value as GraphEdge;
       for (const end of [edge.sourceNodeId, edge.targetNodeId]) {
-        if (!end || (d.entityType === "node" && end === d.id)) continue;
-        const nodeKey = address(d.project, "node", end);
+        if (!end) continue;
+        const expected = item.row.endpoints?.find(node => node.id === end);
+        if (!expected && (item.row.endpoints || generation !== state.generation)) return conflict();
+        const matches = (node: GraphNode | null) => node?.id === end &&
+          (!expected || endpointIdentity(node).identity === expected.identity);
+        if (d.entityType === "node" && end === d.id) {
+          if (!matches(items.find(x => x.row.scope === KV.graphNodes)?.value as GraphNode)) return conflict();
+          continue;
+        }
+        const nodeKey = address(expected?.project ?? d.project, "node", end);
         const other = transfers.get(nodeKey) ?? (await kv.get<Manifest>(KV.lifecycle, nodeKey));
         if (!other) {
-          if (!(await kv.get(KV.graphNodes, end))) return conflict();
+          if (!matches(await kv.get<GraphNode>(KV.graphNodes, end))) return conflict();
           continue;
         }
         if (other.phase !== "hidden") return conflict();
+        const owner = other.rows.find(row => row.scope === KV.graphNodes && row.id === end);
+        if (!owner) return conflict();
+        const saved = await kv.get<GraphNode>(KV.archiveRows, digest([nodeKey, other.fingerprint, owner.scope, end]));
+        if (!matches(saved) || digest(saved) !== owner.hash) return conflict();
         const list = other.deferred ?? [];
         const prior = list.find((x) => x.vault === vault(item.row));
         const parent = state.deferred?.find((x) => x.row === item.row)?.parent ?? id;
@@ -359,7 +394,8 @@ async function transition(kv: StateKV, d: Input, sid: string) {
       const count = (await kv.listKeys(bucket)).length;
       let next = current;
       if (!restoring) {
-        next = row.mask as Session;
+        next = { ...current };
+        for (const field of maskedFields) delete next[field];
       } else if (shared) {
         const summary = await kv.get(KV.summaries, sid);
         if (last && digest(metadata(current)) === digest({}) &&
@@ -407,8 +443,9 @@ async function transition(kv: StateKV, d: Input, sid: string) {
       kv,
     );
   await flushIndexSave();
+  // Audit subscriptions are per store. Pinned graph views change on retry.
   await recordAudit(
-    kv,
+    root,
     d.action,
     "mem::archive",
     [d.id],
@@ -476,7 +513,7 @@ export function registerArchive(sdk: IIIClient, state: StateKV) {
             sid ? [sid] : [],
             d.entityType === "memory" ? d.id : undefined,
             !sid && d.entityType !== "memory",
-            async () => transition(await pinGraphState(state), d, sid),
+            () => transition(state, d, sid),
           ),
         ),
       );

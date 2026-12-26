@@ -463,6 +463,23 @@ describe("Git snapshot ingestion", () => {
       expect((await images()).sort()).toEqual(["obs-new", "obs-old"]);
     });
 
+    it("claims snapshot bytes before replaying a pending last-owner release", async () => {
+      const r = await setup();
+      await seed(r.kv);
+      const { digest } = await import("../src/functions/lifecycle.js");
+      const { filePath } = await saveImageToDisk(Buffer.from("reclaimed").toString("base64"));
+      await r.kv.set(KV.observations("session"), "obs-file", { ...observation("obs-file", "photo"), imageRef: filePath });
+      await incrementImageRef(r.kv, filePath);
+      const { snapshot } = await r.call("mem::snapshot-create");
+      await r.kv.delete(KV.observations("session"), "obs-file");
+      await r.kv.set(KV.lifecycle, "image-pending:" + digest(filePath),
+        { ownerId: "obs-file", releaseKey: "release", remaining: 0 });
+      expect(await r.call("mem::snapshot-restore", { commitHash: snapshot.commitHash, mode: "replace" })).toMatchObject({ success: true });
+      expect(await r.kv.get(KV.lifecycle, "release")).toEqual({ done: true });
+      expect(await r.kv.get(KV.imageRefs, filePath)).toBe(1);
+      expect(existsSync(filePath)).toBe(true);
+    });
+
     it("makes images searchable again when the undo commit is merged instead", async () => {
       const r = await setup();
       await seed(r.kv);

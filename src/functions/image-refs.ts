@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { TriggerAction, type IIIClient } from "iii-sdk";
 import { KV } from "../state/schema.js";
 import { StateKV } from "../state/kv.js";
-import { deleteImage, isManagedImagePath, touchImage } from "../utils/image-store.js";
+import { deleteImage, isManagedImagePath, saveImageToDisk, touchImage } from "../utils/image-store.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { digest } from "./lifecycle.js";
 import { logger } from "../logger.js";
@@ -48,16 +48,30 @@ interface PendingRelease {
 
 const pendingKey = (path: string) => "image-pending:" + digest(path);
 
+type ReleaseMode = "claim" | ((deletedBytes: number) => void);
+
+export function imageRemovalReporter(sdk: IIIClient) {
+  return (deletedBytes: number) => {
+    sdk.trigger({
+      function_id: "mem::disk-size-delta",
+      payload: { deltaBytes: -deletedBytes },
+      action: TriggerAction.Void(),
+    });
+  };
+}
+
 // Writers serialize on imgRef. Until the release is acknowledged, no later
 // writer can change the count, so replay can assign the same absolute value.
-async function applyRelease(kv: StateKV, filePath: string, pending: PendingRelease, acquiring = false) {
+async function applyRelease(kv: StateKV, filePath: string, pending: PendingRelease, mode: ReleaseMode) {
   const { remaining, ownerId, releaseKey } = pending;
-  let deletedBytes = 0;
   if (!remaining) {
-    await kv.delete(KV.imageEmbeddings, filePath);
-    // A capture writes the content-addressed file before acquiring its reference.
-    if (!acquiring) ({ deletedBytes } = await deleteImage(filePath));
+    // An unjournaled unlink error must leave an orphan eligible for quota cleanup.
     await kv.delete(KV.imageRefs, filePath);
+    await kv.delete(KV.imageEmbeddings, filePath);
+    if (mode !== "claim") {
+      const { deletedBytes } = await deleteImage(filePath);
+      if (deletedBytes > 0) mode(deletedBytes);
+    }
   } else {
     const row = await kv.get<StoredEmbedding>(KV.imageEmbeddings, filePath);
     if (row) {
@@ -71,34 +85,37 @@ async function applyRelease(kv: StateKV, filePath: string, pending: PendingRelea
     await kv.set(KV.lifecycle, releaseKey, { done: true });
     await kv.delete(KV.lifecycle, pendingKey(filePath));
   }
-  return deletedBytes;
 }
 
-async function reconcileRelease(kv: StateKV, filePath: string, acquiring = false) {
+async function reconcileRelease(kv: StateKV, filePath: string, mode: ReleaseMode) {
   const pending = await kv.get<PendingRelease>(KV.lifecycle, pendingKey(filePath));
   if (!pending) return;
   if ((await kv.get<{done?:boolean}>(KV.lifecycle, pending.releaseKey))?.done) {
     await kv.delete(KV.lifecycle, pendingKey(filePath));
     return;
   }
-  await applyRelease(kv, filePath, pending, acquiring);
+  await applyRelease(kv, filePath, pending, mode);
 }
 
-// Snapshot count writers call this under the same image lock.
-export async function getImageRefCount(kv: StateKV, filePath: string, acquiring = false): Promise<number> {
-  await reconcileRelease(kv, filePath, acquiring);
+// Only a writer with the image lock can reconcile a pending release.
+export async function getImageRefCount(kv: StateKV, filePath: string, mode?: ReleaseMode): Promise<number> {
+  if (mode) await reconcileRelease(kv, filePath, mode);
   const count = await kv.get<number>(KV.imageRefs, filePath);
   return count ? Number(count) : 0;
 }
 
 async function addImageRef(kv: StateKV, filePath: string): Promise<void> {
-  const current = await getImageRefCount(kv, filePath, true);
+  const current = await getImageRefCount(kv, filePath, "claim");
   await kv.set(KV.imageRefs, filePath, current + 1);
   await touchImage(filePath);
 }
 
 export async function incrementImageRef(kv: StateKV, filePath: string): Promise<void> {
   return withKeyedLock(`imgRef:${filePath}`, () => addImageRef(kv, filePath));
+}
+
+export function saveAndReferenceImage(kv: StateKV, data: string) {
+  return saveImageToDisk(data, path => addImageRef(kv, path));
 }
 
 /**
@@ -116,7 +133,7 @@ export async function restoreImageRef(
   if (!isManagedImagePath(filePath)) return;
   return withKeyedLock(`imgRef:${filePath}`, async () => {
     if (count) await addImageRef(kv, filePath);
-    else await reconcileRelease(kv, filePath);
+    else await reconcileRelease(kv, filePath, "claim");
     if (!existsSync(filePath)) return;
     const row = await kv.get<StoredEmbedding>(KV.imageEmbeddings, filePath) ?? vector as StoredEmbedding | undefined;
     // The restored capture is older than those that the row names already.
@@ -124,24 +141,65 @@ export async function restoreImageRef(
   });
 }
 
+// A vector can be published while its capture is hidden. Track holds
+// separately from the vector, including order across overlapping archives.
+type ImageHolds = { hidden: string[]; order: string[] };
+const holdKey = (path: string) => "image-holds:" + digest(path);
+const ownerKey = (owner: ImageOwner) => digest([owner.sessionId, owner.observationId]);
+
+export async function hasImageHolds(kv: StateKV, path: string) {
+  return !!await kv.get(KV.archiveRows, holdKey(path));
+}
+
+async function removeHold(kv: StateKV, path: string, token: string, holds: ImageHolds | null) {
+  if (!holds?.hidden.includes(token)) return;
+  const hidden = holds.hidden.filter(key => key !== token);
+  if (hidden.length) await kv.set(KV.archiveRows, holdKey(path), { ...holds, hidden });
+  else await kv.delete(KV.archiveRows, holdKey(path));
+}
+
+export function forgetImageHold(kv: StateKV, path: string, sessionId: string, observationId: string) {
+  return withKeyedLock("imgRef:" + path, async () => {
+    const held = await kv.get<ImageHolds>(KV.archiveRows, holdKey(path));
+    await removeHold(kv, path, ownerKey({ sessionId, observationId }), held);
+  });
+}
+
 export async function moveImageOwner(
   kv: StateKV, filePath: string, session: string, id: string, vault: string, restoring: boolean,
 ) {
   await withKeyedLock("imgRef:" + filePath, async () => {
-    await reconcileRelease(kv, filePath);
+    await reconcileRelease(kv, filePath, "claim");
     const row = await kv.get<StoredEmbedding>(KV.imageEmbeddings, filePath);
     const saved = await kv.get<ImageOwner>(KV.archiveRows, vault);
-    if (!row) return;
-    const owners = imageOwners(row);
+    const owners = row ? imageOwners(row) : [];
+    const capture = { sessionId: session, observationId: id };
+    const token = ownerKey(capture);
+    const holds = await kv.get<ImageHolds>(KV.archiveRows, holdKey(filePath));
     if (restoring) {
-      if (saved) await kv.set(KV.imageEmbeddings, filePath, { ...row, owners: withImageOwner(owners, saved) });
+      if (row && !owners.some(o => ownerKey(o) === token)) {
+        // New captures are newer than anything present at archive time.
+        const order = new Map(holds?.order.map((key, i) => [key, i]));
+        const rank = (o: ImageOwner) => order.get(ownerKey(o)) ?? Infinity;
+        const next = [capture, ...owners].sort((a, b) => rank(a) - rank(b)).slice(-MAX_IMAGE_OWNERS);
+        await kv.set(KV.imageEmbeddings, filePath, { ...row, owners: next });
+      }
+      await removeHold(kv, filePath, token, holds);
       return;
     }
-    const owner = owners.find(o => o.observationId === id && (!o.sessionId || o.sessionId === session));
-    if (!owner) return;
-    if (!saved) await kv.set(KV.archiveRows, vault, owner);
+    const matches = (o: ImageOwner) => o.observationId === id && (!o.sessionId || o.sessionId === session)
+      || !o.observationId && o.sessionId === session;
+    if (!holds?.hidden.includes(token)) {
+      const hidden = [...(holds?.hidden ?? []), token];
+      const current = owners.map(o => matches(o) ? token : ownerKey(o));
+      const used = new Set([...hidden, ...current]);
+      const order = [...new Set([...(holds?.order ?? []).filter(key => used.has(key)), ...current, token])];
+      await kv.set(KV.archiveRows, holdKey(filePath), { hidden, order });
+    }
+    if (!row || !owners.some(matches)) return;
+    if (!saved) await kv.set(KV.archiveRows, vault, capture);
     const { observationId: _id, sessionId: _sid, ...vector } = row;
-    await kv.set(KV.imageEmbeddings, filePath, { ...vector, owners: owners.filter(o => o !== owner) });
+    await kv.set(KV.imageEmbeddings, filePath, { ...vector, owners: owners.filter(o => !matches(o)) });
   });
 }
 
@@ -149,7 +207,8 @@ export async function decrementImageRef(
   kv: StateKV, sdk: IIIClient, filePath: string, ownerId: string, releaseKey?: string,
 ): Promise<void> {
   return withKeyedLock(`imgRef:${filePath}`, async () => {
-    const current = await getImageRefCount(kv, filePath);
+    const report = imageRemovalReporter(sdk);
+    const current = await getImageRefCount(kv, filePath, report);
     if (releaseKey) {
       const progress = await kv.get<{ done?: boolean }>(KV.lifecycle, releaseKey);
       if (progress?.done) return;
@@ -157,14 +216,7 @@ export async function decrementImageRef(
     }
     const pending = { releaseKey: releaseKey ?? "", ownerId, remaining: Math.max(0, current - 1) };
     if (releaseKey) await kv.set(KV.lifecycle, pendingKey(filePath), pending);
-    const deletedBytes = await applyRelease(kv, filePath, pending);
-    if (deletedBytes > 0) {
-      sdk.trigger({
-        function_id: "mem::disk-size-delta",
-        payload: { deltaBytes: -deletedBytes },
-        action: TriggerAction.Void(),
-      });
-    }
+    await applyRelease(kv, filePath, pending, report);
   });
 }
 

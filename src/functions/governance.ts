@@ -67,8 +67,9 @@ async function forgetObservations(
       cleanupFailures.push(...(result?.cleanupFailures ?? []));
       const missing = new Set(result?.notFound ?? []);
       const failed = new Set((result?.failures ?? []).map((failure) => failure.id));
+      const refused = result?.success === false && !observationIds.some(id => failed.has(id));
       for (const id of observationIds) {
-        if (result?.success === false || failed.has(id)) failures.push({ id, error: "delete_failed" });
+        if (refused || failed.has(id)) failures.push({ id, error: "delete_failed" });
         else if (missing.has(id)) notFound.push(id);
         else deleted.push(id);
       }

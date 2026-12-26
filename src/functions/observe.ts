@@ -20,7 +20,7 @@ import { unindexObservationSession } from "../state/obs-index.js";
 import { safeAudit } from "./audit.js";
 import { SESSION_OWNER_ERROR, sessionOwnerConflict } from "./session-owner.js";
 import { logger } from "../logger.js";
-import { saveImageToDisk } from "../utils/image-store.js";
+import { saveAndReferenceImage } from "./image-refs.js";
 import { readTurnText, writeTurnText, withoutObservationSource, reclaimObsoleteTurnPages } from "./observation-source.js";
 import { budgetLiveObservationSource } from "./observation-source-budget.js";
 import { observationEmbedText } from "../state/memory-utils.js";
@@ -381,10 +381,8 @@ export function registerObserveFunction(
         }
 
         if (pendingImageData && (pendingImageData.startsWith("data:image/") || pendingImageData.startsWith("iVBORw0KGgo") || pendingImageData.startsWith("/9j/"))) {
-          const { filePath, bytesWritten } = await saveImageToDisk(pendingImageData);
+          const { filePath, bytesWritten } = await saveAndReferenceImage(kv, pendingImageData);
           raw.imageData = filePath;
-          const { incrementImageRef } = await import("./image-refs.js");
-          await incrementImageRef(kv, filePath);
           sdk.trigger({
             function_id: "mem::disk-size-delta",
             payload: { deltaBytes: bytesWritten },

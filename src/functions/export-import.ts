@@ -1,4 +1,4 @@
-import { pinGraphState } from "../state/graph-generation.js";
+import { graphArchivePending, pinGraphState } from "../state/graph-generation.js";
 import { allowsArchive, lifecycle } from "./lifecycle.js";
 import { persistGraphRecords, validateGraphRecords } from "../state/graph-ingestion.js";
 import { loadAgentScope, MAX_IMPORT_OBS_PER_SESSION } from "../config.js";
@@ -561,6 +561,7 @@ export function createImporter(
       if (snapshot?.checkOnly && strategy === "merge" && await conflictsWithRetained(kv, importData.observations)) {
         return { success: false, error: RETAINED_CONFLICT };
       }
+      if (strategy === "replace" && await graphArchivePending(kv)) return { success: false, error: "archive_in_progress" };
       if (!await allowsArchive(kv, importData)) return {success:false,error:"replay_blocked"};
       if (snapshot?.checkOnly) {
         for (const rows of Object.values(importData.observations)) {

@@ -1229,5 +1229,8 @@ export interface ArchiveManifest {
   op: string;
   input: string;
   phase: "moving" | "hidden" | "restoring";
-  rows: Array<{ scope:string; id:string; hash:string; mask?: unknown }>;
+  rows: Array<{
+    scope: string; id: string; hash: string; mask?: unknown;
+    endpoints?: Array<{ id: string; project: string; identity: string }>;
+  }>;
 }

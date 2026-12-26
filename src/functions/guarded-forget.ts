@@ -271,7 +271,9 @@ interface Receipt {
 }
 
 // Resume by address, never by re-reading the original request body from the journal.
-async function commitForget(kv: StateKV, sdk: IIIClient, op: string, receipt: Receipt) {
+async function commitForget(
+  kv: StateKV, sdk: IIIClient, op: string, receipt: Receipt, onFence: (through: number) => void,
+) {
   const { project, session, targets, whole, fingerprint, missing } = receipt.plan;
   const bucket = KV.observations(session);
   const scope = (kind: Target["kind"]) =>
@@ -327,14 +329,21 @@ async function commitForget(kv: StateKV, sdk: IIIClient, op: string, receipt: Re
   if (whole && receipt.through !== undefined) {
     const prior = await kv.get<{forgottenAtMs:number}>(KV.captureSessionForgotten, session);
     if (!prior || prior.forgottenAtMs < receipt.through) {
-      await kv.set(KV.captureSessionForgotten, session, {
-        sessionId: session, forgottenAtMs: receipt.through, forgottenAt: new Date(receipt.through).toISOString(),
-      });
+      try {
+        await kv.set(KV.captureSessionForgotten, session, {
+          sessionId: session, forgottenAtMs: receipt.through, forgottenAt: new Date(receipt.through).toISOString(),
+        });
+      } catch (err) {
+        // A lost acknowledgement may still leave the deletion fence in force.
+        const stored = await kv.get<{ forgottenAtMs: number }>(KV.captureSessionForgotten, session);
+        if (!stored || !(stored.forgottenAtMs >= receipt.through)) throw err;
+      }
     }
+    onFence(receipt.through);
   }
   const decision = { project, session, op, generation: fingerprint };
   for (const k of markers) await kv.set(KV.lifecycle, k, decision);
-  const { decrementImageRef } = await import("./image-refs.js");
+  const { decrementImageRef, forgetImageHold } = await import("./image-refs.js");
   for (const t of targets) {
     if (t.kind === "observation") {
       if (!whole) await (await forgetInSession(kv, session, t.id)).remove();
@@ -361,7 +370,7 @@ async function commitForget(kv: StateKV, sdk: IIIClient, op: string, receipt: Re
       vectorIndexRemove(t.id);
       if (t.kind === "memory") await kv.delete(KV.accessLog, t.id);
       else await unindexObservationSession(kv, t.id);
-      for (const image of t.images ?? [])
+      for (const image of t.images ?? []) {
         await decrementImageRef(
           kv,
           sdk,
@@ -369,6 +378,8 @@ async function commitForget(kv: StateKV, sdk: IIIClient, op: string, receipt: Re
           t.id,
           "release:" + digest([op, fingerprint, t.kind, t.id, image]),
         );
+        if (t.archive) await forgetImageHold(kv, image, session, t.id);
+      }
     }
   }
   if (whole && receipt.plan.metadataHash) await kv.delete(KV.archiveRows, sessionVault(project, session));
@@ -440,10 +451,15 @@ export function guardedForget(
         return reject("invalid_selector");
       const session = data.sessionId ?? "";
       const owner = session ? await kv.get<Session>(KV.sessions, session) : null;
+      const request = digest(data);
+      const op = "forget:" + digest(data.requestId ?? request);
+      // The header and archive decision may already be gone after an
+      // interrupted delete. Recover the operation before choosing a path.
+      const pending = !data.dryRun ? await kv.get<Receipt>(KV.lifecycle, op) : null;
       const hasArchives = owner && !data.observationIds && !data.memoryId &&
         await kv.get(KV.archiveRows, sessionVault(owner.project, session));
       if (
-        !hasArchives &&
+        !hasArchives && (!pending || pending.result) &&
         data.project === undefined &&
         !mode() &&
         !data.dryRun &&
@@ -453,25 +469,18 @@ export function guardedForget(
       )
         return legacy(data);
       let through: number | undefined;
-      const commit = async (op: string, receipt: Receipt) => {
-        try {
-          return await commitForget(kv, sdk, op, receipt);
-        } finally {
-          through = receipt.through;
-        }
-      };
+      const commit = (receipt: Receipt) => commitForget(kv, sdk, op, receipt, value => { through = value; });
       const memory = data.memoryId ? await kv.get<Memory>(KV.memories, data.memoryId) : null;
       try {
         return await withKeyedLock(
           "lifecycle:project:" +
             (owner?.project ??
+              (pending && !pending.result ? pending.plan.project : undefined) ??
               (await ownerProject(kv, session, data.observationIds)) ??
               (memory ? memory.project || "global" : data.project ?? "")),
           () =>
             lifecycleLocks(session ? [session] : [], data.memoryId, false, async () => {
-              const request = digest(data);
-              const op = "forget:" + digest(data.requestId ?? request);
-              const receipt = await kv.get<Receipt>(KV.lifecycle, op);
+              const receipt = pending;
               if (!data.dryRun && receipt && (data.requestId || !receipt.result)) {
                 if (request !== receipt.input) return reject("request_conflict");
                 if (receipt.result) {
@@ -479,7 +488,7 @@ export function guardedForget(
                   return receipt.result;
                 }
                 if (receipt.repairedHash) return repair(kv, data, receipt.plan, op, request, receipt);
-                return commit(op, receipt);
+                return commit(receipt);
               }
               const plan = await preview(kv, data);
               if (!plan.whole && !plan.targets.length && !data.dryRun && !data.fingerprint && !data.repairEmpty) {
@@ -502,7 +511,7 @@ export function guardedForget(
               if (data.fingerprint !== undefined && data.fingerprint !== plan.fingerprint)
                 return reject("stale_plan");
               if (data.repairEmpty) return repair(kv, data, plan, op, request);
-              return commit(op, {
+              return commit({
                 input: request,
                 plan,
                 guard: mode(),

@@ -47,7 +47,7 @@ async function setup(model: MemoryProvider, store?: ReturnType<typeof createGrap
   const stop: unknown = registerGraphFunction(sdk as never, kv, model);
   if (typeof stop === "function") stops.push(stop as () => void);
   const add = async (sid: string, ...ids: string[]) => {
-    await kv.set(KV.sessions, sid, { id: sid, project: "p" });
+    if (!await kv.get(KV.sessions, sid)) await kv.set(KV.sessions, sid, { id: sid, project: "p" });
     for (const id of ids)
       await kv.set(KV.observations(sid), id, {
         id,
@@ -66,7 +66,12 @@ async function setup(model: MemoryProvider, store?: ReturnType<typeof createGrap
   const run = (sessionId: string) => call({ sessionId });
   const resume = () => call({ resume: true });
   const coverage = (id: string) => kv.get<GraphCoverage>(KV.graphCoverage, id);
-  return { state, kv, add, run, resume, coverage, handlers, sdk };
+  const grant = async (sid: string) => {
+    const owner = `fixture-${sid}`;
+    await kv.update(KV.sessions, sid, [{ type: "set", path: "graphInstanceId", value: owner }]);
+    return { ...waiting(sid), owner };
+  };
+  return { state, kv, add, run, resume, coverage, handlers, sdk, grant };
 }
 const select = (base: MemoryProvider, factory: any) =>
   "createGraphProvider" in providers ? (providers.createGraphProvider as any)(base, factory) : base;
@@ -138,9 +143,12 @@ it("PR6-R3-1 pins a waiting stop to the active generation when its grant starts"
   await entered.ready;
   const second = f.run("b");
   await vi.advanceTimersByTimeAsync(0);
-  expect(fn).toHaveBeenCalledOnce();
-  await f.handlers.get("mem::graph-reset")!({});
-  finish.release();
+  try {
+    expect(fn).toHaveBeenCalledOnce();
+    await f.handlers.get("mem::graph-reset")!({});
+  } finally {
+    finish.release();
+  }
   await Promise.all([first, second]);
   expect((await f.coverage("b"))?.observations.two?.llm).toBe(true);
   expect(await retired.get(KV.graphCoverage, "b")).toBeNull();
@@ -256,7 +264,7 @@ it.each(["same", "different"])("PR6-FIX-6 forwards the build deadline to the que
   })));
   if (order === "different") await f.add("a", "first");
   await f.add("s", "one", "two");
-  await f.kv.set(KV.graphControl, queueKey, [waiting("s")]);
+  await f.kv.set(KV.graphControl, queueKey, [await f.grant("s")]);
   const checkpoints: unknown[] = [];
   f.state.intercept(async (fn, p) => {
     if (fn === "state::set" && p.key === queueKey) checkpoints.push(p.value);
@@ -272,7 +280,7 @@ it("PR6-FIX-6 stops a hung queued batch at the build deadline plus one batch of 
   const finish = gate();
   const f = await setup(provider(vi.fn(async () => { await finish.ready; return answer; })));
   await f.add("s", "one");
-  await f.kv.set(KV.graphControl, queueKey, [waiting("s")]);
+  await f.kv.set(KV.graphControl, queueKey, [await f.grant("s")]);
   let settled = false;
   const build = f.handlers.get("mem::graph-build")!({ budgetMs: 50 }).then(result => {
     settled = true;
@@ -319,7 +327,7 @@ it("PR6-FIX-7 reports cooling sessions and resumes before the first skipped sess
   await f.add("a", "first");
   await f.add("b", "cooling");
   await f.add("c", "healthy");
-  await f.kv.set(KV.graphControl, queueKey, [{ ...waiting("b"), notBefore: Date.now() + 5000 }]);
+  await f.kv.set(KV.graphControl, queueKey, [{ ...await f.grant("b"), notBefore: Date.now() + 5000 }]);
   const build = f.handlers.get("mem::graph-build")!;
   const result = await build({});
   expect((await f.coverage("c"))?.observations.healthy?.llm).toBe(true);
@@ -738,6 +746,134 @@ it("holds the third failure for one hour and lets a build visit fresh sessions",
   expect(fn).toHaveBeenCalledTimes(5);
   await vi.advanceTimersByTimeAsync(1);
   expect((await f.coverage("a"))?.observations.first?.llm).toBe(true);
+});
+
+it("reports a coverage error even when a stop requested another turn", async () => {
+  const entered = gate(), finish = gate();
+  const f = await setup(provider(vi.fn(async () => {
+    entered.release();
+    await finish.ready;
+    return answer;
+  })));
+  await f.add("s", "a");
+  f.state.intercept(async (fn, p) => {
+    if (fn === "state::set" && p.scope === KV.graphCoverage) throw Error("coverage unavailable");
+  });
+  const build = f.handlers.get("mem::graph-build")!({});
+  await entered.ready;
+  const stop = f.run("s");
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+  } finally {
+    finish.release();
+  }
+  const [result] = await Promise.all([build, stop]);
+  expect(result).toMatchObject({ success: false, error: "coverage unavailable", queued: true, truncated: true });
+});
+
+it.each([answer, '<entities><entity name="Retired" type="concept"/></entities>'])(
+  "discards an in-flight answer after the session ID is reused (%s)", async response => {
+    const entered = gate(), finish = gate();
+    const fn = vi.fn().mockImplementationOnce(async () => {
+      entered.release();
+      await finish.ready;
+      return response;
+    }).mockResolvedValue(answer);
+    const f = await setup(provider(fn));
+    await f.add("s", "prior", "unused");
+    const running = f.run("s");
+    await entered.ready;
+    try {
+      await f.kv.delete(KV.sessions, "s");
+      for (const id of ["prior", "unused"]) await f.kv.delete(KV.observations("s"), id);
+      await f.add("s", "live");
+    } finally {
+      finish.release();
+    }
+    expect(await running).toMatchObject({ success: true, nodesAdded: 0, remaining: 0 });
+    expect(await f.coverage("s")).toBeNull();
+    expect(await f.kv.listKeys(KV.graphNodes)).toEqual([]);
+    expect(fn).toHaveBeenCalledOnce();
+    await f.run("s");
+    expect((await f.coverage("s"))?.observations.live?.llm).toBe(true);
+  },
+);
+
+it.each(["timer", "explicit"])("binds a stored grant to the original session after ID reuse (%s)", async wake => {
+  const fn = vi.fn().mockRejectedValueOnce(deferred).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("s", "before");
+  await f.run("s");
+  stops.pop()!();
+  await f.kv.delete(KV.observations("s"), "before");
+  await f.kv.delete(KV.graphCoverage, "s");
+  await f.kv.delete(KV.sessions, "s");
+  const restarted = await setup(provider(fn), f.state);
+  await restarted.add("s", "after");
+  if (wake === "timer") {
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(fn).toHaveBeenCalledOnce();
+    expect(await restarted.coverage("s")).toBeNull();
+  }
+  await restarted.run("s");
+  expect(fn).toHaveBeenCalledTimes(2);
+  expect(fn.mock.calls[1]?.[1]).toContain("recordafter");
+  expect((await restarted.coverage("s"))?.observations.after?.llm).toBe(true);
+});
+
+it.each(["stop", "build"])("extracts fresh work while one observation is cooling (%s)", async wake => {
+  const fn = vi.fn().mockRejectedValueOnce(deferred)
+    .mockRejectedValueOnce(Error("retry")).mockRejectedValueOnce(Error("retry"))
+    .mockRejectedValueOnce(Error("retry")).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("s", "old");
+  await f.run("s");
+  await f.resume();
+  await vi.advanceTimersByTimeAsync(15000);
+  await f.add("s", "fresh");
+  if (wake === "stop") await f.run("s");
+  else await f.handlers.get("mem::graph-build")!({});
+  expect((await f.coverage("s"))?.observations.fresh?.llm).toBe(true);
+  expect(fn.mock.calls[4]?.[1]).not.toContain("recordold");
+  await vi.advanceTimersByTimeAsync(GRAPH_LLM_RETRY_MS - 5001);
+  expect(fn).toHaveBeenCalledTimes(5);
+  await vi.advanceTimersByTimeAsync(1);
+  expect((await f.coverage("s"))?.observations.old?.llm).toBe(true);
+});
+
+it("persists the first grant before provider deferral even if its rotation fails", async () => {
+  const fn = vi.fn().mockRejectedValueOnce(deferred).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("s", "a");
+  f.state.intercept(async (id, p) => {
+    if (id === "state::set" && p.key === queueKey && fn.mock.calls.length) throw Error("lost rotation");
+  });
+  await expect(f.run("s")).rejects.toThrow("lost rotation");
+  stops.pop()!();
+  f.state.intercept();
+  const restarted = await setup(provider(fn), f.state);
+  await vi.advanceTimersByTimeAsync(5000);
+  expect((await restarted.coverage("s"))?.observations.a?.llm).toBe(true);
+});
+
+it.each([true, false])("acknowledges a stop only after durable admission (unchanged %s)", async unchanged => {
+  const fn = vi.fn().mockRejectedValueOnce(deferred).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("s", "a");
+  registerEventTriggers(f.sdk as never, f.kv);
+  f.handlers.set("mem::summarize", async () => ({ unchanged }));
+  let attempts = 0;
+  f.state.intercept(async (id, p) => {
+    if (id === "state::set" && p.key === queueKey && !attempts++) throw Error("admission interrupted");
+  });
+  await f.handlers.get("event::session::stopped")!({ sessionId: "s", skipConsolidation: true });
+  expect(await f.kv.get(KV.graphControl, queueKey)).toMatchObject([{ sessionId: "s" }]);
+  expect(fn).not.toHaveBeenCalled();
+  stops.pop()!();
+  f.state.intercept();
+  const restarted = await setup(provider(fn), f.state);
+  await vi.advanceTimersByTimeAsync(10000);
+  expect((await restarted.coverage("s"))?.observations.a?.llm).toBe(true);
 });
 
 it("keeps a build cursor before a different waiter that yields again", async () => {

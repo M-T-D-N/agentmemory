@@ -5,7 +5,7 @@ import { withKeyedLock } from "../state/keyed-mutex.js";
 import { logger } from "../logger.js";
 import type { GraphExtractResult } from "./graph.js";
 
-type Entry = { sessionId: string; batchSize: number; notBefore?: number };
+type Entry = { sessionId: string; batchSize: number; owner?: string; notBefore?: number; cooling?: true };
 type Slice = (kv: StateKV, entry: Entry, single: boolean, deadline?: number) => Promise<GraphExtractResult>;
 type Flight = {
   key: string;
@@ -13,6 +13,7 @@ type Flight = {
   deadline?: number;
   promise: Promise<GraphExtractResult>;
   granted?: string;
+  owner?: string;
   recheck?: boolean;
 };
 const RETRY_MS = 5000;
@@ -26,9 +27,9 @@ const empty = (): GraphExtractResult => ({
   llm: false,
 });
 
-// Coverage is the checkpoint. The queue only needs the session address,
-// batch size and the earliest time a failed request may run again.
-export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice) {
+// The durable grant records intent before any provider call. Coverage records completed batches.
+export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
+  identify?: (sessionId: string) => Promise<string | null>) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let wakeAt = 0;
   let stopped = false;
@@ -87,21 +88,29 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice) {
   }
 
   async function dispatch(
-    request?: Entry, initial?: (kv: StateKV) => Promise<GraphExtractResult>,
-    { deadline }: { deadline?: number } = {},
+    request?: Entry, initial?: (kv: StateKV, entry: Entry) => Promise<GraphExtractResult>,
+    { deadline, enqueue }: { deadline?: number; enqueue?: boolean } = {},
   ): Promise<GraphExtractResult> {
     const expired = () => deadline !== undefined && Date.now() >= deadline;
     const timedOut = () => ({ ...empty(), queued: true });
     if (expired()) return timedOut();
+    if (request && identify) {
+      const owner = await raceDeadline(identify(request.sessionId), deadline);
+      if (owner === undefined || expired()) return timedOut();
+      if (owner === null) return empty();
+      request = { ...request, owner };
+    }
     const pinned = await raceDeadline(pinQueue(), deadline);
     if (!pinned || expired()) return timedOut();
     const id = request?.sessionId;
     const concurrent = [...flights].filter(f => f.key === pinned.key);
-    const running = concurrent.find(f => f.granted && (!id || f.granted === id));
+    const sameOwner = (f: Flight) => !id || f.owner === request?.owner;
+    const running = concurrent.find(f => f.granted && (!id || f.granted === id) && sameOwner(f));
     if (running && request) running.recheck = true;
+    if (running && enqueue) return { ...empty(), queued: true };
     // A pending build can time out without acquiring the lock. A session
     // stop must not inherit that timeout and silently lose its request.
-    const active = running ?? concurrent.find(f => f.id === id && f.deadline === undefined);
+    const active = running ?? concurrent.find(f => f.id === id && sameOwner(f) && f.deadline === undefined);
 
     let cancelled = false;
     let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -115,10 +124,10 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice) {
       });
       return Promise.race([promise, limit]).finally(() => clearTimeout(timeout));
     };
-    if (active) return wait(active.promise);
+    if (active && !enqueue) return wait(active.promise);
 
     const flight: Flight = {
-      id, key: pinned.key, deadline,
+      id, key: pinned.key, deadline, owner: request?.owner,
       promise: wait(withKeyedLock("graph:yield", async () => {
         if (cancelled || expired()) return timedOut();
         // Reset publishes independently of graph:yield. Only the generation
@@ -128,7 +137,8 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice) {
         if (!current || cancelled || expired()) return timedOut();
         const { kv, key } = current;
         flight.key = key;
-        const matches = (f: Flight) => f !== flight && f.key === key && f.granted && (!id || f.granted === id);
+        const matches = (f: Flight) => f !== flight && f.key === key && f.granted &&
+          (!id || f.granted === id) && sameOwner(f);
         const shared = [...flights].find(matches);
         if (shared) {
           if (request) shared.recheck = true;
@@ -137,7 +147,7 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice) {
         // Simultaneous named and timer wakes can share a completed grant,
         // but only if it ran against this same generation.
         const completed = concurrent.find(matches);
-        if (completed) return completed.promise;
+        if (completed && !enqueue) return completed.promise;
 
         const unsaved = pending.get(key);
         if (unsaved) {
@@ -148,15 +158,27 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice) {
         const queue = (unsaved?.queue ?? await kv.get<Entry[]>(KV.graphControl, key) ?? []).slice();
         if (expired()) return timedOut();
         const now = Date.now();
+        let waiting = request && queue.find(item => item.sessionId === id);
+        if (waiting && waiting.owner !== request?.owner) {
+          queue.splice(queue.indexOf(waiting), 1);
+          waiting = undefined;
+        }
+        // Observation cooldown excludes only the failed observations. A named
+        // wake can discover new ones, but must respect failed-grant backoff.
+        const refresh = waiting?.cooling && !blocked?.has(waiting.sessionId);
+        if (refresh && waiting) {
+          waiting = { sessionId: waiting.sessionId, owner: waiting.owner, batchSize: waiting.batchSize };
+          queue[queue.findIndex(item => item.sessionId === id)] = waiting;
+        }
         const index = queue.findIndex(item => !blocked?.has(item.sessionId) && (item.notBefore ?? 0) <= now);
         const head = queue[index];
-        const waiting = request && queue.find(item => item.sessionId === id);
-        if (request && head && head.sessionId !== id) {
-          if (!waiting) {
-            queue.push(request);
-            await checkpoint(kv, key, queue);
-          }
-          schedule(10);
+        if (request && (!waiting || refresh)) {
+          const admission = waiting ? queue : [...queue, request];
+          try { await checkpoint(kv, key, admission); }
+          catch { await checkpoint(kv, key, admission); }
+        }
+        if (request && (enqueue || (head && head.sessionId !== id))) {
+          schedule(enqueue && (!head || head.sessionId === id) ? 0 : 10);
           return { ...empty(), queued: true };
         }
         if (!head && (!request || waiting)) {
@@ -165,11 +187,16 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice) {
           return { ...empty(), queued: true, retryAt: waiting?.notBefore };
         }
         const entry = head ?? request!;
+        if (expired()) {
+          schedule(10);
+          return timedOut();
+        }
         flight.granted = entry.sessionId;
+        flight.owner = entry.owner;
         let result: GraphExtractResult;
         let threw = false;
         try {
-          result = !head && initial ? await initial(kv) : await run(kv, entry, !!head, deadline);
+          result = !head && initial ? await initial(kv, entry) : await run(kv, entry, !!head, deadline);
         } catch (error) {
           threw = true;
           result = { ...empty(), success: false, failedBatches: 1,
@@ -183,12 +210,17 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice) {
         const stalled = result.batches === 0 && result.remaining > 0;
         const retry = threw || flight.recheck || result.deferred || (head && (failed || result.remaining > 0 || result.retryAt));
         if (retry) {
-          const next: Entry = { sessionId: entry.sessionId, batchSize: entry.batchSize };
+          const next: Entry = { sessionId: entry.sessionId, batchSize: entry.batchSize,
+            ...(entry.owner && { owner: entry.owner }) };
           if (failed || (stalled && !result.deferred)) next.notBefore = Date.now() + RETRY_MS;
-          else if (!flight.recheck && !result.remaining && result.retryAt) next.notBefore = result.retryAt;
+          else if (!flight.recheck && !result.remaining && result.retryAt) {
+            next.notBefore = result.retryAt;
+            next.cooling = true;
+            if (!result.batches) result.queued = true;
+          }
           queue.push(next);
         }
-        if (head || retry) {
+        if (head || request || retry) {
           await checkpoint(kv, key, queue, failed ? entry.sessionId : undefined);
           if (queue.length) schedule(result.deferred ? RETRY_MS : nextDelay(queue));
           else {

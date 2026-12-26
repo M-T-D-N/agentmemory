@@ -11,6 +11,7 @@ import {
   getConsolidationCooldownMs,
   isAgentScopeIsolated,
   isConsolidationEnabled,
+  isGraphExtractionEnabled,
   isGraphYieldEnabled,
 } from "../config.js";
 import { logger } from "../logger.js";
@@ -49,6 +50,8 @@ function consolidationDue(kv: StateKV): Promise<boolean> {
 }
 
 export function registerEventTriggers(sdk: IIIClient, kv: StateKV): void {
+  // Match the worker's queue policy at registration. Both paths still run heuristics.
+  const cooperative = isGraphExtractionEnabled() && isGraphYieldEnabled();
   sdk.registerFunction("event::session::stopped", async (data: { sessionId: string; skipConsolidation?: boolean }) => {
     const summary = await sdk.trigger<typeof data, { unchanged?: boolean } | undefined>({
       function_id: "mem::summarize",
@@ -64,15 +67,17 @@ export function registerEventTriggers(sdk: IIIClient, kv: StateKV): void {
             error: err instanceof Error ? err.message : String(err),
           }),
         );
-    if (summary?.unchanged === true) {
-      if (isGraphYieldEnabled()) await fireVoid("mem::graph-extract", { resume: true });
-      return summary;
+    if (cooperative) {
+      // Wait for durable admission, not the provider. A retry of a stop whose
+      // summary was already stored must be able to recreate a missing grant.
+      await sdk.trigger({ function_id: "mem::graph-extract", payload: { sessionId: data.sessionId, enqueue: true } });
     }
+    if (summary?.unchanged === true) return summary;
     if (isReflectEnabled()) {
       fireVoid("mem::slot-reflect", { sessionId: data.sessionId });
     }
     // Unconditional: mem::graph-extract gates its LLM pass internally.
-    fireVoid("mem::graph-extract", { sessionId: data.sessionId });
+    if (!cooperative) fireVoid("mem::graph-extract", { sessionId: data.sessionId });
     try {
       await nameSession(kv, data.sessionId);
     } catch (err) {

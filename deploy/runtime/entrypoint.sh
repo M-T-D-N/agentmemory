@@ -104,9 +104,9 @@ fs.chownSync(tracesDir, 1000, 1000);
 fs.chmodSync(tracesDir, 0o700);
 const compose = parseDocument(input);
 if (compose.errors.length) throw compose.errors[0];
-// An empty Compose default would shadow a tokenizer set in the daemon's .env.
-if (!process.env.AGENTMEMORY_EVIDENCE_TOKENIZER_DIR) {
-  compose.deleteIn(["containers", "agentmemory", "environment", "AGENTMEMORY_EVIDENCE_TOKENIZER_DIR"]);
+// Empty host defaults would shadow settings in the daemon's .env.
+for (const key of ["AGENTMEMORY_EVIDENCE_TOKENIZER_DIR", "AGENTMEMORY_GRAPH_PROVIDER", "AGENTMEMORY_GRAPH_YIELD"]) {
+  if (!process.env[key]?.trim()) compose.deleteIn(["containers", "agentmemory", "environment", key]);
 }
 if (process.env.AGENTMEMORY_STATE_BACKEND === "redis") {
   const adapter = ["containers", "state", "config_override", "adapter"];

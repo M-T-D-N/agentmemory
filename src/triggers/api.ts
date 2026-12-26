@@ -1281,6 +1281,7 @@ export function registerApiTriggers(
         const merged: Session = {
           ...freshSession,
           ...(resumed ? { firstStartedAt: existing.firstStartedAt ?? existing.startedAt } : {}),
+          ...(resumed && existing.graphInstanceId ? { graphInstanceId: existing.graphInstanceId } : {}),
           ...(resumed && firstCwd !== cwd ? { firstCwd } : {}),
           observationCount: existing?.observationCount ?? freshSession.observationCount,
           title: title ?? existing?.title,

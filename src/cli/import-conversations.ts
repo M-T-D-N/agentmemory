@@ -460,7 +460,7 @@ export async function reconcileTurns(o: TurnSelection, service?: RecoveryService
       } : undefined;
       const maskPositions = prior ? () => {
         const message = (entries[sourceIndex]!.payload as Row).message;
-        return typeof message === "string" ? scrubHookPrompt(message).qualifiedMasks : undefined;
+        return typeof message === "string" ? scrubHookPrompt(message).maskKinds : undefined;
       } : undefined;
       const decision = await service.withExclusionGuard(address, () => guardedRecovery.run(key, async () => {
         const result = await service.invoke("mem::capture", { payload, eventId, recovery: true });

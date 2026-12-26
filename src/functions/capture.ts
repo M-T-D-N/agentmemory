@@ -360,16 +360,16 @@ export function registerCaptureFunctions(
   // Match every possible split at a visible qualifier separator. The
   // 64-character limit applies to the qualifier alone. API_KEY and
   // API-KEY contain a second separator that belongs to the field name.
-  function clippedCredential(cut: string, qualified: boolean | undefined) {
-    if (/^(?:Bearer|Basic)\s+\S*$/i.test(cut)) return qualified !== true;
+  function clippedCredential(cut: string, kind: string | undefined) {
+    if (/^(?:Bearer|Basic)\s+\S*$/i.test(cut)) return kind !== "q";
     const label = /^([\w-]+)(?:[ \t]*[:=])?$/.exec(cut)?.[1]?.toLowerCase();
     if (!label) return false;
     const names = ["password", "passwd", "apikey", "api_key", "api-key", "token",
       "secret", "credential", "authorization", "bearer", "basic"];
-    if (qualified !== true && names.some(name => name.startsWith(label))) return true;
-    // The incoming mask has no qualifier at this position. A qualifier
-    // on an earlier or later mask cannot explain the visible prefix.
-    if (qualified === false) return false;
+    // A bare field can only explain a bare prefix. Never split a stored
+    // qualifier like APP_API_KEY when this mask came from "password".
+    if (kind === "b") return names.some(name => name.startsWith(label));
+    if (kind === "q" ? /^[\w-]{1,64}$/.test(cut) : names.some(name => name.startsWith(label))) return true;
     for (let i = 1; i <= 64 && i < label.length; i++) {
       if (label[i] !== "_" && label[i] !== "-") continue;
       const tail = label.slice(i + 1);
@@ -381,17 +381,15 @@ export function registerCaptureFunctions(
   // In a pre-scrubbed hook replay, an old cut can end within the field
   // name or retain punctuation that a stricter scrub now hides. Compare
   // the rest of the visible text, even across several adjacent fields.
-  function maskedPrefix(preview: string, prompt: string, qualifiedMasks: unknown) {
+  function maskedPrefix(preview: string, prompt: string, maskKinds: unknown) {
     const mask = "[REDACTED_SECRET]";
     let i = 0, j = 0, ordinal = 0;
     while (i < preview.length) {
       if (prompt.startsWith(mask, j)) {
         if (!preview.startsWith(mask, i)) {
           const cut = preview.slice(i);
-          const qualified = Array.isArray(qualifiedMasks) && qualifiedMasks.length <= 4096 && ordinal < 4096
-            ? qualifiedMasks.includes(ordinal) : undefined;
-          return mask.startsWith(cut) || clippedCredential(cut, qualified) ||
-            (qualified === true && /^[\w-]{1,64}$/.test(cut));
+          const kind = typeof maskKinds === "string" && maskKinds.length <= 4096 ? maskKinds[ordinal] : undefined;
+          return mask.startsWith(cut) || clippedCredential(cut, kind);
         }
         ordinal++;
         i += mask.length;
@@ -406,12 +404,12 @@ export function registerCaptureFunctions(
 
   // A historical prefix can disprove a replay, never prove one. Check
   // the live prefix first because clipping can split a masked field.
-  function matchesPreview(input: string, preview: string, qualifiedMasks: unknown) {
+  function matchesPreview(input: string, preview: string, maskKinds: unknown) {
     if (stripPrivateData(input).startsWith(preview)) return true;
     const prefix = scrubImportText(preview).trim().normalize("NFD");
     const prompt = scrubImportText(input).trim().normalize("NFD");
     if (prompt.startsWith(prefix)) return true;
-    if (input.includes("[REDACTED_SECRET]") && maskedPrefix(prefix, prompt, qualifiedMasks)) return true;
+    if (input.includes("[REDACTED_SECRET]") && maskedPrefix(prefix, prompt, maskKinds)) return true;
     // Canonical ordering may insert later marks before the last visible
     // mark. Those already visible must still occur in the same order.
     const marks = /(?<!\p{M})\p{M}+$/u.exec(prefix);
@@ -428,7 +426,7 @@ export function registerCaptureFunctions(
   // Before follow-ups, one key identified every user message in the turn.
   // An expired receipt must not cause a second observation on replay.
   async function priorTurnPrompt(
-    project: string, sessionId: string, prior: string, key: string, input: unknown, qualifiedMasks?: unknown,
+    project: string, sessionId: string, prior: string, key: string, input: unknown, maskKinds?: unknown,
   ) {
     if (typeof input !== "string") return;
     const id = "obs_turn_" + prior.slice(4);
@@ -467,7 +465,7 @@ export function registerCaptureFunctions(
     // units. The split can drop a dangling surrogate at the join.
     const visible = row.turnText ? preview?.slice(0, 1999) : preview;
     if (visible && !guardedRecovery.matchesPreview(key, visible) &&
-        !matchesPreview(input, visible, qualifiedMasks ?? guardedRecovery.maskPositions(key))) {
+        !matchesPreview(input, visible, maskKinds ?? guardedRecovery.maskPositions(key))) {
       // A session budget can cut the source before a custom key's
       // separator. A longer matching excerpt can rule out a safe insert,
       // but never authorizes acknowledging an unseen suffix.
@@ -642,7 +640,7 @@ export function registerCaptureFunctions(
         const pending = await queuedRecord(prior);
         if (pending && queuedPriorPrompt(pending, key)) return duplicate(pending.status, pending.observationId);
         const data = payload.data as Record<string, unknown>;
-        const stored = await priorTurnPrompt(payload.project, payload.sessionId, prior, key, data.prompt ?? data.userPrompt, data.qualifiedMasks)
+        const stored = await priorTurnPrompt(payload.project, payload.sessionId, prior, key, data.prompt ?? data.userPrompt, data.maskKinds)
           .catch(error => error === ambiguousPrompt ? ambiguousPrompt : null);
         if (stored instanceof Error) return { status: "rejected", eventId, error: stored.message, retryable: true };
         if (stored === null) return { status: "rejected", eventId, error: "Incomplete turn text", retryable: true };
@@ -656,7 +654,7 @@ export function registerCaptureFunctions(
       const acceptedAt = Math.max(Date.now(), (fence?.forgottenAtMs ?? 0) + 1);
       const { eventId: _ignoredEventId, observationId: _ignoredObservationId, captureKey: _ignoredCaptureKey, ...cleanPayload } = payload;
       if (prior) {
-        const { qualifiedMasks: _previewHint, ...data } = payload.data as Record<string, unknown>;
+        const { maskKinds: _previewHint, qualifiedMasks: _legacyHint, ...data } = payload.data as Record<string, unknown>;
         cleanPayload.data = data;
       }
       const rec: InboxRecord = {

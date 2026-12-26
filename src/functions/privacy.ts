@@ -70,29 +70,20 @@ export function scrubImportText(text: string): string {
   return stripImportData(normalizeImportText(text));
 }
 
-// A legacy source can end before the separator in a custom credential
-// label. Send only the relevant mask ordinals, never labels or values.
-// NUL cannot survive normalization and is removed before serialization.
-export function scrubHookPrompt(text: string): { prompt: string; qualifiedMasks?: number[] } {
+// A clipped legacy source can end inside a credential name. Give the
+// receiver one character per mask in the preview: qualified, bare, or
+// unknown (e.g. a literal placeholder). Never send field names or values.
+export function scrubHookPrompt(text: string): { prompt: string; maskKinds?: string } {
   const tagged = redactSecrets(redactPrivateBlocks(normalizeImportText(text)), true, true);
-  // An explicit empty list distinguishes a bare field from older senders
-  // that supplied no position information at all. A pre-masked input
-  // cannot tell us whether its original field had a qualifier.
-  if (!tagged.includes("\0")) {
-    return tagged.includes("[REDACTED_SECRET]") && !text.includes("[REDACTED_SECRET]")
-      ? { prompt: tagged, qualifiedMasks: [] }
-      : { prompt: tagged };
+  if (!tagged.includes("\0")) return { prompt: tagged };
+  let maskKinds = "";
+  for (const marker of tagged.matchAll(/\[REDACTED_SECRET(?:\0([qb]))?\]/g)) {
+    // Even the shortest field takes more than four bytes in a 16 KiB preview.
+    if (maskKinds.length === 4096) break;
+    maskKinds += marker[1] ?? "?";
   }
-  const qualifiedMasks: number[] = [];
-  let index = 0;
-  for (const marker of tagged.matchAll(/\[REDACTED_SECRET(\0?)\]/g)) {
-    // Even the shortest credential takes more than four bytes in the
-    // 16 KiB source preview. Nothing beyond it can affect this decision.
-    if (index >= 4096) break;
-    if (marker[1]) qualifiedMasks.push(index);
-    index++;
-  }
-  return { prompt: tagged.replaceAll("\0", ""), qualifiedMasks };
+  // Normalization removed user-supplied NULs before redaction.
+  return { prompt: tagged.replace(/\0[qb]/g, ""), maskKinds };
 }
 
 export function stripSecrets(input: string): string {
@@ -120,8 +111,9 @@ function redactPass(input: string, importing: boolean, tagQualified: boolean): s
     // Match the complete value before the general token patterns can mask just its prefix.
     result = result.replace(
       /\b([\w-]{1,64}[_-])?(?:password|passwd|api[_-]?key|token|secret|credential|auth(?:orization)?)[ \t]*[:=][ \t]*(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|(?:Bearer|Basic)\s+[^\s,;]+|[^\s,;]+)/gi,
-      (_match, qualifier: string | undefined) => tagQualified && qualifier ? "[REDACTED_SECRET\0]" : "[REDACTED_SECRET]",
-    ).replace(/\b(?:Bearer|Basic)\s+[a-z0-9._~+\/=-]{8,}/gi, "[REDACTED_SECRET]");
+      (_match, qualifier: string | undefined) => tagQualified
+        ? (qualifier ? "[REDACTED_SECRET\0q]" : "[REDACTED_SECRET\0b]") : "[REDACTED_SECRET]",
+    ).replace(/\b(?:Bearer|Basic)\s+[a-z0-9._~+\/=-]{8,}/gi, tagQualified ? "[REDACTED_SECRET\0b]" : "[REDACTED_SECRET]");
   }
   for (const source of SECRET_PATTERN_SOURCES) {
     const pattern = new RegExp(source.source, source.flags);

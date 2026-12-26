@@ -116,8 +116,8 @@ function legacyPrompt(prompt: string, retained = false) {
     await sdk.trigger("mem::observe", { ...rec.payload, eventId, captureKey: key, observationId });
     await kv.set(captureEventScope(key), key, { ...header, completedAt: time });
   };
-  const send = (text = prompt, hints?: number[]) => sdk.trigger("mem::capture", {
-    payload: { ...payload, data: { turn_id: "a", prompt: text, ...(hints && { qualifiedMasks: hints }) } },
+  const send = (text = prompt, hints?: string) => sdk.trigger("mem::capture", {
+    payload: { ...payload, data: { turn_id: "a", prompt: text, ...(hints && { maskKinds: hints }) } },
   }) as Promise<CaptureResult>;
   const recover = async () => {
     writeFileSync(options().path, line("session_meta", { id: "s" }) +
@@ -337,12 +337,12 @@ it("distinguishes a qualified credential cut from an ordinary word on long maske
   const raw = intro + "team_password=example after";
   const { send, kv } = await clippedBeforeUpgrade(raw, intro + "tea");
   const replay = scrubHookPrompt(raw);
-  expect(replay).toEqual({ prompt: scrubImportText(raw), qualifiedMasks: [0] });
+  expect(replay).toEqual({ prompt: scrubImportText(raw), maskKinds: "q" });
   expect(JSON.stringify(replay)).not.toMatch(/team|example|\\u0000/);
-  expect(await send(replay.prompt, replay.qualifiedMasks)).toMatchObject({ status: "rejected", retryable: true });
+  expect(await send(replay.prompt, replay.maskKinds)).toMatchObject({ status: "rejected", retryable: true });
   const other = scrubHookPrompt(intro + "password=canary after team_token=other");
-  expect(other.qualifiedMasks).toEqual([1]);
-  expect(await send(other.prompt, other.qualifiedMasks)).toMatchObject({ status: "accepted" });
+  expect(other.maskKinds).toBe("bq");
+  expect(await send(other.prompt, other.maskKinds)).toMatchObject({ status: "accepted" });
   expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
 });
 
@@ -353,10 +353,10 @@ it.each(["API_KEY", "api-key", "APIKEY", "authorization", "password", "token", "
       const prefix = intro + "T".repeat(width) + "_";
       const message = prefix + label + "=example after";
       const hook = scrubHookPrompt(message);
-      expect(hook).toEqual({ prompt: intro + "[REDACTED_SECRET] after", qualifiedMasks: [0] });
+      expect(hook).toEqual({ prompt: intro + "[REDACTED_SECRET] after", maskKinds: "q" });
       for (let end = 0; end <= label.length + 1; end++) {
         const { send, kv } = await clippedBeforeUpgrade(message, prefix + (label + "=").slice(0, end));
-        expect(await send(hook.prompt, hook.qualifiedMasks), `${width}+${end}`)
+        expect(await send(hook.prompt, hook.maskKinds), `${width}+${end}`)
           .toMatchObject({ status: "rejected", retryable: true });
         expect(await kv.listKeys(KV.observations("s"))).toHaveLength(1);
       }
@@ -366,6 +366,10 @@ it.each(["API_KEY", "api-key", "APIKEY", "authorization", "password", "token", "
 
 it.each([
   ["", "APP_API_KEY", "password=canary"],
+  ["[REDACTED_SECRET] and ", "APP_API_KEY", "password=canary"],
+  ["", "APP_API_KEY", "password=canary then [REDACTED_SECRET]"],
+  ["", "APP_API_KEY", "Bearer abcdefghi then [REDACTED_SECRET]"],
+  ["", "APP_API_KEY", "password=[REDACTED_SECRET]"],
   ["", "APP_API_KEY=", "password=canary then TEAM_SECRET=other"],
   ["token=one then ", "DEMO_PASSWORD", "auth=canary"],
   ["ORG_TOKEN=one then ", "DEMO_TOKEN", "API_KEY=canary"],
@@ -375,10 +379,10 @@ it.each([
   const before = intro + cut.replace(/=$/, "") + "=previous and more";
   const { kv, send } = await clippedBeforeUpgrade(before, intro + cut);
   const replay = scrubHookPrompt(before);
-  expect(await send(replay.prompt, replay.qualifiedMasks)).toMatchObject({ status: "rejected", retryable: true });
+  expect(await send(replay.prompt, replay.maskKinds)).toMatchObject({ status: "rejected", retryable: true });
   const follow = scrubHookPrompt(intro + next + " different");
-  expect(await send(follow.prompt, follow.qualifiedMasks)).toMatchObject({ status: "accepted" });
-  expect(await send(follow.prompt, follow.qualifiedMasks)).toMatchObject({ status: "duplicate" });
+  expect(await send(follow.prompt, follow.maskKinds)).toMatchObject({ status: "accepted" });
+  expect(await send(follow.prompt, follow.maskKinds)).toMatchObject({ status: "duplicate" });
   expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
 });
 
@@ -386,7 +390,7 @@ it("distinguishes a bare field ending at its delimiter from a new qualified one"
   const intro = "long ".repeat(190) + "\n";
   const { send, kv } = await clippedBeforeUpgrade(intro + "password=old and more", intro + "password=");
   const next = scrubHookPrompt(intro + "APP_API_KEY=canary different");
-  expect(await send(next.prompt, next.qualifiedMasks)).toMatchObject({ status: "accepted" });
+  expect(await send(next.prompt, next.maskKinds)).toMatchObject({ status: "accepted" });
   expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
 });
 
@@ -395,8 +399,8 @@ it("keeps the positions of qualified fields after a literal mask", async () => {
   const raw = intro + "team_token=example";
   const { send, kv } = await clippedBeforeUpgrade(raw, intro + "tea");
   const replay = scrubHookPrompt(raw);
-  expect(replay.qualifiedMasks).toEqual([1]);
-  expect(await send(replay.prompt, replay.qualifiedMasks)).toMatchObject({ status: "rejected", retryable: true });
+  expect(replay.maskKinds).toBe("?q");
+  expect(await send(replay.prompt, replay.maskKinds)).toMatchObject({ status: "rejected", retryable: true });
   expect(await kv.listKeys(KV.observations("s"))).toHaveLength(1);
 });
 
@@ -455,13 +459,13 @@ it("only compares a live preview within the matching recovery guard", async () =
     expect(guardedRecovery.matchesPreview("second", "preview")).toBe(false);
     expect(guardedRecovery.matchesPreview("first", "preview")).toBe(true);
     expect(guardedRecovery.maskPositions("second")).toBeUndefined();
-    expect(guardedRecovery.maskPositions("first")).toEqual([1]);
+    expect(guardedRecovery.maskPositions("first")).toBe("bq");
     after = ready.then(() => {
       expect(guardedRecovery.matchesPreview("first", "preview")).toBe(false);
       expect(guardedRecovery.maskPositions("first")).toBeUndefined();
       expect(guardedRecovery.getStore()).toBeUndefined();
     });
-  }, check, () => [1]);
+  }, check, () => "bq");
   resume();
   await after;
   expect(check).toHaveBeenCalledTimes(1);

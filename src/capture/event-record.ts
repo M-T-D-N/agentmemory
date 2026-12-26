@@ -7,7 +7,7 @@ import { withKeyedLock } from "../state/keyed-mutex.js";
 // Scope a historical write to its event inside the in-process exclusion guard.
 // No serialized API flag can recreate the authorization after an interruption.
 type CheckPreview = (preview: string) => boolean;
-type MaskPositions = () => number[] | undefined;
+type MaskPositions = () => string | undefined;
 type RecoveryScope = { key?: string; check?: CheckPreview; positions?: MaskPositions };
 const recovery = new AsyncLocalStorage<RecoveryScope>();
 export const guardedRecovery = {

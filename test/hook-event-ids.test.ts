@@ -165,14 +165,14 @@ describe("hook event ids for distinct events under one prompt", () => {
       const prompt = (text: string) => ({ ...turn, hook_event_name: "UserPromptSubmit", turn_id: "codex", prompt: text });
       const original = await send("prompt-submit.mjs", prompt("inspect password=one then sample_token=canary"));
       const clean = "inspect [REDACTED_SECRET] then [REDACTED_SECRET]";
-      expect(original.data).toEqual({ turn_id: "codex", prompt: clean, qualifiedMasks: [1] });
+      expect(original.data).toEqual({ turn_id: "codex", prompt: clean, maskKinds: "bq" });
       expect(JSON.stringify(original)).not.toMatch(/sample_token|canary|\\u0000/);
       const replay = await send("prompt-submit.mjs", prompt(clean));
       expect(original.eventId).toBeTruthy();
       expect(replay.eventId).toBe(original.eventId);
-      expect(replay.data).not.toHaveProperty("qualifiedMasks");
+      expect(replay.data).not.toHaveProperty("maskKinds");
       const bare = await send("prompt-submit.mjs", prompt("inspect password=canary"));
-      expect(bare.data).toEqual({ turn_id: "codex", prompt: "inspect [REDACTED_SECRET]", qualifiedMasks: [] });
+      expect(bare.data).toEqual({ turn_id: "codex", prompt: "inspect [REDACTED_SECRET]", maskKinds: "b" });
     } finally {
       delete env.AGENTMEMORY_CODEX_TURNS;
     }

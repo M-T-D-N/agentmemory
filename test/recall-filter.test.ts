@@ -1,5 +1,9 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { mockSdk, mockKV } from "./helpers/mocks.js";
+import { mockSdk, mockKV, currentAuditScope } from "./helpers/mocks.js";
+import { parseJsonlText } from "../src/replay/jsonl-parser.js";
+import { buildSyntheticCompression } from "../src/functions/compress-synthetic.js";
+import { registerLessonsFunctions } from "../src/functions/lessons.js";
+import { origin } from "../src/state/recall-filter.js";
 import { KV } from "../src/state/schema.js";
 import { registerSearchFunction, getSearchIndex, setHybridRanker } from "../src/functions/search.js";
 import { registerSmartSearchFunction } from "../src/functions/smart-search.js";
@@ -50,6 +54,26 @@ function setup() {
   const call = (id: string, data: object) => sdk.trigger("mem::" + id, data) as Promise<any>;
   return { kv, sdk, call };
 }
+it.each(["same", "later"])("excludes tool narration from answers when a tool appears in the %s record", mode => {
+  const text = { type: "text", text: "Checking" };
+  const tool = { type: "tool_use", id: "ref", name: "Read", input: {} };
+  const records = [...(mode === "same" ? [[text, tool]] : [[text], [tool]]), [{ ...text, text: "Done" }]];
+  const input = records.map(content => JSON.stringify({ type: "assistant", sessionId: "s",
+    message: { role: "assistant", content } })).join("\n");
+  const stops = parseJsonlText(input).observations.filter(o => o.hookType === "stop");
+  expect(stops.map(o => origin(buildSyntheticCompression(o)))).toEqual(["derived", "answer"]);
+});
+
+it("does not audit lesson queries inside read-only smart search", async () => {
+  const { sdk, kv, call } = setup();
+  registerLessonsFunctions(sdk as never, kv as never);
+  const audits = async () => (await kv.list<{ operation: string }>(currentAuditScope())).filter(r => r.operation === "lesson_recall");
+  await call("smart-search", { query, trackAccess: false });
+  expect(await audits()).toHaveLength(0);
+  await call("smart-search", { query });
+  expect(await audits()).toHaveLength(1);
+});
+
 const corpus = () => [
   ...Array.from({ length: 100 }, (_, i) => row("obs_" + i)),
   row("obs_unknown", ""),

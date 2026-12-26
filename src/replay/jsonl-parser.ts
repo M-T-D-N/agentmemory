@@ -13,6 +13,7 @@ interface JsonlEntry {
   message?: {
     role?: string;
     content?: unknown;
+    stop_reason?: string | null;
   };
   toolUseResult?: unknown;
   [k: string]: unknown;
@@ -142,6 +143,7 @@ export function parseJsonlText(text: string, fallbackSessionId?: string): Parsed
   let lastTs = "";
 
   const observations: RawObservation[] = [];
+  let lastReply: RawObservation | undefined;
 
   for (const [index, entry] of entries.entries()) {
     let produced = 0;
@@ -160,6 +162,8 @@ export function parseJsonlText(text: string, fallbackSessionId?: string): Parsed
 
     if (entry.type === "user" && role === "user") {
       const toolResults = extractToolResults(content);
+      if (toolResults.length && lastReply) lastReply.assistantPhase = "intermediate";
+      lastReply = undefined;
       if (toolResults.length > 0) {
         for (const result of toolResults) {
           observations.push({
@@ -189,15 +193,18 @@ export function parseJsonlText(text: string, fallbackSessionId?: string): Parsed
     } else if (entry.type === "assistant" && role === "assistant") {
       const text = toText(content);
       const tools = extractToolUses(content);
+      if (lastReply && (text.trim() || tools.length)) lastReply.assistantPhase = "intermediate";
       if (text.trim().length > 0) {
-        observations.push({
+        lastReply = {
           id: nextId(),
           sessionId: sessionId || "imported",
           timestamp: ts,
           hookType: "stop" as HookType,
           assistantResponse: text,
+          assistantPhase: tools.length || entry.message?.stop_reason === "tool_use" ? "intermediate" : "final",
           raw: entry,
-        });
+        };
+        observations.push(lastReply);
       }
       for (const tool of tools) {
         observations.push({

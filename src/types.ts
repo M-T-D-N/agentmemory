@@ -82,6 +82,7 @@ export interface RawObservation {
   toolOutput?: unknown;
   userPrompt?: string;
   assistantResponse?: string;
+  assistantPhase?: "intermediate" | "final";
   assistantResponseBytes?: number;
   raw: unknown;
   modality?: "text" | "image" | "mixed";
@@ -107,6 +108,7 @@ export interface ObservationSource {
   toolOutput?: unknown;
   userPrompt?: string;
   assistantResponse?: string;
+  assistantPhase?: "intermediate" | "final";
   payload?: unknown;
 }
 

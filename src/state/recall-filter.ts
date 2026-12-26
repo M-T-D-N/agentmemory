@@ -39,7 +39,13 @@ export function origin(row: CompressedObservation | Memory): Origin {
   const source = row.source;
   if (source?.hookType === "prompt_submit" && source.userPrompt && !source.assistantResponse)
     return "question";
-  if (source?.hookType === "stop" && source.assistantResponse && !source.userPrompt) return "answer";
+  if (source?.hookType === "stop" && source.assistantResponse && !source.userPrompt) {
+    // Older JSONL imports used stop for both tool narration and final text.
+    if (source.assistantPhase === "intermediate" ||
+        (row.origin?.channel === "import" && row.origin.detail === "jsonl" && source.assistantPhase !== "final"))
+      return "derived";
+    return "answer";
+  }
   return "derived";
 }
 export function acceptsOrigin(kind: Origin, o?: RecallOptions) {

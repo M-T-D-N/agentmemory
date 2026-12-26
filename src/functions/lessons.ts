@@ -256,6 +256,7 @@ export function registerLessonsFunctions(sdk: IIIClient, kv: StateKV): void {
   sdk.registerFunction("mem::lesson-recall", 
     async (data: {
       query: string;
+      trackAccess?: boolean;
       project?: string;
       minConfidence?: number;
       limit?: number;
@@ -301,7 +302,7 @@ export function registerLessonsFunctions(sdk: IIIClient, kv: StateKV): void {
       );
 
       try {
-        await recordAudit(kv, "lesson_recall", "mem::lesson-recall", [], {
+        if (data.trackAccess !== false) await recordAudit(kv, "lesson_recall", "mem::lesson-recall", [], {
           ...auditQueryDetails(data.query),
           resultCount: scored.length,
         });

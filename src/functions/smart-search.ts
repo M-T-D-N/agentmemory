@@ -222,7 +222,7 @@ export function registerSmartSearchFunction(
       const [hybridResults, lessons] = await Promise.all([
         searchFn(data.query, overFetchLimit, targetLayer, authorizeGraph, hybridRequest),
         includeLessons
-          ? recallLessons(sdk, data.query, lessonLimit, project)
+          ? recallLessons(sdk, data.query, lessonLimit, project, data.trackAccess)
           : Promise.resolve([]),
       ]);
 
@@ -365,11 +365,12 @@ async function recallLessons(
   query: string,
   limit: number,
   project?: string,
+  trackAccess?: boolean,
 ): Promise<CompactLessonResult[]> {
   try {
     const result = (await sdk.trigger({
       function_id: "mem::lesson-recall",
-      payload: { query, limit, project },
+      payload: { query, limit, project, ...(trackAccess === false && { trackAccess }) },
     })) as { success?: boolean; lessons?: Array<Lesson & { score?: number }> };
     if (!result?.success || !Array.isArray(result.lessons)) return [];
     return result.lessons.map((l) => ({

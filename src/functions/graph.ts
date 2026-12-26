@@ -1,6 +1,6 @@
 import { getGraphIndexStatus } from "../state/graph-retrieval-index.js";
 import { backfillPromotedEdges, queryGraphIndex, type IndexedGraphQuery } from "./graph-index-query.js";
-import { isLegacyGraphState, pinGraphState, resetGraphGeneration } from "../state/graph-generation.js";
+import { assertGraphWritable, isLegacyGraphState, pinGraphState, resetGraphGeneration } from "../state/graph-generation.js";
 import type { IIIClient } from "iii-sdk";
 import type {
   GraphNode,
@@ -484,6 +484,7 @@ export async function persistGraphDelta(
   const nodes = rawNodes.map((node) => scrubRecord(node));
   const edges = rawEdges.map((edge) => scrubRecord(edge));
   return withKeyedLock("graph:persist", async () => {
+    await assertGraphWritable(kv);
     const snap = (await readSnapshotStrict(kv)) ?? emptySnapshot();
     const legacyResetAt = await isLegacyGraphState(kv) ? snap.resetAt : undefined;
     const capturedAt = new Date().toISOString();
@@ -701,7 +702,10 @@ export async function compactGraphProvenance(
         if (sources.length <= MAX_GRAPH_SOURCE_OBSERVATIONS) return;
         const bounded = boundSources([], sources);
         result.idsRemoved += sources.length - bounded.length;
-        if (!dryRun) await kv.set(recordScope, id, { ...record, sourceObservationIds: bounded });
+        if (!dryRun) {
+          await assertGraphWritable(kv);
+          await kv.set(recordScope, id, { ...record, sourceObservationIds: bounded });
+        }
         trimmed += 1;
       });
     }
@@ -722,6 +726,7 @@ export async function compactGraphProvenance(
       const topNodes = trimList(snap.topNodes);
       const topEdges = trimList(snap.topEdges);
       if (result.snapshotTrimmed && !dryRun) {
+          await assertGraphWritable(kv);
         await kv.set(KV.graphSnapshot, SNAPSHOT_KEY, { ...snap, topNodes, topEdges });
       }
     });
@@ -1085,6 +1090,7 @@ export function registerGraphFunction(
 
       try {
         const outcome = await withKeyedLock("graph:persist", async () => {
+          await assertGraphWritable(kv);
           // Counting keys first keeps an oversized corpus from being read at all.
           if (typeof kv.listKeys === "function") {
             const nodeCount = (await kv.listKeys(KV.graphNodes).catch(() => [])).length;

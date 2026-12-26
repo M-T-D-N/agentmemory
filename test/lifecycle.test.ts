@@ -944,6 +944,64 @@ it.each(["moving", "restoring"])("holds graph replacement during an interrupted 
   expect(await getGraphGeneration(kv)).not.toBe(before);
 });
 
+it.each(["delta", "records", "cascade", "archive"])("R4 prevents %s from stranding an interrupted graph archive", async writer => {
+  const { kv, move } = await graphFixture();
+  const { persistGraphDelta } = await import("../src/functions/graph.js");
+  const { persistGraphRecords } = await import("../src/state/graph-ingestion.js");
+  const { mutateIndexedGraphRecord } = await import("../src/state/graph-retrieval-index.js");
+  const { resetGraphGeneration } = await import("../src/state/graph-generation.js");
+  const node = (await kv.get<import("../src/types.js").GraphNode>(KV.graphNodes, "a"))!;
+  const update = { ...node, sourceObservationIds: ["obs_fresh"] };
+  const original = kv.set.bind(kv);
+  const fault = vi.spyOn(kv, "set").mockImplementation(async (scope, key, value) => {
+    await original(scope, key, value);
+    if (scope === KV.lifecycle && (value as { phase?: string })?.phase === "moving") throw Error("power loss");
+  });
+  expect(await move("a")).toMatchObject({ success: false, error: "power loss" });
+  fault.mockRestore();
+  if (writer === "archive") {
+    expect(await move("e")).toMatchObject({ success: false, error: "archive_in_progress" });
+  } else {
+    const write = writer === "delta" ? persistGraphDelta(kv, [update], [])
+      : writer === "records" ? persistGraphRecords(kv, [update], [])
+      : mutateIndexedGraphRecord(kv, "node", "a", () => update);
+    await expect(write).rejects.toThrow("archive_in_progress");
+  }
+  expect(await kv.get(KV.graphNodes, "a")).toEqual(node);
+  const hidden = await move("a");
+  expect(hidden).toMatchObject({ success: true });
+  expect(await move("a", hidden.fingerprint)).toMatchObject({ success: true });
+  await persistGraphDelta(kv, [update], []);
+  expect((await kv.get<import("../src/types.js").GraphNode>(KV.graphNodes, "a"))?.sourceObservationIds).toContain("obs_fresh");
+  await resetGraphGeneration(kv, {});
+});
+
+it.each(["e", "a"])("R4 hides and restores %s in an edge-only or partial import", async id => {
+  const { kv, move } = await graphFixture();
+  const { persistGraphRecords } = await import("../src/state/graph-ingestion.js");
+  const a = (await kv.get<import("../src/types.js").GraphNode>(KV.graphNodes, "a"))!;
+  const e = (await kv.get<import("../src/types.js").GraphEdge>(KV.graphEdges, "e"))!;
+  await persistGraphRecords(kv, id === "a" ? [a] : [], [e], { replace: true });
+  const active = await (await import("../src/state/graph-generation.js")).pinGraphState(kv);
+  const hidden = await move(id);
+  expect(hidden).toMatchObject({ success: true });
+  expect(await active.get(KV.graphEdges, "e")).toBeNull();
+  expect(await move(id, hidden.fingerprint)).toMatchObject({ success: true });
+  expect(await active.get(KV.graphEdges, "e")).toEqual(e);
+  expect(await active.get(KV.graphNodes, "b")).toBeNull();
+});
+
+it("R4 does not bind an archived partial edge to a newly claimed endpoint", async () => {
+  const { kv, move } = await graphFixture();
+  const b = (await kv.get<import("../src/types.js").GraphNode>(KV.graphNodes, "b"))!;
+  await kv.delete(KV.graphNodes, "b");
+  const hidden = await move("e");
+  expect(hidden).toMatchObject({ success: true });
+  await kv.set(KV.graphNodes, "b", { ...b, name: "another node" });
+  expect(await move("e", hidden.fingerprint)).toMatchObject({ success: false, error: "archive_conflict" });
+  expect(await kv.get(KV.graphEdges, "e")).toBeNull();
+});
+
 it.each(["name", "type", "project", "createdAt", "deferred"])("binds an archived relationship to its original endpoint (%s)", async field => {
   const { kv, move } = await graphFixture();
   const { replaceGraphGeneration, pinGraphState } = await import("../src/state/graph-generation.js");
@@ -1078,6 +1136,30 @@ it.each(["a","b"])("PR4-FIX-4 restores session metadata only after both observat
   expect(await kv.listKeys(KV.archiveRows)).toHaveLength(0);
 });
 
+it.each(["a", "b"])("R4 retries a lost summary acknowledgement after restoring %s first", async first => {
+  const { kv, move } = archiveFixture();
+  const header = { ...session, title: "original", observationCount: 2, summary: "overview" };
+  await kv.set(KV.sessions, "s", header);
+  await kv.set(KV.summaries, "s", { sessionId: "s", text: "overview" });
+  for (const id of ["a", "b"]) await kv.set(scope, id, { id, sessionId: "s" });
+  const keys = new Map<string, string>();
+  for (const id of ["a", "b"]) keys.set(id, (await move("observation", id)).fingerprint);
+  expect(await move("observation", first, keys.get(first))).toMatchObject({ success: true });
+  expect(await kv.get(KV.summaries, "s")).toBeNull();
+  const last = first === "a" ? "b" : "a";
+  const set = vi.mocked(kv.set).getMockImplementation()!;
+  vi.mocked(kv.set).mockImplementation(async (s, k, v) => {
+    await set(s, k, v);
+    if (s === KV.summaries) throw Error("lost reply");
+  });
+  expect(await move("observation", last, keys.get(last))).toMatchObject({ success: false, error: "lost reply" });
+  vi.mocked(kv.set).mockImplementation(set);
+  expect(await move("observation", last, keys.get(last))).toMatchObject({ success: true });
+  expect(await kv.get(KV.sessions, "s")).toMatchObject(header);
+  expect(await kv.get(KV.summaries, "s")).toMatchObject({ text: "overview" });
+  expect(await kv.listKeys(KV.archiveRows)).toEqual([]);
+});
+
 function visionFixture() {
   const f = archiveFixture();
   const ref = join(IMAGES_DIR, "lifecycle-fixture.png");
@@ -1099,6 +1181,31 @@ it.each(["a", "b", "both"])("R3 preserves capture order after restoring %s on a 
   for (const id of ids) expect(await move("observation", id, keys.get(id))).toMatchObject({ success: true });
   expect(await search()).toEqual([expect.objectContaining({ observationId: "b" })]);
   expect(await kv.listKeys(KV.archiveRows)).toHaveLength(0);
+});
+
+it("R4 does not rank an unlisted old capture above a newer indexed capture on restore", async () => {
+  const { kv, move, ref, search } = visionFixture();
+  await kv.set(KV.sessions, "s", { ...session, observationCount: 2 });
+  for (const id of ["a", "b"]) await kv.set(scope, id, { id, sessionId: "s", imageRef: ref });
+  await kv.set(KV.imageEmbeddings, ref, { imageRef: ref, vector: [1], sessionId: "s", observationId: "b" });
+  const hidden = await move("observation", "a");
+  expect(await move("observation", "a", hidden.fingerprint)).toMatchObject({ success: true });
+  expect(await search()).toEqual([expect.objectContaining({ observationId: "b" })]);
+});
+
+it.each(["a", "b"])("R4 preserves a shared legacy vector and its newest capture when archiving %s", async id => {
+  const { kv, move, ref, search } = visionFixture();
+  await kv.set(KV.sessions, "s", { ...session, observationCount: 2 });
+  for (const [key, day] of [["b", "02"], ["a", "01"]]) {
+    await kv.set(scope, key, { id: key, timestamp: "2026-12-" + day + "T00:00:00Z", sessionId: "s", imageRef: ref });
+  }
+  await kv.set(KV.imageEmbeddings, ref, { imageRef: ref, vector: [1], sessionId: "s" });
+  const hidden = await move("observation", id);
+  expect(hidden).toMatchObject({ success: true });
+  expect(await search()).toEqual([expect.objectContaining({ sessionId: "s", observationId: id === "a" ? "b" : "a" })]);
+  expect(await move("observation", id, hidden.fingerprint)).toMatchObject({ success: true });
+  expect(await search()).toEqual([expect.objectContaining({ sessionId: "s", observationId: "b" })]);
+  expect(await kv.listKeys(KV.archiveRows)).toEqual([]);
 });
 
 it.each(["session", "observation"])("R3 keeps delayed %s embeddings private until restore", async kind => {

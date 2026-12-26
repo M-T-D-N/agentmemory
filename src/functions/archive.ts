@@ -11,7 +11,7 @@ import type {
 import type { StateKV } from "../state/kv.js";
 import { KV } from "../state/schema.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
-import { getGraphGeneration, pinGraphState } from "../state/graph-generation.js";
+import { assertGraphWritable, getGraphGeneration, GRAPH_TRANSITION, pinGraphState } from "../state/graph-generation.js";
 import { createGraphIndexReader } from "../state/graph-retrieval-index.js";
 import { addSessionToProjectIndex, removeSessionFromProjectIndex } from "../state/session-index.js";
 import { indexObservationSession, shardFor, unindexObservationSession } from "../state/obs-index.js";
@@ -66,7 +66,13 @@ async function resolveRows(kv: StateKV, d: Input, sid: string) {
         let identity = endpoints.get(end);
         if (!identity) {
           const node = await kv.get<GraphNode>(KV.graphNodes, end);
-          if (!node || node.id !== end) return conflict();
+          if (!node) {
+            const project = graphOwnerProject(edge);
+            if (await kv.get(KV.lifecycle, address(project, "node", end))) return conflict();
+            row.endpoints.push({ id: end, project, identity: null });
+            continue;
+          }
+          if (node.id !== end) return conflict();
           identity = endpointIdentity(node);
           endpoints.set(end, identity);
         }
@@ -194,6 +200,8 @@ async function transition(root: StateKV, d: Input, sid: string) {
     return { success: true, fingerprint: done.fingerprint, replayed: true };
   }
   const generation = !sid && d.entityType !== "memory" ? await getGraphGeneration(kv) : null;
+  const graph = d.entityType === "edge" || d.entityType === "node";
+  if (graph) await assertGraphWritable(kv, id);
   let state = await kv.get<Manifest>(KV.lifecycle, id);
   if (!state) {
     if (restoring || (sid && (await kv.get(KV.lifecycle, address(d.project, "session", sid)))))
@@ -242,7 +250,6 @@ async function transition(root: StateKV, d: Input, sid: string) {
     const expected = new Set(rows.filter((row) => row.scope === bucket).map((row) => row.id));
     if ((await kv.listKeys(bucket)).some((key) => !expected.has(key))) return conflict();
   }
-  const graph = d.entityType === "edge" || d.entityType === "node";
   if (graph) await kv.get(KV.graphSnapshot, "current"); // Recover interrupted journal before preflight.
   const header = rows.find((r) => r.scope === KV.sessions);
   const unchanged = !!header && digest(await kv.get(KV.sessions, sid)) === digest(header.mask ?? null);
@@ -319,6 +326,11 @@ async function transition(root: StateKV, d: Input, sid: string) {
         if (!end) continue;
         const expected = item.row.endpoints?.find(node => node.id === end);
         if (!expected && (item.row.endpoints || generation !== state.generation)) return conflict();
+        if (expected?.identity === null) {
+          if (await kv.get(KV.graphNodes, end) || await kv.get(KV.lifecycle, address(expected.project, "node", end)))
+            return conflict();
+          continue;
+        }
         const matches = (node: GraphNode | null) => node?.id === end &&
           (!expected || endpointIdentity(node).identity === expected.identity);
         if (d.entityType === "node" && end === d.id) {
@@ -351,6 +363,7 @@ async function transition(root: StateKV, d: Input, sid: string) {
     }
   }
   await kv.set(KV.lifecycle, "active", true);
+  if (graph) await kv.set(KV.lifecycle, GRAPH_TRANSITION, id);
   await kv.set(KV.lifecycle, id, { ...state, at, input, phase: restoring ? "restoring" : "moving",
     ...(restoring ? { restoringGeneration: generation } : {}) });
   if (d.entityType === "observation" && !restoring && !shared?.holders.includes(id)) {
@@ -424,7 +437,7 @@ async function transition(root: StateKV, d: Input, sid: string) {
         const { imageRefsOf, moveImageOwner } = await import("./image-refs.js");
         for (const ref of imageRefsOf(value as CompressedObservation)) {
           const key = imageVault(vault(row), ref);
-          await moveImageOwner(kv, ref, sid, row.id, key, restoring);
+          await moveImageOwner(kv, ref, sid, row.id, key, restoring, (value as CompressedObservation).timestamp);
           ownerKeys.push(key);
         }
         if (restoring) await indexObservationSession(kv, row.id, sid);
@@ -469,6 +482,7 @@ async function transition(root: StateKV, d: Input, sid: string) {
     await kv.set(KV.lifecycle, id, { ...state, phase: "hidden" });
     await kv.set(KV.lifecycle, op, { input, fingerprint });
   }
+  if (graph) await kv.delete(KV.lifecycle, GRAPH_TRANSITION);
   return { success: true, fingerprint };
 }
 

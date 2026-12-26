@@ -2,7 +2,7 @@ import type { GraphEdge, GraphNode, GraphSnapshot, GraphMutationWrite, GraphInde
 import type { StateKV } from "./kv.js";
 import { getGraphIndexStatus } from "./graph-retrieval-index.js";
 import { KV } from "./schema.js";
-import { pinGraphState, replaceGraphGeneration } from "./graph-generation.js";
+import { assertGraphWritable, pinGraphState, replaceGraphGeneration } from "./graph-generation.js";
 import { isKeyedLockHeld, withKeyedLock } from "./keyed-mutex.js";
 import { withoutGraphRecovery } from "./graph-consistency.js";
 
@@ -65,6 +65,7 @@ export async function persistGraphRecords(
   if (!options.replace && !options.archive && nodes.length === 0 && edges.length === 0) return result;
   const kv = await pinGraphState(state);
   const run = async (target: StateKV, fresh = false) => {
+    if (!fresh && !options.archive) await assertGraphWritable(target);
     // Reading through StateKV first recovers an interrupted prior batch.
     const initial = await target.get<GraphSnapshot>(KV.graphSnapshot, "current");
     if (initial && initial.version !== 1) throw new Error("Unsupported graph snapshot version");

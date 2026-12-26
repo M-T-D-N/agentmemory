@@ -119,6 +119,18 @@ function graphView(kv: StateKV, id: string | null): StateKV {
   return view;
 }
 
+// Writers and lifecycle transitions hold graph:persist. Check just the in-flight
+// owner on hot paths, even after a restart. The pointer is published first, so
+// a lost write before the manifest (or after completion) cannot strand writers.
+export const GRAPH_TRANSITION = "graph:transition";
+
+export async function assertGraphWritable(kv: StateKV, resuming?: string): Promise<void> {
+  const owner = await kv.get<string>(KV.lifecycle, GRAPH_TRANSITION);
+  if (!owner || owner === resuming) return;
+  const manifest = await kv.get<ArchiveManifest>(KV.lifecycle, owner);
+  if (manifest?.phase === "moving" || manifest?.phase === "restoring") throw Error("archive_in_progress");
+}
+
 // Only in-flight graph transitions require their original live generation.
 // Read manifests individually so large archives never share a transport frame.
 export async function graphArchivePending(kv: StateKV): Promise<boolean> {

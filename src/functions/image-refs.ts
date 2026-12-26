@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { TriggerAction, type IIIClient } from "iii-sdk";
 import { KV } from "../state/schema.js";
 import { StateKV } from "../state/kv.js";
+import type { CompressedObservation } from "../types.js";
 import { deleteImage, isManagedImagePath, saveImageToDisk, touchImage } from "../utils/image-store.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { digest } from "./lifecycle.js";
@@ -165,14 +166,35 @@ export function forgetImageHold(kv: StateKV, path: string, sessionId: string, ob
   });
 }
 
+// Old vectors can represent every capture in one session with a single owner.
+// The archived row has already moved out of the live bucket. Include it in the
+// original order, but only publish its still-visible siblings.
+async function expandSessionOwner(
+  kv: StateKV, path: string, sessionId: string, id: string, timestamp?: string,
+): Promise<ImageOwner[]> {
+  const instant = (date?: string) => {
+    const ms = Date.parse(date ?? "");
+    return Number.isFinite(ms) ? ms : -Infinity;
+  };
+  const captures = [{ observationId: id, at: instant(timestamp) }];
+  const bucket = KV.observations(sessionId);
+  for (const key of await kv.listKeys(bucket)) {
+    if (key === id) continue;
+    const row = await kv.get<CompressedObservation>(bucket, key);
+    if (row?.sessionId === sessionId && row.id === key && imageRefsOf(row).has(path))
+      captures.push({ observationId: key, at: instant(row.timestamp) });
+  }
+  return captures.sort((a, b) => a.at - b.at).map(({ observationId }) => ({ sessionId, observationId }));
+}
+
 export async function moveImageOwner(
-  kv: StateKV, filePath: string, session: string, id: string, vault: string, restoring: boolean,
+  kv: StateKV, filePath: string, session: string, id: string, vault: string, restoring: boolean, timestamp?: string,
 ) {
   await withKeyedLock("imgRef:" + filePath, async () => {
     await reconcileRelease(kv, filePath, "claim");
     const row = await kv.get<StoredEmbedding>(KV.imageEmbeddings, filePath);
     const saved = await kv.get<ImageOwner>(KV.archiveRows, vault);
-    const owners = row ? imageOwners(row) : [];
+    let owners = row ? imageOwners(row) : [];
     const capture = { sessionId: session, observationId: id };
     const token = ownerKey(capture);
     const holds = await kv.get<ImageHolds>(KV.archiveRows, holdKey(filePath));
@@ -187,19 +209,27 @@ export async function moveImageOwner(
       await removeHold(kv, filePath, token, holds);
       return;
     }
-    const matches = (o: ImageOwner) => o.observationId === id && (!o.sessionId || o.sessionId === session)
-      || !o.observationId && o.sessionId === session;
+    const legacy = (o: ImageOwner) => !o.observationId && o.sessionId === session;
+    if (owners.some(legacy)) {
+      const captures = await expandSessionOwner(kv, filePath, session, id, timestamp);
+      const expanded = owners.flatMap(o => legacy(o) ? captures : [o]);
+      owners = [...new Map(expanded.map(o => [ownerKey(o), o])).values()];
+    }
+    const matches = (o: ImageOwner) => o.observationId === id && (!o.sessionId || o.sessionId === session);
     if (!holds?.hidden.includes(token)) {
       const hidden = [...(holds?.hidden ?? []), token];
       const current = owners.map(o => matches(o) ? token : ownerKey(o));
       const used = new Set([...hidden, ...current]);
-      const order = [...new Set([...(holds?.order ?? []).filter(key => used.has(key)), ...current, token])];
+      // A capture missing from a bounded list may have aged out. Restoring it
+      // must not move it ahead of the most recently indexed owner.
+      const known = (holds?.order ?? []).filter(key => used.has(key));
+      const order = [...new Set([...(!known.includes(token) && !current.includes(token) ? [token] : []), ...known, ...current])];
       await kv.set(KV.archiveRows, holdKey(filePath), { hidden, order });
     }
     if (!row || !owners.some(matches)) return;
     if (!saved) await kv.set(KV.archiveRows, vault, capture);
     const { observationId: _id, sessionId: _sid, ...vector } = row;
-    await kv.set(KV.imageEmbeddings, filePath, { ...vector, owners: owners.filter(o => !matches(o)) });
+    await kv.set(KV.imageEmbeddings, filePath, { ...vector, owners: owners.filter(o => !matches(o)).slice(-MAX_IMAGE_OWNERS) });
   });
 }
 

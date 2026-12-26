@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/tags/light/stat-tools.svg"><img src="../assets/tags/stat-tools.svg" alt="54 MCP টুল" height="38" /></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/tags/light/stat-tools.svg"><img src="../assets/tags/stat-tools.svg" alt="55 MCP টুল" height="38" /></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/tags/light/stat-hooks.svg"><img src="../assets/tags/stat-hooks.svg" alt="12 অটো হুক" height="38" /></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/tags/light/stat-deps.svg"><img src="../assets/tags/stat-deps.svg" alt="0 এক্সটার্নাল ডিবি" height="38" /></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/tags/light/stat-tests.svg"><img src="../assets/tags/stat-tests.svg" alt="8,000+ টেস্ট" height="38" /></picture>
@@ -846,17 +846,17 @@ EMBEDDING_PROVIDER=local
 
 <h2 id="mcp-server"><picture><source media="(prefers-color-scheme: dark)" srcset="../assets/tags/light/section-mcp.svg"><img src="../assets/tags/section-mcp.svg" alt="MCP সার্ভার" height="32" /></picture></h2>
 
-54 টুল, 6 রিসোর্স, 3 প্রম্পট, এবং 18 স্কিল।
+55 টুল, 6 রিসোর্স, 3 প্রম্পট, এবং 18 স্কিল।
 
 > [`@agentmemory/mcp`](../plugin/skills/agentmemory-mcp-tools/SKILL.md#transports) → `AGENTMEMORY_URL` → `tools/list` · [`AGENTMEMORY_FORCE_PROXY=1`](../plugin/skills/agentmemory-mcp-tools/TROUBLESHOOTING.md)
 
-### 54 টুল
+### 55 টুল
 
 <!-- mcp-visibility -->
 | [MCP](../plugin/skills/agentmemory-mcp-tools/REFERENCE.md) | `tools/list` |
 | --- | ---: |
-| `AGENTMEMORY_TOOLS=all` | 48 |
-| `AGENTMEMORY_TOOLS=all` + `AGENTMEMORY_SLOTS=true` | 54 |
+| `AGENTMEMORY_TOOLS=all` | 49 |
+| `AGENTMEMORY_TOOLS=all` + `AGENTMEMORY_SLOTS=true` | 55 |
 | `AGENTMEMORY_TOOLS=core` | 9 |
 | [`/agentmemory/workspace/mcp`](../docs/workspaces.md#connect-an-mcp-client) | 14 |
 | [`@agentmemory/mcp`](../plugin/skills/agentmemory-mcp-tools/SKILL.md#transports) · `standalone.json` | 7 |
@@ -1179,7 +1179,7 @@ EMBEDDING_PROVIDER=local
 
 <h2 id="api"><picture><source media="(prefers-color-scheme: dark)" srcset="../assets/tags/light/section-api.svg"><img src="../assets/tags/section-api.svg" alt="API" height="32" /></picture></h2>
 
-`3111` পোর্টে 149 এন্ডপয়েন্ট। REST API ডিফল্টভাবে `127.0.0.1`-এ বাইন্ড করে। প্রোটেক্টেড এন্ডপয়েন্টে `Authorization: Bearer <secret>` লাগে, এবং mesh sync এন্ডপয়েন্টে দুই পিয়ারেই স্পষ্টভাবে সেট করা `AGENTMEMORY_SECRET` লাগে।
+`3111` পোর্টে 150 এন্ডপয়েন্ট। REST API ডিফল্টভাবে `127.0.0.1`-এ বাইন্ড করে। প্রোটেক্টেড এন্ডপয়েন্টে `Authorization: Bearer <secret>` লাগে, এবং mesh sync এন্ডপয়েন্টে দুই পিয়ারেই স্পষ্টভাবে সেট করা `AGENTMEMORY_SECRET` লাগে।
 
 প্রমাণীকরণ ডিফল্টভাবে চালু। `AGENTMEMORY_SECRET` নির্ধারিত না থাকলে CLI প্রথমবার একটি random secret `~/.agentmemory/secret`-এ রাখে এবং নির্বাচিত ডেটা ডিরেক্টরির `secret`-এ কপি করে; অনুমতি `0600`। CLI ও হুকগুলো লোকাল সংযোগে এই ফাইল থেকে secret পড়তে পারে এবং তা শুধু loopback URL-এ পাঠায়। স্পষ্ট `AGENTMEMORY_SECRET` অগ্রাধিকার পায়; রিমোট ক্লায়েন্টকে environment-এ সেট করতে হয়। Docker নিজস্ব secret তৈরি করে।
 

@@ -122,7 +122,7 @@ async function countTests(): Promise<number | null> {
 }
 
 const TOOL_NOUNS = [
-  "MCP tools", "MCP-Tools", "memory tools", "tools", "tool", "outils", "herramientas", "ferramentas", "Werkzeuge", "инструмент", "ツール", "个工具", "個工具",
+  "MCP tools", "MCP ツール", "MCP-Tools", "memory tools", "tools", "tool", "outils", "herramientas", "ferramentas", "Werkzeuge", "инструмент", "ツール", "个工具", "個工具",
   "工具", "개의 도구", "개 도구", "araç", "टूल", "nástroj", "værktøj", "verktyg", "verktøy", "MCP-verktøy", "MCP-verktyg", "MCP-værktøj", "MCP-työkalu",
   "työkalu", "narzędz", "de instrumente", "instrument", "eszköz", "εργαλεί", "інструмент", "strumenti", "na tool", "tool MCP", "MCP tool",
   "MCP nástroj", "MCP eszköz", "MCP টুল", "MCP ٹول", "ٹول", "أدا", "أدوات", "টি টুল", "টুল", "เครื่องมือ", "הכלים", "כלי",

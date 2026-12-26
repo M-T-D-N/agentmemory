@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/tags/light/stat-tools.svg"><img src="../assets/tags/stat-tools.svg" alt="54 MCP tools" height="38" /></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/tags/light/stat-tools.svg"><img src="../assets/tags/stat-tools.svg" alt="55 MCP tools" height="38" /></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/tags/light/stat-hooks.svg"><img src="../assets/tags/stat-hooks.svg" alt="12 auto hooks" height="38" /></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/tags/light/stat-deps.svg"><img src="../assets/tags/stat-deps.svg" alt="0 external DBs" height="38" /></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/tags/light/stat-tests.svg"><img src="../assets/tags/stat-tests.svg" alt="8,000+ test" height="38" /></picture>
@@ -846,17 +846,17 @@ L'installazione npm normale include il runtime opzionale `@huggingface/transform
 
 <h2 id="mcp-server"><picture><source media="(prefers-color-scheme: dark)" srcset="../assets/tags/light/section-mcp.svg"><img src="../assets/tags/section-mcp.svg" alt="Server MCP" height="32" /></picture></h2>
 
-54 strumenti, 6 risorse, 3 prompt e 18 skill.
+55 strumenti, 6 risorse, 3 prompt e 18 skill.
 
 > [`@agentmemory/mcp`](../plugin/skills/agentmemory-mcp-tools/SKILL.md#transports) → `AGENTMEMORY_URL` → `tools/list` · [`AGENTMEMORY_FORCE_PROXY=1`](../plugin/skills/agentmemory-mcp-tools/TROUBLESHOOTING.md)
 
-### 54 strumenti
+### 55 strumenti
 
 <!-- mcp-visibility -->
 | [MCP](../plugin/skills/agentmemory-mcp-tools/REFERENCE.md) | `tools/list` |
 | --- | ---: |
-| `AGENTMEMORY_TOOLS=all` | 48 |
-| `AGENTMEMORY_TOOLS=all` + `AGENTMEMORY_SLOTS=true` | 54 |
+| `AGENTMEMORY_TOOLS=all` | 49 |
+| `AGENTMEMORY_TOOLS=all` + `AGENTMEMORY_SLOTS=true` | 55 |
 | `AGENTMEMORY_TOOLS=core` | 9 |
 | [`/agentmemory/workspace/mcp`](../docs/workspaces.md#connect-an-mcp-client) | 14 |
 | [`@agentmemory/mcp`](../plugin/skills/agentmemory-mcp-tools/SKILL.md#transports) · `standalone.json` | 7 |
@@ -1173,7 +1173,7 @@ La documentazione completa è in [`.env.example`](../.env.example): credenziali,
 
 <h2 id="api"><picture><source media="(prefers-color-scheme: dark)" srcset="../assets/tags/light/section-api.svg"><img src="../assets/tags/section-api.svg" alt="API" height="32" /></picture></h2>
 
-149 endpoint sulla porta `3111`. L'API REST si collega a `127.0.0.1` per impostazione predefinita. Gli endpoint protetti richiedono `Authorization: Bearer <secret>`, e gli endpoint di sincronizzazione mesh richiedono un `AGENTMEMORY_SECRET` impostato esplicitamente su entrambi i peer.
+150 endpoint sulla porta `3111`. L'API REST si collega a `127.0.0.1` per impostazione predefinita. Gli endpoint protetti richiedono `Authorization: Bearer <secret>`, e gli endpoint di sincronizzazione mesh richiedono un `AGENTMEMORY_SECRET` impostato esplicitamente su entrambi i peer.
 
 **L'autenticazione è attiva per default.** Se `AGENTMEMORY_SECRET` non è impostato nella shell o in `~/.agentmemory/.env`, al primo avvio la CLI genera un segreto casuale in `~/.agentmemory/secret` e ne conserva una copia chiamata `secret` nella directory dati selezionata, con permessi `0600`. Per le connessioni locali, i seguenti client possono leggere il segreto da questo file: la CLI, il viewer, gli hook sotto `plugin/scripts`, il server MCP e lo shim `@agentmemory/mcp`, le configurazioni scritte da `agentmemory connect`, e le integrazioni incluse OpenCode, Pi, OpenClaw e filesystem-watcher. Il secret memorizzato viene inviato solo a URL loopback (`localhost`, `127.0.0.0/8`, `::1`). Un `AGENTMEMORY_SECRET` esplicito vince sempre, e i client remoti devono comunque averlo impostato. Docker e gli entrypoint di `deploy/` generano ed esportano già il proprio secret.
 

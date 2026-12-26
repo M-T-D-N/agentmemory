@@ -1,3 +1,5 @@
+import { editGraph, type GraphEdit } from "./graph-edit.js";
+import { persistGraphRecords, type GraphIngestionOptions } from "../state/graph-ingestion.js";
 import { getGraphIndexStatus } from "../state/graph-retrieval-index.js";
 import { projectGraph, projectKey, projectScoped, writeGraph } from "../state/graph-project.js";
 import { allSources, expandSources, protectedSources, storeSources, planSources } from "../state/graph-provenance.js";
@@ -488,11 +490,20 @@ export async function persistGraphDelta(
   kv: StateKV,
   rawNodes: GraphNode[],
   rawEdges: GraphEdge[],
+  options?: Pick<GraphIngestionOptions, "edit"> | readonly string[],
 ): Promise<{ newNodeCount: number; newEdgeCount: number }> {
   kv = await pinGraphState(kv);
   if (!rawNodes.length && !rawEdges.length) return { newNodeCount: 0, newEdgeCount: 0 };
   const nodes = rawNodes.map((node) => scrubRecord(node));
   const edges = rawEdges.map((edge) => scrubRecord(edge));
+  // Older callers may still pass a batch of observation IDs in position four.
+  if (options && "edit" in options && options.edit) {
+    const edit = options.edit;
+    // Manual changes already contain merged, verified rows. Use the recoverable
+    // ingestion path so index, snapshot and request receipt advance together.
+    const saved = await persistGraphRecords(kv, nodes, edges, { edit });
+    return { newNodeCount: saved.nodesWritten, newEdgeCount: saved.edgesWritten };
+  }
   return withKeyedLock("graph:persist", async () => {
     if (projectScoped()) kv = await writeGraph(kv, nodes, edges);
     const snap = (await readSnapshotStrict(kv)) ?? emptySnapshot();
@@ -839,6 +850,7 @@ export function registerGraphFunction(
   provider: MemoryProvider,
 ): void {
   const kv = state;
+  sdk.registerFunction("mem::graph-edit", (data: GraphEdit) => editGraph(state, data, persistGraphDelta));
   const llmPassEnabled = () =>
     isGraphExtractionEnabled() && !provider.name.includes("noop");
 

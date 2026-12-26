@@ -160,7 +160,13 @@ export type ObservationType =
   | "image"
   | "other";
 
+export interface ObservationRef {
+  sessionId: string;
+  observationId: string;
+}
+
 export interface Memory {
+  observationRefs?: ObservationRef[];
   id: string;
   createdAt: string;
   updatedAt: string;
@@ -868,6 +874,7 @@ export interface AuditEntry {
     | "slot_create"
     | "slot_delete"
     | "slot_reflect"
+    | "graph_edit"
     | "graph_compact"
     | "graph_index_migrate"
     | "audit_migrate"
@@ -1090,6 +1097,7 @@ export interface Crystal {
 }
 
 export interface Lesson {
+  observationRefs?: ObservationRef[];
   id: string;
   content: string;
   context: string;

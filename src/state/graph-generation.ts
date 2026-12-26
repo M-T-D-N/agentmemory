@@ -62,7 +62,7 @@ export async function notifyGraphGenerationChange(kv: StateKV, scope: string, ke
   if (afterKeyedLock("graph:viewer-events", () => notifyGraphGenerationChange(kv, scope, key), scope)) return;
   try {
     const current = await generation(kv);
-    if (kind !== "reset" && !generationMatches(scope.slice(scope.lastIndexOf(":generation:") + 12), current)) return;
+    if (kind !== "reset" && !await publishedGeneration(kv, scope.slice(scope.lastIndexOf(":generation:") + 12), current)) return;
     await pinned.exit(() => onGraphChange!(kind));
   } catch {
     // Viewer delivery must not turn a committed state write into a failed mutation.
@@ -82,6 +82,16 @@ export async function getGraphGeneration(kv: StateKV): Promise<string | null> {
 
 export function generationMatches(pinned: string | null, root: string | null): boolean {
   return pinned?.startsWith("project-") ? pinned.endsWith("-" + (root ?? "legacy")) : pinned === root;
+}
+
+// A project purge switches only its epoch. Comparing the root alone would
+// reject the new partition while still accepting readers of the retired one.
+export async function publishedGeneration(kv: StateKV, pinned: string | null, root: string | null): Promise<boolean> {
+  if (!pinned?.startsWith("project-")) return pinned === root;
+  const base = pinned.split(".")[0];
+  if (!generationMatches(base, root)) return false;
+  const epoch = await kv.get<string>(KV.graphControl, "epoch:" + base);
+  return pinned === (epoch == null ? base : base + "." + epoch);
 }
 
 export function pinGraphStateGeneration(kv: StateKV, id: string | null): StateKV {

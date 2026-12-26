@@ -4382,6 +4382,258 @@
         }
       }
     },
+    "/agentmemory/graph/edit": {
+      "post": {
+        "operationId": "postGraphEdit",
+        "summary": "POST /agentmemory/graph/edit",
+        "description": "POST /agentmemory/graph/edit. Handled by the iii function `api::graph-edit`, which calls `mem::graph-edit`. Requires the bearer secret.",
+        "tags": [
+          "graph"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "operation",
+                  "project"
+                ],
+                "properties": {
+                  "operation": {
+                    "type": "string",
+                    "enum": [
+                      "upsert",
+                      "reconcile-source",
+                      "purge-project"
+                    ],
+                    "description": "Manual graph operation"
+                  },
+                  "project": {
+                    "type": "string",
+                    "description": "Exact project name"
+                  },
+                  "dryRun": {
+                    "type": "boolean",
+                    "description": "Preview only by default"
+                  },
+                  "requestId": {
+                    "type": "string",
+                    "description": "Unique apply request ID, reused on retries"
+                  },
+                  "fingerprint": {
+                    "type": "string",
+                    "description": "Digest returned by the preview"
+                  },
+                  "observationRefs": {
+                    "type": "array",
+                    "description": "Explicit session and observation addresses. Supplying these always verifies them.",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "sessionId": {
+                          "type": "string"
+                        },
+                        "observationId": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "sessionId",
+                        "observationId"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "nodes": {
+                    "type": "array",
+                    "description": "Upsert nodes with stable IDs. All must share the cited observations.",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "id",
+                        "type",
+                        "name"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "type": {
+                          "type": "string"
+                        },
+                        "name": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  },
+                  "edges": {
+                    "type": "array",
+                    "description": "Upsert edges with live endpoints in this project",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "id",
+                        "type",
+                        "sourceNodeId",
+                        "targetNodeId"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "type": {
+                          "type": "string"
+                        },
+                        "sourceNodeId": {
+                          "type": "string"
+                        },
+                        "targetNodeId": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  },
+                  "targetKind": {
+                    "type": "string",
+                    "enum": [
+                      "node",
+                      "edge"
+                    ],
+                    "description": "Record to correct"
+                  },
+                  "targetId": {
+                    "type": "string",
+                    "description": "ID to correct"
+                  },
+                  "from": {
+                    "type": "object",
+                    "properties": {
+                      "sessionId": {
+                        "type": "string"
+                      },
+                      "observationId": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "sessionId",
+                      "observationId"
+                    ],
+                    "additionalProperties": false,
+                    "description": "Current observation address"
+                  },
+                  "to": {
+                    "type": "object",
+                    "properties": {
+                      "sessionId": {
+                        "type": "string"
+                      },
+                      "observationId": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "sessionId",
+                      "observationId"
+                    ],
+                    "additionalProperties": false,
+                    "description": "Replacement observation address"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "JSON result. Its shape follows the function the endpoint calls."
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Origin not allowed, or forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Payload too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Content-Type must be application/json",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable or feature disabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/agentmemory/graph/extract": {
       "post": {
         "operationId": "postGraphExtract",
@@ -6014,6 +6266,7 @@
                     "type": "string"
                   },
                   "context": {},
+                  "observationRefs": {},
                   "project": {
                     "type": "string"
                   },
@@ -6026,7 +6279,8 @@
                       "array",
                       "string"
                     ]
-                  }
+                  },
+                  "verifySources": {}
                 },
                 "required": [
                   "content",
@@ -6775,7 +7029,7 @@
       "post": {
         "operationId": "postMcpCall",
         "summary": "POST /agentmemory/mcp/call",
-        "description": "POST /agentmemory/mcp/call. Handled by the iii function `mcp::tools::call`, which calls `mem::action-create`, `mem::action-update`, `mem::audit-query`, `mem::checkpoint-create`, `mem::checkpoint-list`, `mem::checkpoint-resolve`, `mem::compress-file`, `mem::consolidate-pipeline`, `mem::crystallize`, `mem::diagnose`, `mem::export`, `mem::facet-query`, `mem::facet-tag`, `mem::file-context`, `mem::frontier`, `mem::get-related`, `mem::governance-delete`, `mem::graph-query`, `mem::heal`, `mem::insight-list`, `mem::lease-acquire`, `mem::lease-release`, `mem::lease-renew`, `mem::lesson-delete`, `mem::lesson-recall`, `mem::lesson-save`, `mem::mesh-sync`, `mem::next`, `mem::obsidian-export`, `mem::patterns`, `mem::profile`, `mem::reflect`, `mem::remember`, `mem::routine-run`, `mem::search`, `mem::sentinel-create`, `mem::sentinel-trigger`, `mem::signal-read`, `mem::signal-send`, `mem::sketch-create`, `mem::sketch-promote`, `mem::slot-append`, `mem::slot-create`, `mem::slot-delete`, `mem::slot-get`, `mem::slot-list`, `mem::slot-replace`, `mem::smart-search`, `mem::snapshot-create`, `mem::team-feed`, `mem::team-share`, `mem::timeline`, `mem::verify`, `mem::vision-search`. Requires the bearer secret.",
+        "description": "POST /agentmemory/mcp/call. Handled by the iii function `mcp::tools::call`, which calls `mem::action-create`, `mem::action-update`, `mem::audit-query`, `mem::checkpoint-create`, `mem::checkpoint-list`, `mem::checkpoint-resolve`, `mem::compress-file`, `mem::consolidate-pipeline`, `mem::crystallize`, `mem::diagnose`, `mem::export`, `mem::facet-query`, `mem::facet-tag`, `mem::file-context`, `mem::frontier`, `mem::get-related`, `mem::governance-delete`, `mem::graph-edit`, `mem::graph-query`, `mem::heal`, `mem::insight-list`, `mem::lease-acquire`, `mem::lease-release`, `mem::lease-renew`, `mem::lesson-delete`, `mem::lesson-recall`, `mem::lesson-save`, `mem::mesh-sync`, `mem::next`, `mem::obsidian-export`, `mem::patterns`, `mem::profile`, `mem::reflect`, `mem::remember`, `mem::routine-run`, `mem::search`, `mem::sentinel-create`, `mem::sentinel-trigger`, `mem::signal-read`, `mem::signal-send`, `mem::sketch-create`, `mem::sketch-promote`, `mem::slot-append`, `mem::slot-create`, `mem::slot-delete`, `mem::slot-get`, `mem::slot-list`, `mem::slot-replace`, `mem::smart-search`, `mem::snapshot-create`, `mem::team-feed`, `mem::team-share`, `mem::timeline`, `mem::verify`, `mem::vision-search`. Requires the bearer secret.",
         "tags": [
           "mcp"
         ],
@@ -9043,6 +9297,7 @@
                       "string"
                     ]
                   },
+                  "observationRefs": {},
                   "project": {
                     "type": "string"
                   },
@@ -9056,7 +9311,8 @@
                       "string"
                     ]
                   },
-                  "type": {}
+                  "type": {},
+                  "verifySources": {}
                 },
                 "required": [
                   "content"

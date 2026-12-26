@@ -1,3 +1,8 @@
+import { captureEventScope, isCaptureKey, type CompletedEvent } from "../capture/event-record.js";
+import { lookupObservationSession } from "../state/obs-index.js";
+import { deletionActive } from "../state/graph-edit-barrier.js";
+import { withKeyedLock, withKeyedLocks } from "../state/keyed-mutex.js";
+import type { ObservationRef } from "../types.js";
 import type { IIIClient } from "iii-sdk";
 import type { StateKV } from "../state/kv.js";
 import { KV } from "../state/schema.js";
@@ -23,7 +28,10 @@ export function registerVerifyFunction(sdk: IIIClient, kv: StateKV): void {
         }> = [];
 
         for (const obsId of observationIds) {
-          const obs = await findObservation(kv, obsId, memory.sessionIds);
+          const ref = memory.observationRefs?.find(item => item.observationId === obsId);
+          const obs = memory.observationRefs
+            ? ref && await verifiedObservation(kv, memory.project, ref)
+            : await findObservation(kv, obsId, memory.sessionIds);
           if (obs) {
             const session = await kv.get<Session>(KV.sessions, obs.sessionId);
             observations.push({ observation: obs, session: session || undefined });
@@ -92,10 +100,76 @@ export function registerVerifyFunction(sdk: IIIClient, kv: StateKV): void {
   );
 }
 
+export interface SourceOptions {
+  project?: string;
+  verifySources?: boolean;
+  observationRefs?: ObservationRef[];
+  sourceObservationIds?: string[];
+}
+
+function clean(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.trim() === value;
+}
+
+export function validAddress(value: unknown): value is ObservationRef {
+  if (!value || typeof value !== "object") return false;
+  const ref = value as ObservationRef;
+  return clean(ref.sessionId) && clean(ref.observationId) &&
+    Object.keys(value).every(key => key === "sessionId" || key === "observationId");
+}
+
+// A capture tombstone can be durable even when removal of its row failed.
+export async function verifiedObservation(kv: StateKV, project: string | undefined, ref: ObservationRef) {
+  if (!clean(project) || !validAddress(ref)) return null;
+  const session = await kv.get<Session>(KV.sessions, ref.sessionId);
+  if (!session || session.id !== ref.sessionId || session.project !== project) return null;
+  const obs = await findObservation(kv, ref.observationId, [ref.sessionId], true);
+  if (!obs || obs.id !== ref.observationId || obs.sessionId !== ref.sessionId) return null;
+  if (isCaptureKey(obs.captureKey)) {
+    const receipt = await kv.get<CompletedEvent>(captureEventScope(obs.captureKey), obs.captureKey);
+    if (receipt?.state === "deleted" || (receipt && (receipt.observationId !== obs.id ||
+        receipt.sessionId !== session.id || receipt.project !== project))) return null;
+  }
+  return obs;
+}
+
+export function verifiedWrite<T extends SourceOptions, R>(kv: StateKV, write: (data: T) => Promise<R>) {
+  return async (data: T) => {
+    const error = { success: false, error: "Invalid or unavailable observation sources" };
+    if (data.verifySources !== undefined && typeof data.verifySources !== "boolean") return error;
+    if (!data.verifySources && data.observationRefs === undefined) return write(data);
+    if (!clean(data.project) || deletionActive(kv)) return error;
+    const ids = data.sourceObservationIds;
+    if (ids !== undefined && (!Array.isArray(ids) || !ids.length || ids.length > 50 || !ids.every(clean))) return error;
+    let refs = data.observationRefs;
+    if (refs === undefined && ids) {
+      refs = [];
+      for (const observationId of ids) {
+        const sessionId = await lookupObservationSession(kv, observationId);
+        if (!sessionId) return error;
+        refs.push({sessionId, observationId});
+      }
+    }
+    if (!Array.isArray(refs) || !refs.length || refs.length > 50 || !refs.every(validAddress)) return error;
+    const checked = refs;
+    const sourceObservationIds = checked.map(ref => ref.observationId);
+    if (new Set(sourceObservationIds).size !== checked.length ||
+        (ids && (ids.length !== checked.length || !ids.every((id, i) => id === sourceObservationIds[i])))) return error;
+    return withKeyedLock("graph:manual", () => withKeyedLocks(checked.map(ref => "obs:" + ref.sessionId), async () => {
+      for (const ref of checked) {
+        if (!await verifiedObservation(kv, data.project, ref)) return error;
+      }
+      if (deletionActive(kv)) return error;
+      return write({ ...data, observationRefs: checked, sourceObservationIds });
+    }));
+  };
+}
+
 async function findObservation(
   kv: StateKV,
   obsId: string,
   hintSessionIds?: string[],
+  exact = false,
 ): Promise<CompressedObservation | null> {
   if (hintSessionIds) {
     for (const sid of hintSessionIds) {
@@ -103,6 +177,7 @@ async function findObservation(
       if (obs) return obs;
     }
   }
+  if (exact) return null;
   const sessions = await kv.list<Session>(KV.sessions);
   for (const session of sessions) {
     if (hintSessionIds?.includes(session.id)) continue;

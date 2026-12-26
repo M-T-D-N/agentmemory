@@ -30,6 +30,15 @@ export type McpToolDef = {
   annotations?: McpToolAnnotations;
 };
 
+const verifiedSourceFields = {
+  verifySources: { type: "boolean", description: "Require live observations in the named project before saving. Defaults to false." },
+  observationRefs: {
+    type: "array", description: "Explicit session and observation addresses. Supplying these always verifies them.",
+    items: { type: "object", properties: { sessionId: { type: "string" }, observationId: { type: "string" } },
+      required: ["sessionId", "observationId"], additionalProperties: false },
+  },
+};
+
 export const READ_ONLY_TOOLS = new Set([
   "memory_recall",
   "memory_file_history",
@@ -57,6 +66,7 @@ export const READ_ONLY_TOOLS = new Set([
 ]);
 
 export const DESTRUCTIVE_TOOLS = new Set([
+  "memory_graph_edit",
   "memory_action_update",
   "memory_compress_file",
   "memory_claude_bridge_sync",
@@ -167,6 +177,7 @@ export const CORE_TOOLS: McpToolDef[] = [
           type: "number",
           description: "Number of days until expiry. For a permanent memory, omit this field instead of sending null.",
         },
+        ...verifiedSourceFields,
         sourceObservationIds: {
           type: "array",
           items: { type: "string" },
@@ -950,6 +961,7 @@ export const V070_TOOLS: McpToolDef[] = [
         },
         project: { type: "string", description: "Project this lesson is about" },
         tags: { type: "string", description: "Comma-separated tags" },
+        ...verifiedSourceFields,
         sourceIds: {
           type: "array",
           items: { type: "string" },
@@ -1115,6 +1127,32 @@ export const V010_SLOTS_TOOLS: McpToolDef[] = [
   },
 ];
 
+export const GRAPH_EDIT_TOOLS: McpToolDef[] = [{
+  name: "memory_graph_edit",
+  description: "Preview a sourced graph change. Apply only with the same change, fingerprint, requestId and dryRun=false. Purge rotates just the named project.",
+  inputSchema: {
+    type: "object", additionalProperties: false, required: ["operation","project"],
+    properties: {
+      operation: { type:"string", enum:["upsert","reconcile-source","purge-project"], description:"Manual graph operation" },
+      project: { type:"string", description:"Exact project name" },
+      dryRun: { type:"boolean", description:"Preview only by default" },
+      requestId: { type:"string", description:"Unique apply request ID, reused on retries" },
+      fingerprint: { type:"string", description:"Digest returned by the preview" },
+      observationRefs: verifiedSourceFields.observationRefs,
+      nodes: { type:"array", description:"Upsert nodes with stable IDs. All must share the cited observations.",
+        items:{ type:"object", additionalProperties:false, required:["id","type","name"],
+          properties:{id:{type:"string"},type:{type:"string"},name:{type:"string"}} } },
+      edges: { type:"array", description:"Upsert edges with live endpoints in this project",
+        items:{ type:"object", additionalProperties:false, required:["id","type","sourceNodeId","targetNodeId"],
+          properties:{id:{type:"string"},type:{type:"string"},sourceNodeId:{type:"string"},targetNodeId:{type:"string"}} } },
+      targetKind: { type:"string", enum:["node","edge"], description:"Record to correct" },
+      targetId: { type:"string", description:"ID to correct" },
+      from: { ...verifiedSourceFields.observationRefs.items, description:"Current observation address" },
+      to: { ...verifiedSourceFields.observationRefs.items, description:"Replacement observation address" },
+    },
+  },
+}];
+
 export const ESSENTIAL_TOOLS = new Set([
   "memory_save",
   "memory_recall",
@@ -1138,12 +1176,13 @@ export function getAllTools(mode?: "workspace"): McpToolDef[] {
     ...V070_TOOLS,
     ...V073_TOOLS,
     ...V010_SLOTS_TOOLS,
+    ...GRAPH_EDIT_TOOLS,
   ].map((tool) => ({ ...tool, annotations: toolAnnotations(tool.name) }));
 }
 
 // default switched from "core" (8 essential tools) to "all"
-// (full 54-tool surface). README and plugin manifests have always
-// advertised 54 tools "in proxy mode"; the old default left OpenCode /
+// (full 55-tool surface). README and plugin manifests have always
+// advertised 55 tools "in proxy mode"; the old default left OpenCode /
 // Claude Code users seeing 8 with no indication the other tools existed.
 // Users who want the lean essentials can still set AGENTMEMORY_TOOLS=core.
 export function getVisibleTools(): McpToolDef[] {

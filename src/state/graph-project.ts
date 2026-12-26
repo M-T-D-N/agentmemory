@@ -29,7 +29,7 @@ export function partitionRoot(generation: string | null, project?: string): stri
   }
   const prefix = partitionPrefix(project);
   if (typeof generation !== "string" || !generation.startsWith(prefix)) return undefined;
-  const root = generation.slice(prefix.length);
+  const root = generation.slice(prefix.length).split(".")[0];
   return root === "legacy" ? null : root || undefined;
 }
 
@@ -43,7 +43,23 @@ export async function pinProjectGraph(state: StateKV, project?: string): Promise
     if (!current.startsWith(prefix)) throw Error("Mixed graph projects");
     return state;
   }
-  return pinGraphStateGeneration(state, prefix + (current ?? "legacy"));
+  const base = prefix + (current ?? "legacy");
+  const epoch = await state.get<string>(KV.graphControl, "epoch:" + base);
+  if (epoch != null && !/^[a-f0-9]{64}$/.test(epoch)) throw Error("Invalid project generation");
+  return pinGraphStateGeneration(state, epoch ? base + "." + epoch : base);
+}
+
+// Publish a fresh, empty partition and its completion receipt in one pointer switch.
+// An interrupted initialization leaves the old project and every sibling reachable.
+export async function purgeProject(state: StateKV, project: string, receipt: {key: string; input: string}) {
+  if (!projectScoped()) throw Error("Project scope required");
+  const current = await projectGraph(state, project);
+  const base = (await getGraphGeneration(current))!.split(".")[0];
+  const epoch = digest(receipt);
+  const fresh = pinGraphStateGeneration(state, base + "." + epoch);
+  await initializeGraphIndex(fresh, { status: "ready" });
+  await fresh.set(KV.graphMembership, receipt.key, receipt.input);
+  await state.set(KV.graphControl, "epoch:" + base, epoch);
 }
 
 export async function recoverProjectGraph(partition: StateKV): Promise<void> {
@@ -79,7 +95,7 @@ export async function writeGraph(state: StateKV, nodes: GraphNode[], edges: Grap
   const kv = await validateProject(state, nodes, edges);
   if (!projectScoped()) return kv;
   const project = (nodes[0]?.project ?? edges[0]?.project)!;
-  const root = (await getGraphGeneration(kv))!.slice(partitionPrefix(project).length);
+  const root = (await getGraphGeneration(kv))!.slice(partitionPrefix(project).length).split(".")[0];
   const key = "partition:" + root + ":" + digest(projectKey(project));
   const registered = await kv.get<string>(KV.graphControl, key);
   if (registered == null) await kv.set(KV.graphControl, key, project);
@@ -99,7 +115,7 @@ export async function isRegisteredPartition(kv: StateKV, project: string): Promi
   const hash = digest(projectKey(project));
   const prefix = partitionPrefix(project);
   if (!generation?.startsWith(prefix)) throw Error("Unexpected project generation");
-  return await kv.get(KV.graphControl, "partition:" + generation.slice(prefix.length) + ":" + hash) != null;
+  return await kv.get(KV.graphControl, directoryPrefix(partitionRoot(generation, project) ?? null) + hash) != null;
 }
 
 async function* partitionsOf(root: StateKV) {

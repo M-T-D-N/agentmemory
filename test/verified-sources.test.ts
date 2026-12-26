@@ -1,0 +1,102 @@
+import { expect, it } from "vitest";
+import { createGraphIndexState } from "./helpers/graph-index-state.js";
+import { registerRememberFunction } from "../src/functions/remember.js";
+import { registerLessonsFunctions } from "../src/functions/lessons.js";
+import { registerVerifyFunction } from "../src/functions/verify.js";
+import { captureEventScope } from "../src/capture/event-record.js";
+import { indexObservationSession } from "../src/state/obs-index.js";
+import { KV } from "../src/state/schema.js";
+
+const address = { sessionId: "s", observationId: "o" };
+const input = { project: "A", content: "keep this evidence", verifySources: true, observationRefs: [address] };
+const key = "cap_" + "1".repeat(40);
+async function fixture() {
+  const { kv, calls, store } = createGraphIndexState();
+  const handlers = new Map<string, (payload: unknown) => Promise<any>>();
+  const sdk = { registerFunction: (id: string, fn: (payload: unknown) => Promise<any>) => handlers.set(id, fn) };
+  registerRememberFunction(sdk as never, kv);
+  registerLessonsFunctions(sdk as never, kv);
+  registerVerifyFunction(sdk as never, kv);
+  for (const [id, project] of [["s", "A"], ["other", "B"]]) {
+    await kv.set(KV.sessions, id, { id, project });
+    await kv.set(KV.observations(id), "o", { id: "o", sessionId: id, title: project, captureKey: id === "s" ? key : undefined });
+  }
+  const call = (name: string, data: unknown) => handlers.get("mem::" + name)!(data);
+  return { kv, store, calls, call };
+}
+
+for (const name of ["remember", "lesson-save"]) {
+  it.each(["absent", "other", "deleted", "marker", "mismatch", "empty", "malformed"])(
+    "rejects %s evidence before any write in " + name, async scenario => {
+      const { kv, store, calls, call } = await fixture();
+      const ref = { ...address };
+      if (scenario === "absent") ref.observationId = "missing";
+      if (scenario === "other") ref.sessionId = "other";
+      if (scenario === "deleted") store.get(KV.observations("s"))!.delete("o");
+      if (scenario === "marker") await kv.set(captureEventScope(key), key, { state: "deleted" });
+      if (scenario === "mismatch") await kv.set(KV.observations("s"), "o", { id: "o", sessionId: "other" });
+      if (scenario === "malformed") ref.sessionId = " s ";
+      calls.length = 0;
+      expect(await call(name, { ...input, observationRefs: scenario === "empty" ? [] : [ref] })).toMatchObject({success:false});
+      expect(calls.filter(c => ["state::set","state::delete","state::update"].includes(c.id))).toEqual([]);
+    });
+}
+
+it("binds verification to the saved address even if the same id exists elsewhere", async () => {
+  const { call, store } = await fixture();
+  const { memory } = await call("remember", input);
+  expect(memory.observationRefs).toEqual([address]);
+  expect(memory.sourceObservationIds).toEqual(["o"]);
+  expect((await call("verify", { id: memory.id })).citations).toHaveLength(1);
+  store.get(KV.observations("s"))!.delete("o");
+  expect((await call("verify", { id: memory.id })).citations).toEqual([]);
+});
+
+it("accepts indexed ids only when the resolved project and explicit addresses agree", async () => {
+  const { kv, call } = await fixture();
+  const ids = { ...input, observationRefs: undefined, sourceObservationIds: ["o"] };
+  await indexObservationSession(kv, "o", "other");
+  expect((await call("remember", ids)).success).toBe(false);
+  await indexObservationSession(kv, "o", "s");
+  expect((await call("remember", { ...input, sourceObservationIds:["wrong"] })).success).toBe(false);
+  expect((await call("remember", ids)).memory.observationRefs).toEqual([address]);
+});
+
+it("keeps legacy lesson ids opaque and stores verified addresses on resave", async () => {
+  const { call } = await fixture();
+  const args = { content: "a lesson", project: "A", sourceIds: ["mem_any","session-any"] };
+  expect((await call("lesson-save", args)).lesson.sourceIds).toEqual(args.sourceIds);
+  const result = await call("lesson-save", { ...input, ...args });
+  expect(result.lesson.sourceIds).toEqual(args.sourceIds);
+  expect(result.lesson.observationRefs).toEqual([address]);
+  expect((await call("lesson-save", { ...input, ...args })).action).toBe("unchanged");
+});
+
+it("keeps unverified memory ids opt-in compatible", async () => {
+  const { call } = await fixture();
+  expect((await call("remember", {content:"legacy",sourceObservationIds:["opaque"]})).memory.sourceObservationIds).toEqual(["opaque"]);
+});
+
+import { registerMcpEndpoints } from "../src/mcp/server.js";
+import { guardForget } from "../src/state/graph-edit-barrier.js";
+
+it.each(["remember","lesson-save"])("refuses verified %s during an active deletion",async name=>{
+  const {kv,calls,call}=await fixture();
+  let release!:()=>void;
+  const gate=new Promise<void>(r=>release=r);
+  const pending=guardForget(kv,async()=>gate)(null);
+  calls.length=0;
+  try{
+    expect(await call(name,input)).toMatchObject({success:false});
+    expect(calls.some(c=>c.id==="state::set")).toBe(false);
+  }finally{release();await pending;}
+});
+it.each(["memory_save","memory_lesson_save"])("signals an unavailable citation in MCP %s",async name=>{
+  const {kv,call}=await fixture();
+  const map=new Map();
+  registerMcpEndpoints({registerFunction:(n:string,f:unknown)=>map.set(n,f),registerTrigger(){},
+    trigger:({function_id,payload}:any)=>call(function_id.slice(5),payload)} as never,kv);
+  const r=await map.get("mcp::tools::call")({headers:{},body:{name,arguments:{...input,project:"other-project"}}});
+  expect(JSON.parse(r.body.content[0].text)).toMatchObject({success:false});
+  expect(r.body.isError).toBe(true);
+});

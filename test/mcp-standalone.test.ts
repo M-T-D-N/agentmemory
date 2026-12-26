@@ -71,6 +71,9 @@ describe("Tools Registry", () => {
     expect(tools.length).toBeGreaterThanOrEqual(41);
     const names = new Set(tools.map((t) => t.name));
     expect(names.size).toBe(tools.length);
+    const edit = tools.find(t => t.name === "memory_graph_edit")!;
+    expect(edit.annotations).toMatchObject({ destructiveHint: true, readOnlyHint: false });
+    expect(edit.inputSchema.required).toEqual(["operation","project"]);
     for (const required of [
       "memory_verify",
       "memory_lesson_save",
@@ -191,6 +194,12 @@ describe("handleToolCall", () => {
     await handleToolCall("memory_save", { content: "regression guard" }, kv);
     expect(instantLocalFallbackProbe).toHaveBeenCalledTimes(1);
     expect(fetchTrap).not.toHaveBeenCalled();
+  });
+
+  it("refuses verified saves without a source-aware daemon", async () => {
+    const kv = new InMemoryKV();
+    await expect(handleToolCall("memory_save", { content: "test", project: "A", verifySources: true,
+      observationRefs: [{sessionId: "s", observationId: "o"}] }, kv)).rejects.toThrow(/daemon/);
   });
 
   it("memory_save persists to disk immediately after saving", async () => {

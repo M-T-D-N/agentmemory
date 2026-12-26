@@ -103,6 +103,50 @@ describe("graph prompt batches", () => {
 });
 
 describe("mem::graph-extract", () => {
+  it.each([5, 9])("R12 repairs one name alongside a %i MiB overview without losing its sample", async mib => {
+    const { kv, call, compress, intercept } = await setup();
+    const legacy: GraphNode = { id: "legacy", name: "A&amp;B", type: "concept", properties: {},
+      sourceObservationIds: ["a"], createdAt: "2026-10-02" };
+    const padding = "x".repeat(mib * 1024 * 1024);
+    await persistGraphDelta(kv, [legacy, { ...legacy, id: "unrelated", name: "other", properties: { padding } }], []);
+    let bytes = 0;
+    intercept(async (fn, p) => {
+      if (fn === "state::set" && p.scope === KV.graphSnapshot && p.value.pendingMutation) {
+        bytes = Buffer.byteLength(JSON.stringify(p.value));
+      }
+    });
+    compress.mockResolvedValueOnce(answer(legacy.name));
+    const result = await call<GraphExtractResult>("mem::graph-extract", { observations: [observation("a", { files: [] })] });
+    expect(result.success, result.error).toBe(true);
+    expect(bytes).toBeGreaterThan(0);
+    expect(bytes).toBeLessThan(padding.length + 16384);
+    const snap = await kv.get<GraphSnapshot>(KV.graphSnapshot, "current");
+    expect(snap?.topNodes.find(n => n.id === "unrelated")?.properties.padding === padding).toBe(true);
+    expect(snap?.topNodes.find(n => n.id === "legacy")?.name).toBe("A&B");
+    expect(await kv.get(KV.graphNameIndex, "concept|A&B")).toBe("legacy");
+  }, 30000);
+
+  it.each(["A&amp;B", "A&B"])("R12 excludes the stale spelling %s when binding fresh edges", async name => {
+    const { kv, call, compress } = await setup();
+    const stale: GraphNode = { id: "stale", name, type: "concept", properties: {},
+      sourceObservationIds: ["a"], createdAt: "2026-10-02", stale: true };
+    await kv.set(KV.graphNodes, stale.id, stale);
+    await kv.set(KV.graphNameIndex, "concept|" + name, stale.id);
+    const run = async () => {
+      compress.mockResolvedValueOnce(`<entities><entity type="concept" name="A&amp;B" source_refs="1"/>
+        <entity type="function" name="main" source_refs="1"/></entities>
+        <relationships><relationship type="uses" source="main" target="A&amp;B" source_refs="1"/></relationships>`);
+      return call("mem::graph-extract", { observations: [observation("a", { files: [], concepts: ["A&B"] })] });
+    };
+    await run();
+    await run();
+    const fresh = (await kv.list<GraphNode>(KV.graphNodes)).filter(n => n.name === "A&B" && !n.stale);
+    expect(fresh).toHaveLength(1);
+    expect(await kv.get(KV.graphNameIndex, "concept|A&B")).toBe(fresh[0].id);
+    expect(await kv.get(KV.graphNodes, stale.id)).toEqual(stale);
+    expect(await kv.list(KV.graphEdges)).toEqual([expect.objectContaining({ targetNodeId: fresh[0].id })]);
+  });
+
   it.each(["node", "retire", "snapshot"])("recovers an interrupted name repair before a plain writer at %s", async step => {
     const { kv, call, compress, intercept, store } = await setup();
     const original: GraphNode = { id: "old", type: "concept", name: "A&amp;B", properties: {},

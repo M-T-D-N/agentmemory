@@ -4,6 +4,7 @@ import { KV } from "./schema.js";
 import { pinGraphState, replaceGraphGeneration } from "./graph-generation.js";
 import { isKeyedLockHeld, withKeyedLock } from "./keyed-mutex.js";
 import { withoutGraphRecovery } from "./graph-consistency.js";
+import { payloadByteLength, SAFE_PAYLOAD_BYTES } from "./frame-guard.js";
 
 export interface GraphIngestionOptions {
   mode?: "merge" | "skip" | "lww";
@@ -75,6 +76,7 @@ export async function persistGraphRecords(
         const before = structuredClone(snapshot);
         const next = structuredClone(snapshot);
         const writes = new Map<string, GraphMutationWrite>();
+        let rename = false;
         const get = async <T>(scope: string, key: string): Promise<T | null> => {
           const staged = writes.get(JSON.stringify([scope, key]));
           return staged ? staged.value as T | null : target.get<T>(scope, key);
@@ -140,6 +142,7 @@ export async function persistGraphRecords(
             continue;
           }
           const row = bounded(incoming);
+          if (records.length === 1 && !item.edge && old && keyFor(old) !== keyFor(row)) rename = true;
           if (old && JSON.stringify(old) === JSON.stringify(row)) {
             // Still reconcile old imports whose raw row predates the indexes.
             const members = await get<GraphIndexMembership>(KV.graphMembership, membershipKey(indexScope, keyFor(row)));
@@ -202,10 +205,16 @@ export async function persistGraphRecords(
         if (next.stats.totalNodes === 0) { next.topNodes = []; next.topEdges = []; next.topDegrees = {}; }
         next.updatedAt = new Date().toISOString();
         next.dirty = false;
-        const pending = { ...before, dirty: true, pendingMutation: { writes: [...writes.values()], snapshot: next } };
-        // Absolute writes make replay idempotent even if the engine committed a
-        // write whose response was lost. The final snapshot clears the journal.
-        if (Buffer.byteLength(JSON.stringify(pending), "utf8") > 8 * 1024 * 1024) {
+        // Replay uses only the absolute writes and the final overview. For
+        // a single rename, avoid embedding the existing sample a second time.
+        const mutation = { writes: [...writes.values()], snapshot: next };
+        const pending = { ...(rename ? emptySnapshot() : before), dirty: true, pendingMutation: mutation };
+        const size = payloadByteLength(pending);
+        const limit = 8 * 1024 * 1024;
+        // A large existing overview does not spend the rename's write
+        // budget. Bound both the mutation and the complete transport frame.
+        if (size > limit && (!rename || size > SAFE_PAYLOAD_BYTES ||
+            payloadByteLength(mutation.writes) > limit || size - payloadByteLength(before) > limit)) {
           throw new Error("Graph reconciliation batch exceeds the 8 MiB state payload budget; reduce graph record size");
         }
         await target.set(KV.graphSnapshot, "current", pending);

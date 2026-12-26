@@ -711,7 +711,8 @@ async function persistExtractedGraph(
         const prior = await kv.get<string>(KV.graphNameIndex, legacyKey);
         if (prior && (!existingId || existingId === prior)) {
           const candidate = await kv.get<GraphNode>(KV.graphNodes, prior);
-          if (candidate?.type === node.type && (candidate.name === node.name || (!candidate.literalName && candidate.name === original)) &&
+          if (candidate?.type === node.type && !candidate.stale &&
+              (candidate.name === node.name || (!candidate.literalName && candidate.name === original)) &&
               candidate.sourceObservationIds?.some(id => legacy.sources.has(id))) {
             existingId = prior;
             repair = legacyKey;
@@ -722,7 +723,9 @@ async function persistExtractedGraph(
       let existing: GraphNode | null = null;
       if (existingId) {
         existing = await kv.get<GraphNode>(KV.graphNodes, existingId);
-        if (existing && (existing.type !== node.type || (!repair && existing.name !== node.name))) existing = null;
+        // A stale row can still own a legacy lookup. Do not map fresh
+        // endpoints to a row that the index excludes from live membership.
+        if (existing && (existing.stale || existing.type !== node.type || (!repair && existing.name !== node.name))) existing = null;
         if (
           existing &&
           legacyResetAt &&

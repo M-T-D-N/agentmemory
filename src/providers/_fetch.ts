@@ -1,3 +1,4 @@
+import { checkGraphResponse } from "./graph-yield.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { getEnvVar } from "../config.js";
 
@@ -144,7 +145,7 @@ export async function fetchWithTimeout(
     : deadline;
   signal.throwIfAborted();
 
-  let response = await fetch(url, { ...init, signal });
+  let response = await checkGraphResponse(await fetch(url, { ...init, signal }));
   for (let attempt = 1; attempt < MAX_ATTEMPTS; attempt++) {
     if (attempt > (RETRIES_BY_STATUS[response.status] ?? 0)) return response;
 
@@ -169,7 +170,7 @@ export async function fetchWithTimeout(
     if (Date.now() - start >= budgetMs) {
       throw new DOMException("Provider request timed out", "TimeoutError");
     }
-    response = await fetch(url, { ...init, signal });
+    response = await checkGraphResponse(await fetch(url, { ...init, signal }));
   }
   return response;
 }

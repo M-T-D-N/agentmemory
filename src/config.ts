@@ -273,26 +273,13 @@ export function embeddingOptInHint(env: Record<string, string | undefined> = get
   return `A ${withKey.join("/")} key is present, but cloud embeddings stay off until you choose them. Add EMBEDDING_PROVIDER=${withKey[0]} to ${envFileLabel()}, or EMBEDDING_PROVIDER=local for on-device embeddings.`;
 }
 
-function detectProvider(env: Record<string, string>): ProviderConfig {
+function providerSettings(env: Record<string, string>, choice: LlmChoice): ProviderConfig {
   const maxTokens = parseInt(env["MAX_TOKENS"] || "4096", 10);
-  const choice = resolveLlmChoice(env);
-  if (choice.kind === "noop") {
-    writeProviderNoticeOnce(
-      choice.hint
-        ? `[agentmemory] ${choice.warn ? "WARNING: " : ""}${choice.hint} Running zero-LLM.\n`
-        : pc.dim(
-            "[agentmemory] No LLM provider chosen, so agentmemory runs zero-LLM: no LLM compression or summaries, and no session content leaves this machine for an LLM. " +
-              "Search uses BM25 plus any embedding provider you set with EMBEDDING_PROVIDER (EMBEDDING_PROVIDER=local runs on-device). " +
-              "To turn on LLM summaries, set AGENTMEMORY_LLM_PROVIDER (anthropic, openai, gemini, openrouter or minimax) and that provider's key in ~/.agentmemory/.env.\n",
-          ),
-    );
-    return { provider: "noop", model: "noop", maxTokens };
-  }
+  if (choice.kind === "noop") return { provider: "noop", model: "noop", maxTokens };
   if (choice.kind === "provider") {
     switch (choice.name) {
       case "openai": {
         const model = env["OPENAI_MODEL"] || "gpt-5.6-luna";
-        warnIfPremiumModel(env, "OPENAI_MODEL", model);
         return { provider: "openai", model, maxTokens, baseURL: env["OPENAI_BASE_URL"] };
       }
       case "minimax":
@@ -305,32 +292,53 @@ function detectProvider(env: Record<string, string>): ProviderConfig {
           baseURL: env["ANTHROPIC_BASE_URL"],
         };
       case "gemini":
-        if (!hasRealKey(env["GEMINI_API_KEY"])) {
-          process.stderr.write(
-            "[agentmemory] GOOGLE_API_KEY detected — treating as GEMINI_API_KEY. " +
-              "Set GEMINI_API_KEY in ~/.agentmemory/.env to silence this warning.\n",
-          );
-        }
         return { provider: "gemini", model: env["GEMINI_MODEL"] || "gemini-3.7-flash", maxTokens };
       case "openrouter": {
         const model = env["OPENROUTER_MODEL"] || "anthropic/claude-sonnet-5";
-        warnIfPremiumModel(env, "OPENROUTER_MODEL", model);
         return { provider: "openrouter", model, maxTokens };
       }
     }
   }
+  return { provider: "agent-sdk", model: "claude-sonnet-5", maxTokens };
+}
 
-  writeProviderNoticeOnce(
-    "[agentmemory] WARNING: agent-sdk fallback enabled via AGENTMEMORY_ALLOW_AGENT_SDK=true. " +
-      "This spawns @anthropic-ai/claude-agent-sdk child sessions that can trigger the Stop-hook " +
-      "recursion loop. A SDK-child env marker is set to block re-entry, " +
-      "but prefer setting a real API key in ~/.agentmemory/.env instead.\n",
-  );
-  return {
-    provider: "agent-sdk",
-    model: "claude-sonnet-5",
-    maxTokens,
-  };
+function detectProvider(env: Record<string, string>): ProviderConfig {
+  const choice = resolveLlmChoice(env);
+  const config = providerSettings(env, choice);
+  if (choice.kind === "noop") {
+    if (env.AGENTMEMORY_GRAPH_PROVIDER?.trim() && env.GRAPH_EXTRACTION_ENABLED === "true") {
+      writeProviderNoticeOnce(choice.hint
+        ? `[agentmemory] ${choice.warn ? "WARNING: " : ""}${choice.hint} General LLM is disabled; graph extraction uses its dedicated provider.\n`
+        : "[agentmemory] No general LLM selected. Graph extraction uses its dedicated provider.\n");
+      return config;
+    }
+    writeProviderNoticeOnce(
+      choice.hint
+        ? `[agentmemory] ${choice.warn ? "WARNING: " : ""}${choice.hint} Running zero-LLM.\n`
+        : pc.dim(
+            "[agentmemory] No LLM provider chosen, so agentmemory runs zero-LLM: no LLM compression or summaries, and no session content leaves this machine for an LLM. " +
+              "Search uses BM25 plus any embedding provider you set with EMBEDDING_PROVIDER (EMBEDDING_PROVIDER=local runs on-device). " +
+              "To turn on LLM summaries, set AGENTMEMORY_LLM_PROVIDER (anthropic, openai, gemini, openrouter or minimax) and that provider's key in ~/.agentmemory/.env.\n",
+          ),
+    );
+    return config;
+  }
+  if (choice.kind === "agent-sdk") {
+    writeProviderNoticeOnce(
+      "[agentmemory] WARNING: agent-sdk fallback enabled via AGENTMEMORY_ALLOW_AGENT_SDK=true. " +
+        "This spawns @anthropic-ai/claude-agent-sdk child sessions that can trigger the Stop-hook " +
+        "recursion loop. A SDK-child env marker is set to block re-entry, " +
+        "but prefer setting a real API key in ~/.agentmemory/.env instead.\n",
+    );
+  } else if (choice.name === "openai" || choice.name === "openrouter") {
+    warnIfPremiumModel(env, choice.name === "openai" ? "OPENAI_MODEL" : "OPENROUTER_MODEL", config.model);
+  } else if (choice.name === "gemini" && !hasRealKey(env["GEMINI_API_KEY"])) {
+    process.stderr.write(
+      "[agentmemory] GOOGLE_API_KEY detected — treating as GEMINI_API_KEY. " +
+        "Set GEMINI_API_KEY in ~/.agentmemory/.env to silence this warning.\n",
+    );
+  }
+  return config;
 }
 
 export function loadConfig(): AgentMemoryConfig {
@@ -606,6 +614,22 @@ export function loadSnapshotConfig(): {
 
 export function isGraphExtractionEnabled(): boolean {
   return getMergedEnv()["GRAPH_EXTRACTION_ENABLED"] === "true";
+}
+
+export function isGraphYieldEnabled(): boolean {
+  return getEnvVar("AGENTMEMORY_GRAPH_YIELD") === "true";
+}
+
+export function graphProviderConfig(): ProviderConfig | undefined {
+  const env = getMergedEnv();
+  const route = env.AGENTMEMORY_GRAPH_PROVIDER?.trim();
+  if (!route || env.GRAPH_EXTRACTION_ENABLED !== "true") return;
+  const scoped = { ...env, AGENTMEMORY_LLM_PROVIDER: route };
+  const choice = resolveLlmChoice(scoped);
+  if (choice.kind === "noop") {
+    throw new Error("Invalid or unavailable AGENTMEMORY_GRAPH_PROVIDER. Check the provider and its configuration.");
+  }
+  return providerSettings(scoped, choice);
 }
 
 export function getGraphBatchSize(): number {

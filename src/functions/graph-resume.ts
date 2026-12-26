@@ -1,0 +1,268 @@
+import { generateId, KV } from "../state/schema.js";
+import type { Session } from "../types.js";
+import type { StateKV } from "../state/kv.js";
+import { getGraphGeneration, pinGraphState } from "../state/graph-generation.js";
+import { withKeyedLock } from "../state/keyed-mutex.js";
+import { logger } from "../logger.js";
+import type { GraphExtractResult } from "./graph.js";
+
+type Entry = { sessionId: string; batchSize: number; owner?: string; notBefore?: number; cooling?: true };
+type Slice = (kv: StateKV, entry: Entry, single: boolean, deadline?: number) => Promise<GraphExtractResult>;
+type Flight = {
+  key: string;
+  id?: string;
+  deadline?: number;
+  promise: Promise<GraphExtractResult>;
+  granted?: string;
+  owner?: string;
+  recheck?: boolean;
+};
+const RETRY_MS = 5000;
+const queueKey = async (kv: StateKV) => "yield:" + ((await getGraphGeneration(kv)) ?? "legacy");
+
+// Both operations run under obs:<session>. Do not take graph:yield here:
+// an active grant can itself be waiting on the observation lock.
+export async function ensureGraphOwner(kv: StateKV, session: Session) {
+  if (session.graphInstanceId) return session.graphInstanceId;
+  const value = generateId("grant");
+  await kv.update(KV.sessions, session.id, [{ type: "set", path: "graphInstanceId", value }]);
+  return value;
+}
+
+export async function graphGrantPending(kv: StateKV, session: Session) {
+  if (!session.graphInstanceId) return false;
+  const queue = await kv.get<Entry[]>(KV.graphControl, await queueKey(kv));
+  return queue?.some(entry => entry.sessionId === session.id && entry.owner === session.graphInstanceId) ?? false;
+}
+const empty = (): GraphExtractResult => ({
+  success: true,
+  nodesAdded: 0,
+  edgesAdded: 0,
+  batches: 0,
+  failedBatches: 0,
+  remaining: 0,
+  llm: false,
+});
+
+// The durable grant records intent before any provider call. Coverage records completed batches.
+export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
+  identify?: (sessionId: string) => Promise<string | null>) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let wakeAt = 0;
+  let stopped = false;
+  const flights = new Set<Flight>();
+
+  function schedule(ms: number) {
+    if (!enabled || stopped || (timer && wakeAt <= Date.now() + ms)) return;
+    clearTimeout(timer);
+    wakeAt = Date.now() + ms;
+    timer = setTimeout(() => {
+      timer = undefined;
+      void dispatch().catch(() => {
+        logger.warn("Graph resume unavailable. Retrying the stored queue.");
+        schedule(RETRY_MS);
+      });
+    }, ms);
+    timer.unref();
+  }
+
+  // A failed write leaves the durable head eligible. Keep the full rotation
+  // until it can be saved, and fence failed grants even after their time elapses.
+  const pending = new Map<string, { queue: Entry[]; blocked: Set<string> }>();
+
+  async function checkpoint(kv: StateKV, key: string, queue: Entry[], failed?: string) {
+    try {
+      if (queue.length) await kv.set(KV.graphControl, key, queue);
+      else await kv.delete(KV.graphControl, key);
+      pending.delete(key);
+    } catch (error) {
+      const blocked = pending.get(key)?.blocked ?? new Set<string>();
+      if (failed) blocked.add(failed);
+      pending.set(key, { queue: queue.slice(), blocked });
+      schedule(nextDelay(queue, blocked));
+      throw error;
+    }
+  }
+
+  async function pinQueue() {
+    const kv = await pinGraphState(state);
+    const key = await queueKey(kv);
+    return { kv, key };
+  }
+
+  async function raceDeadline<T>(work: Promise<T>, deadline?: number): Promise<T | undefined> {
+    if (deadline === undefined) return work;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const limit = new Promise<undefined>(resolve => {
+      timer = setTimeout(() => resolve(undefined), Math.max(0, deadline - Date.now()));
+    });
+    try {
+      // The race keeps a rejection handler on the read even after expiry.
+      return await Promise.race([work, limit]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function dispatch(
+    request?: Entry, initial?: (kv: StateKV, entry: Entry) => Promise<GraphExtractResult>,
+    { deadline, enqueue }: { deadline?: number; enqueue?: boolean } = {},
+  ): Promise<GraphExtractResult> {
+    const expired = () => deadline !== undefined && Date.now() >= deadline;
+    const timedOut = () => ({ ...empty(), queued: true });
+    if (expired()) return timedOut();
+    if (request && identify) {
+      const owner = await raceDeadline(identify(request.sessionId), deadline);
+      if (owner === undefined || expired()) return timedOut();
+      if (owner === null) return empty();
+      request = { ...request, owner };
+    }
+    const pinned = await raceDeadline(pinQueue(), deadline);
+    if (!pinned || expired()) return timedOut();
+    const id = request?.sessionId;
+    const concurrent = [...flights].filter(f => f.key === pinned.key);
+    const sameOwner = (f: Flight) => !id || f.owner === request?.owner;
+    const running = concurrent.find(f => f.granted && (!id || f.granted === id) && sameOwner(f));
+    if (running && request) running.recheck = true;
+    if (running && enqueue) return { ...empty(), queued: true };
+    // A pending build can time out without acquiring the lock. A session
+    // stop must not inherit that timeout and silently lose its request.
+    const active = running ?? concurrent.find(f => f.id === id && sameOwner(f) && f.deadline === undefined);
+
+    let cancelled = false;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const wait = (promise: Promise<GraphExtractResult>) => {
+      if (deadline === undefined) return promise;
+      const limit = new Promise<GraphExtractResult>(resolve => {
+        timeout = setTimeout(() => {
+          cancelled = true;
+          resolve(timedOut());
+        }, Math.max(0, deadline - Date.now()));
+      });
+      return Promise.race([promise, limit]).finally(() => clearTimeout(timeout));
+    };
+    if (active && !enqueue) return wait(active.promise);
+
+    const flight: Flight = {
+      id, key: pinned.key, deadline, owner: request?.owner,
+      promise: wait(withKeyedLock("graph:yield", async () => {
+        if (cancelled || expired()) return timedOut();
+        // Reset publishes independently of graph:yield. Only the generation
+        // at grant time may receive this session's queued work and coverage.
+        const current = await raceDeadline(pinQueue(), deadline);
+        clearTimeout(timeout);
+        if (!current || cancelled || expired()) return timedOut();
+        const { kv, key } = current;
+        flight.key = key;
+        const matches = (f: Flight) => f !== flight && f.key === key && f.granted &&
+          (!id || f.granted === id) && sameOwner(f);
+        const shared = [...flights].find(matches);
+        if (shared) {
+          if (request) shared.recheck = true;
+          return shared.promise;
+        }
+        // Simultaneous named and timer wakes can share a completed grant,
+        // but only if it ran against this same generation.
+        const completed = concurrent.find(matches);
+        if (completed && !enqueue) return completed.promise;
+
+        const unsaved = pending.get(key);
+        if (unsaved) {
+          try { await checkpoint(kv, key, unsaved.queue); }
+          catch { /* Healthy sessions can still run against the local queue. */ }
+        }
+        const blocked = pending.get(key)?.blocked;
+        const queue = (unsaved?.queue ?? await kv.get<Entry[]>(KV.graphControl, key) ?? []).slice();
+        if (expired()) return timedOut();
+        const now = Date.now();
+        let waiting = request && queue.find(item => item.sessionId === id);
+        if (waiting && waiting.owner !== request?.owner) {
+          queue.splice(queue.indexOf(waiting), 1);
+          waiting = undefined;
+        }
+        // Observation cooldown excludes only the failed observations. A named
+        // wake can discover new ones, but must respect failed-grant backoff.
+        const refresh = waiting?.cooling && !blocked?.has(waiting.sessionId);
+        if (refresh && waiting) {
+          waiting = { sessionId: waiting.sessionId, owner: waiting.owner, batchSize: waiting.batchSize };
+          queue[queue.findIndex(item => item.sessionId === id)] = waiting;
+        }
+        const index = queue.findIndex(item => !blocked?.has(item.sessionId) && (item.notBefore ?? 0) <= now);
+        const head = queue[index];
+        if (request && (!waiting || refresh)) {
+          const admission = waiting ? queue : [...queue, request];
+          try { await checkpoint(kv, key, admission); }
+          catch { await checkpoint(kv, key, admission); }
+        }
+        if (request && (enqueue || (head && head.sessionId !== id))) {
+          schedule(enqueue && (!head || head.sessionId === id) ? 0 : 10);
+          return { ...empty(), queued: true };
+        }
+        if (!head && (!request || waiting)) {
+          if (!queue.length) return empty();
+          schedule(nextDelay(queue, blocked));
+          return { ...empty(), queued: true, retryAt: waiting?.notBefore };
+        }
+        const entry = head ?? request!;
+        if (expired()) {
+          schedule(10);
+          return timedOut();
+        }
+        flight.granted = entry.sessionId;
+        flight.owner = entry.owner;
+        let result: GraphExtractResult;
+        let threw = false;
+        try {
+          result = !head && initial ? await initial(kv, entry) : await run(kv, entry, !!head, deadline);
+        } catch (error) {
+          threw = true;
+          result = { ...empty(), success: false, failedBatches: 1,
+            error: error instanceof Error ? error.message : String(error) };
+        } finally {
+          // A stop arriving during the checkpoint must take its own turn.
+          flights.delete(flight);
+        }
+        if (head) queue.splice(index, 1);
+        const failed = !result.success || result.failedBatches > 0;
+        const stalled = result.batches === 0 && result.remaining > 0;
+        const retry = threw || flight.recheck || result.deferred || (head && (failed || result.remaining > 0 || result.retryAt));
+        if (retry) {
+          const next: Entry = { sessionId: entry.sessionId, batchSize: entry.batchSize,
+            ...(entry.owner && { owner: entry.owner }) };
+          if (failed || (stalled && !result.deferred)) next.notBefore = Date.now() + RETRY_MS;
+          else if (!flight.recheck && !result.remaining && result.retryAt) {
+            next.notBefore = result.retryAt;
+            next.cooling = true;
+            if (!result.batches) result.queued = true;
+          }
+          queue.push(next);
+        }
+        if (head || request || retry) {
+          await checkpoint(kv, key, queue, failed ? entry.sessionId : undefined);
+          if (queue.length) schedule(result.deferred ? RETRY_MS : nextDelay(queue));
+          else {
+            clearTimeout(timer);
+            timer = undefined;
+          }
+        }
+        return flight.recheck ? { ...result, queued: true, recheck: true } : result;
+      })).finally(() => flights.delete(flight)),
+    };
+    flights.add(flight);
+    return flight.promise;
+  }
+
+  function nextDelay(queue: Entry[], blocked?: Set<string>) {
+    const earliest = queue.reduce((min, row) => blocked?.has(row.sessionId) ? min : Math.min(min, row.notBefore ?? 0), Infinity);
+    return earliest === Infinity ? RETRY_MS : Math.max(10, earliest - Date.now());
+  }
+
+  schedule(RETRY_MS);
+  return {
+    dispatch,
+    stop() {
+      stopped = true;
+      clearTimeout(timer);
+    },
+  };
+}

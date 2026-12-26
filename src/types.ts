@@ -5,6 +5,8 @@ export interface Session {
   startedAt: string;
   // Retrieval uses the latest start and directory. Summary coverage follows the original pair.
   firstStartedAt?: string;
+  // Only cooperative extraction assigns this. Reusing a forgotten ID starts a new queue owner.
+  graphInstanceId?: string;
   firstCwd?: string;
   updatedAt?: string;
   endedAt?: string;
@@ -30,9 +32,9 @@ export interface Session {
 }
 
 // Keep the original path in restorable state only. Session readers need the current cwd.
-export function publicSession(session: Session): Omit<Session, "firstCwd"> {
-  if (session.firstCwd === undefined) return session;
-  const { firstCwd: _, ...visible } = session;
+export function publicSession(session: Session): Omit<Session, "firstCwd" | "graphInstanceId"> {
+  if (session.firstCwd === undefined && session.graphInstanceId === undefined) return session;
+  const { firstCwd: _, graphInstanceId: _instance, ...visible } = session;
   return visible;
 }
 

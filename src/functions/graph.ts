@@ -26,7 +26,9 @@ import {
   withCleanFields,
   type GraphPassOutcome,
 } from "./graph-extraction.js";
-import { isGraphExtractionEnabled } from "../config.js";
+import { getGraphBatchSize, isGraphExtractionEnabled, isGraphYieldEnabled } from "../config.js";
+import { foregroundDeferred, withGraphYield } from "../providers/graph-yield.js";
+import { ensureGraphOwner, graphResumeQueue } from "./graph-resume.js";
 import { recordAudit, safeAudit } from "./audit.js";
 import { logger } from "../logger.js";
 import { scrubRecord } from "./privacy.js";
@@ -755,6 +757,8 @@ export async function compactGraphProvenance(
 }
 
 interface GraphExtractOptions {
+  grant?: { sessionId: string; owner: string };
+  single?: boolean;
   batchSize?: number;
   // After this time only the first batch starts, and not even that one when the
   // caller has made progress elsewhere (`mayStopFirst`).
@@ -765,15 +769,17 @@ interface GraphExtractOptions {
 }
 
 interface GraphBatchResult {
-  nodes: number;
-  edges: number;
-  newNodes: number;
-  newEdges: number;
+  nodes: GraphNode[];
+  edges: GraphEdge[];
   outcome: GraphPassOutcome;
   llmError?: string;
 }
 
 export interface GraphExtractResult {
+  retryAt?: number;
+  queued?: boolean;
+  recheck?: boolean;
+  deferred?: boolean;
   success: boolean;
   error?: string;
   nodesAdded: number;
@@ -787,6 +793,8 @@ export interface GraphExtractResult {
 }
 
 export interface GraphBuildResult {
+  deferred?: boolean;
+  queued?: boolean;
   success: boolean;
   busy?: boolean;
   error?: string;
@@ -810,9 +818,20 @@ export interface GraphBuildResult {
 export function registerGraphFunction(
   sdk: IIIClient,
   state: StateKV,
-  provider: MemoryProvider,
-): void {
+  primary: MemoryProvider,
+): () => void {
   const kv = state;
+  const cooperative = isGraphYieldEnabled() && isGraphExtractionEnabled() && !primary.name.includes("noop");
+  const provider = cooperative ? {
+    name: primary.name,
+    compress: (system: string, prompt: string) => withGraphYield(async () => {
+      const response = await primary.compress(system, prompt);
+      if (foregroundDeferred(response)) throw response;
+      return response;
+    }),
+  } : primary;
+  const batchSize = (size?: number) => cooperative
+    ? Math.max(1, Math.min(size ?? getGraphBatchSize(), 25)) : size;
   const llmPassEnabled = () =>
     isGraphExtractionEnabled() && !provider.name.includes("noop");
 
@@ -834,7 +853,6 @@ export function registerGraphFunction(
   }
 
   async function extractBatch(
-    kv: StateKV,
     observations: CompressedObservation[],
     prompt: string | undefined,
     hardDeadline?: number,
@@ -859,6 +877,9 @@ export function registerGraphFunction(
         edges = edges.concat(parsed.edges);
         outcome = "llm";
       } catch (err) {
+        if (cooperative && foregroundDeferred(err)) {
+          return { nodes: [], edges: [], outcome: "deferred" };
+        }
         llmError = (err instanceof Error ? err.message : String(err)) || "LLM graph extraction failed";
         // An open breaker refused the call before the provider saw this batch.
         outcome = llmError === "circuit_breaker_open" ? "unavailable" : "failed";
@@ -866,14 +887,7 @@ export function registerGraphFunction(
       }
     }
 
-    const counts = { nodes: nodes.length, edges: edges.length };
-    if (counts.nodes === 0 && counts.edges === 0) return { ...counts, newNodes: 0, newEdges: 0, outcome, llmError };
-    const { newNodeCount, newEdgeCount } = await persistGraphDelta(kv, nodes, edges);
-    await recordAudit(kv, "observe", "mem::graph-extract", obsIds, {
-      nodesExtracted: counts.nodes,
-      edgesExtracted: counts.edges,
-    });
-    return { ...counts, newNodes: newNodeCount, newEdges: newEdgeCount, outcome, llmError };
+    return { nodes, edges, outcome, llmError };
   }
 
   // Each batch is stored before the next one starts, so a run that stops early
@@ -898,18 +912,45 @@ export function registerGraphFunction(
     let failedBatches = 0;
     let llmFailed: string | undefined;
     let error: string | undefined;
+    let deferred = false;
     let refused = false;
     for (const batch of batches) {
       if ((done > 0 || mayStopFirst) && deadline !== undefined && Date.now() >= deadline) break;
       try {
-        const result = await extractBatch(kv, batch.observations, batch.prompt, hardDeadline);
-        for (const key of ["nodes", "edges", "newNodes", "newEdges"] as const) total[key] += result[key];
+        const result = await extractBatch(batch.observations, batch.prompt, hardDeadline);
+        if (result.outcome === "deferred") {
+          deferred = true;
+          break;
+        }
+        const { grant } = options;
+        // A forget can finish while the provider is running. Commit the
+        // answer and its coverage only to the session that supplied it.
+        const store = async () => {
+          if (grant && (await kv.get<Session>(KV.sessions, grant.sessionId))?.graphInstanceId !== grant.owner) return false;
+          const { nodes, edges } = result;
+          if (nodes.length || edges.length) {
+            const added = await persistGraphDelta(kv, nodes, edges);
+            await recordAudit(kv, "observe", "mem::graph-extract", batch.observations.map(o => o.id), {
+              nodesExtracted: nodes.length, edgesExtracted: edges.length,
+            });
+            total.nodes += nodes.length;
+            total.edges += edges.length;
+            total.newNodes += added.newNodeCount;
+            total.newEdges += added.newEdgeCount;
+          }
+          await onStored?.(batch.observations, result.outcome);
+          return true;
+        };
+        const saved = grant ? await withKeyedLock(`obs:${grant.sessionId}`, store) : await store();
+        if (!saved) {
+          handled = observations.length;
+          break;
+        }
         if (result.llmError) {
           failedBatches++;
           llmFailed ??= result.llmError;
         }
         refused ||= result.outcome === "unavailable";
-        await onStored?.(batch.observations, result.outcome);
       } catch (err) {
         error = err instanceof Error ? err.message : String(err);
         logger.error("Graph extraction failed", { error });
@@ -917,12 +958,14 @@ export function registerGraphFunction(
       }
       done++;
       handled += batch.observations.length;
+      if (options.single) break;
     }
     if (error === undefined && llmFailed && total.nodes === 0 && total.edges === 0) error = llmFailed;
     const summary = {
       nodesAdded: total.nodes,
       edgesAdded: total.edges,
-      llm: llmEnabled && !llmFailed,
+      llm: llmEnabled && !llmFailed && !deferred,
+      ...(deferred && { deferred: true }),
       ...(llmFailed ? { llmFailed } : {}),
       batches: done,
       failedBatches,
@@ -936,38 +979,66 @@ export function registerGraphFunction(
 
   const extracting = new Set<string>();
 
-  function extractSession(sessionId: string, options: GraphExtractOptions): Promise<GraphExtractResult> {
+  async function queueOwner(sessionId: string) {
+    return withKeyedLock(`obs:${sessionId}`, async () => {
+      const session = await state.get<Session>(KV.sessions, sessionId);
+      return session ? ensureGraphOwner(state, session) : null;
+    });
+  }
+
+  function executeSession(sessionId: string, options: GraphExtractOptions, pinned?: StateKV, owner?: string): Promise<GraphExtractResult> {
     return withKeyedLock(`graph:extract:${sessionId}`, async () => {
       extracting.add(sessionId);
       try {
-        const kv = await pinGraphState(state);
-        const { known, pending, fresh } = await graphWork(kv, sessionId, llmPassEnabled());
+        const kv = pinned ?? await pinGraphState(state);
+        // Snapshot work under the same lock as forget and session start.
+        // Never hold the observation lock while calling the provider.
+        const work = () => graphWork(kv, sessionId, llmPassEnabled());
+        const input = cooperative ? await withKeyedLock(`obs:${sessionId}`, async () =>
+          owner && (await kv.get<Session>(KV.sessions, sessionId))?.graphInstanceId === owner ? work() : undefined,
+        ) : await work();
+        const { known, pending, fresh, retryAt } = input ?? { known: new Set<string>(), pending: [], fresh: 0 };
+        const backoff = options.single && retryAt ? { retryAt } : {};
         if (pending.length === 0) {
-          return { success: true, nodesAdded: 0, edgesAdded: 0, llm: llmPassEnabled(), batches: 0, failedBatches: 0, remaining: 0 };
+          return { ...backoff, success: true, nodesAdded: 0, edgesAdded: 0, llm: llmPassEnabled(), batches: 0, failedBatches: 0, remaining: 0 };
         }
-        return await extractAll(kv, pending, { ...options, fresh }, (batch, outcome) =>
+        const grant = cooperative && owner ? { sessionId, owner } : undefined;
+        const result = await extractAll(kv, pending, { ...options, fresh, grant }, (batch, outcome) =>
           markGraphCoverage(kv, sessionId, known, batch, outcome),
         );
+        return { ...result, ...backoff };
       } finally {
         extracting.delete(sessionId);
       }
     });
   }
 
+  const queue = graphResumeQueue(state, cooperative, (kv, entry, single, deadline) =>
+    executeSession(entry.sessionId, { batchSize: entry.batchSize, single, deadline }, kv, entry.owner), queueOwner);
+
+  function extractSession(sessionId: string, options: GraphExtractOptions, enqueue = false) {
+    if (!cooperative) return executeSession(sessionId, options);
+    const size = batchSize(options.batchSize)!;
+    return queue.dispatch({ sessionId, batchSize: size },
+      (pinned, entry) => executeSession(sessionId, { ...options, batchSize: size }, pinned, entry.owner),
+      { deadline: options.deadline, enqueue });
+  }
+
   sdk.registerFunction("mem::graph-extract",
-    async (data: { observations?: CompressedObservation[]; sessionId?: string }) => {
+    async (data: { observations?: CompressedObservation[]; sessionId?: string; resume?: boolean; enqueue?: boolean }) => {
+      if (cooperative && data?.resume === true) return queue.dispatch();
       if (Array.isArray(data?.observations) && data.observations.length > 0) {
-        return extractAll(await pinGraphState(state), data.observations.map(withCleanFields), {});
+        return extractAll(await pinGraphState(state), data.observations.map(withCleanFields), { batchSize: batchSize() });
       }
-      if (typeof data?.sessionId === "string" && data.sessionId) return extractSession(data.sessionId, {});
+      if (typeof data?.sessionId === "string" && data.sessionId) return extractSession(data.sessionId, {}, data.enqueue);
       return { success: false, error: "No observations provided" };
     },
   );
 
   let building = false;
   // Runs until its budget ends and then reports what is left. Sessions are
-  // visited in ID order and every call finishes a session or a batch, so a caller
-  // that passes the cursor back always reaches the end.
+  // visited in ID order. When a queued session must wait, a later build
+  // resumes before that session even if others have made progress.
   sdk.registerFunction("mem::graph-build",
     async (data?: { batchSize?: number; budgetMs?: number; cursor?: string }): Promise<GraphBuildResult> => {
       if (building) {
@@ -984,6 +1055,10 @@ export function registerGraphFunction(
         const after = data?.cursor;
         const first = after === undefined ? 0 : sessions.filter((id) => id <= after).length;
         let next = first;
+        let deferred = false;
+        let queued = false;
+        let queuedSessions = 0;
+        let firstSkippedQueued: number | undefined;
         const total = { batches: 0, nodes: 0, edges: 0, failedBatches: 0, busySessions: 0 };
         let llmFailed: string | undefined;
         let error: string | undefined;
@@ -994,26 +1069,50 @@ export function registerGraphFunction(
             total.busySessions++;
             continue;
           }
-          const result = await extractSession(sessionId, {
+          let result = await extractSession(sessionId, {
             batchSize: data?.batchSize, deadline, mayStopFirst: next > first,
           });
+          // A queued request made no progress on this sorted session. Spend
+          // this grant on the oldest runnable waiter, then revisit the cursor.
+          // A cooling session stays on the durable queue. It cannot hold up
+          // independent sessions that the build has not visited yet.
+          if (result.queued && !result.recheck && result.retryAt) {
+            firstSkippedQueued ??= next;
+            queuedSessions++;
+            continue;
+          }
+          const servingQueue = result.queued && !result.recheck;
+          if (servingQueue) result = await queue.dispatch(undefined, undefined, { deadline });
           total.batches += result.batches;
           total.nodes += result.nodesAdded;
           total.edges += result.edgesAdded;
           total.failedBatches += result.failedBatches;
           llmFailed ??= result.llmFailed;
-          // Anything but a provider failure means that the store is in trouble.
+          // A concurrent stop can request a recheck even if coverage failed.
           if (!result.success && result.error !== result.llmFailed) error = result.error;
-          if (error !== undefined || result.remaining > 0) break;
+          if (result.deferred || result.queued) {
+            deferred = !!result.deferred;
+            queued = !!result.queued;
+            break;
+          }
+          if (error !== undefined) break;
+          if (servingQueue) {
+            if (Date.now() >= deadline || result.failedBatches || !result.success) break;
+            next--;
+          } else if (result.remaining > 0) break;
         }
-        const truncated = next < sessions.length;
+        queued ||= queuedSessions > 0;
+        const truncated = next < sessions.length || queuedSessions > 0;
+        const resumeIndex = firstSkippedQueued ?? next;
         const summary = {
           sessions: sessions.length,
           ...total,
-          remainingSessions: sessions.length - next + total.busySessions,
+          remainingSessions: sessions.length - next + total.busySessions + queuedSessions,
           truncated,
-          ...(truncated && next > 0 ? { cursor: sessions[next - 1] } : {}),
-          llm: llmPassEnabled() && !llmFailed,
+          ...(truncated && resumeIndex > 0 ? { cursor: sessions[resumeIndex - 1] } : {}),
+          llm: llmPassEnabled() && !llmFailed && !deferred && !queued,
+          ...(deferred && { deferred: true }),
+          ...(queued && { queued: true }),
           ...(llmFailed ? { llmFailed } : {}),
         };
         return error === undefined ? { success: true, ...summary } : { success: false, error, ...summary };
@@ -1229,4 +1328,5 @@ export function registerGraphFunction(
       tookMs,
     };
   });
+  return queue.stop;
 }

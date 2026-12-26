@@ -3869,6 +3869,7 @@
     function clearGraphView() {
       var g = state.graph;
       g.resetSeq++;
+      g.rebuildCursor = undefined;
       g.flowHistory = [];
       g.tracePending = false;
       g.requestSeq++;
@@ -5547,18 +5548,25 @@
       var g = state.graph;
       g.rebuildResult = 'Building from stored observations…';
       renderGraphOverview();
-      var nodes = 0, edges = 0, busy = 0, llmFailed = false, cursor, result;
+      var nodes = 0, edges = 0, busy = 0, llmFailed = false, cursor = g.rebuildCursor, result;
+      var resetSeq = g.resetSeq;
       try {
         // The server works for a limited time per call and continues where it stopped.
         // Short calls keep the number of sessions left up to date.
         do {
           result = await apiPost('graph/build', Object.assign({ timeBudgetMs: 15000 }, cursor ? { cursor: cursor } : {}), { readErrorBody: true });
+          if (g.resetSeq !== resetSeq) {
+            g.rebuildResult = 'The graph was reset. Rebuild to start again.';
+            return;
+          }
           if (!result || !result.success) break;
           nodes += result.nodes || 0;
           edges += result.edges || 0;
           busy += result.busySessions || 0;
           llmFailed = llmFailed || !!result.llmFailed;
           cursor = result.cursor;
+          g.rebuildCursor = cursor;
+          if (result.deferred || result.queued) break;
           if (result.truncated) {
             g.rebuildResult = 'Building: ' + result.remainingSessions + ' of ' + result.sessions + ' sessions left…';
             renderGraphOverview();
@@ -5568,7 +5576,11 @@
           g.rebuildResult = 'Another build is running on the server. Start this one again when it has finished.';
         } else if (!result || !result.success) {
           g.rebuildResult = 'The build stopped early. Check the server log, then start it again to continue.';
+        } else if (result.deferred || result.queued) {
+          g.rebuildResult = 'Graph build paused. ' + result.remainingSessions +
+            ' sessions left. Waiting for the provider or retry window. Rebuild to continue.';
         } else {
+          g.rebuildCursor = undefined;
           g.rebuildResult = 'Built from ' + (result.sessions || 0) + ' sessions: ' + nodes + ' nodes and ' + edges + ' relations extracted.' +
             (busy ? ' ' + busy + ' sessions were already being extracted. Build again later to check them.' : '') +
             (llmFailed ? ' Some LLM calls failed, so those observations have file and concept links only. Check the server log.' : '');

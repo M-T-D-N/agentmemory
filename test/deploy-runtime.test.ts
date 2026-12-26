@@ -29,6 +29,8 @@ describe("deployment entrypoint", () => {
         PATH: process.env.PATH, AGENTMEMORY_DATA_DIR: root,
         AGENTMEMORY_STATE_SAVE_INTERVAL_MS: interval,
         AGENTMEMORY_EVIDENCE_TOKENIZER_DIR: tokenizer,
+        ...(tokenizer ? { AGENTMEMORY_GRAPH_PROVIDER: "openai", AGENTMEMORY_GRAPH_YIELD: "false" }
+          : { AGENTMEMORY_GRAPH_YIELD: "" }),
         REST_ALLOWED_ORIGINS: "https://viewer.example,https://other.example",
         AGENTMEMORY_STATE_BACKEND: backend, AGENTMEMORY_REDIS_URL: "redis://127.0.0.1:6379/2",
       } });
@@ -43,6 +45,13 @@ describe("deployment entrypoint", () => {
       const worker = compose.containers.agentmemory.environment;
       if (tokenizer) expect(worker.AGENTMEMORY_EVIDENCE_TOKENIZER_DIR).toBe("${AGENTMEMORY_EVIDENCE_TOKENIZER_DIR:-}");
       else expect(worker).not.toHaveProperty("AGENTMEMORY_EVIDENCE_TOKENIZER_DIR");
+      if (tokenizer) {
+        expect(worker.AGENTMEMORY_GRAPH_PROVIDER).toBe("${AGENTMEMORY_GRAPH_PROVIDER:-}");
+        expect(worker.AGENTMEMORY_GRAPH_YIELD).toBe("${AGENTMEMORY_GRAPH_YIELD:-}");
+      } else {
+        expect(worker).not.toHaveProperty("AGENTMEMORY_GRAPH_PROVIDER");
+        expect(worker).not.toHaveProperty("AGENTMEMORY_GRAPH_YIELD");
+      }
     }
   });
 

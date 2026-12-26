@@ -146,6 +146,28 @@ function storeForObservedSession(sessionId: string): Store {
 }
 
 describe("mem::evict stale sessions", () => {
+  it.each(["first grant", "new instance", "new activity"])("checks stale recovery after %s", async change => {
+    const id = "ses_recovery";
+    const kv = mockKV(storeForObservedSession(id));
+    const { sdk } = mockSdk();
+    const original = await kv.get<Session>(KV.sessions, id);
+    const old = { ...original!, ...(change === "new instance" && { graphInstanceId: "old" }) };
+    await kv.set(KV.sessions, id, old);
+    registerEvictFunction(sdk as never, kv as never);
+    sdk.registerFunction("event::session::stopped", async () => {
+      await kv.set(KV.sessions, id, {
+        ...old, graphInstanceId: "new", ...(change === "new activity" && { startedAt: new Date().toISOString() }),
+      });
+      await kv.set(KV.summaries, id, { sessionId: id, summary: "recovered" });
+      return { success: true };
+    });
+    sdk.registerFunction("mem::consolidate-pipeline", () => ({ success: true }));
+    sdk.registerFunction("mem::auto-crystallize", () => ({ success: true }));
+    const removed = change === "first grant";
+    expect(await sdk.trigger({ function_id: "mem::evict", payload: {} })).toMatchObject({ staleSessions: removed ? 1 : 0 });
+    expect((await kv.get(KV.sessions, id)) == null).toBe(removed);
+  });
+
   it("runs session recovery before deleting a stale observed session", async () => {
     const sessionId = "ses_stale";
     const store = storeForObservedSession(sessionId);
@@ -216,7 +238,7 @@ describe("mem::evict stale sessions", () => {
     ["an event of its agent", "agentTitleAt", { type: "other", title: "session_updated", facts: [], source: { hookType: "session_updated" as never, originalBytes: 1, truncated: false, payload: { title: "Login redirect" } } }],
   ] as const)("deletes a stale session that its own stop event first names after %s", async (_, field, over) => {
     const sessionId = "ses_unnamed";
-    const kv = mockKV(storeForObservations(sessionId, [{ ...makeObservation(sessionId), ...over }]));
+    const kv = mockKV(storeForObservations(sessionId, [{ ...makeObservation(sessionId), ...over, facts: [...over.facts] }]));
     const update = vi.spyOn(kv, "update");
     const { sdk } = mockSdk();
     registerEvictFunction(sdk as never, kv as never);

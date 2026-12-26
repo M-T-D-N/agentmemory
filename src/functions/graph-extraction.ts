@@ -121,7 +121,7 @@ function textFingerprint(observation: CompressedObservation): string {
     .slice(0, 12);
 }
 
-export type GraphPassOutcome = "llm" | "heuristic" | "failed" | "unavailable";
+export type GraphPassOutcome = "llm" | "heuristic" | "failed" | "unavailable" | "deferred";
 
 /**
  * The session's titled observations, and those that still need graph extraction. The
@@ -132,7 +132,7 @@ export async function graphWork(
   kv: StateKV,
   sessionId: string,
   llmEnabled: boolean,
-): Promise<{ known: Set<string>; pending: CompressedObservation[]; fresh: number }> {
+): Promise<{ known: Set<string>; pending: CompressedObservation[]; fresh: number; retryAt?: number }> {
   const rows = await kv.list<CompressedObservation>(KV.observations(sessionId));
   const titled = rows
     .filter((row) => row && typeof row.title === "string" && row.title.length > 0)
@@ -140,16 +140,21 @@ export async function graphWork(
   const known = new Set(titled.map((row) => row.id));
   if (titled.length === 0) return { known, pending: [], fresh: 0 };
   const covered = (await kv.get<GraphCoverage>(KV.graphCoverage, sessionId))?.observations ?? {};
+  let retryAt: number | undefined;
   const pending = titled.filter((row) => {
     const entry = covered[row.id];
     if (!entry || entry.text !== textFingerprint(row)) return true;
-    return llmEnabled && !entry.llm && ((entry.failures ?? 0) < GRAPH_MAX_LLM_FAILURES ||
-      Date.now() - Date.parse(entry.failedAt ?? "") >= GRAPH_LLM_RETRY_MS);
+    if (!llmEnabled || entry.llm) return false;
+    if ((entry.failures ?? 0) < GRAPH_MAX_LLM_FAILURES) return true;
+    const eligible = Date.parse(entry.failedAt ?? "") + GRAPH_LLM_RETRY_MS;
+    if (Date.now() >= eligible) return true;
+    if (Number.isFinite(eligible)) retryAt = Math.min(retryAt ?? Infinity, eligible);
+    return false;
   });
   const fresh: CompressedObservation[] = [];
   const tried: CompressedObservation[] = [];
   for (const row of pending) (covered[row.id]?.text === textFingerprint(row) ? tried : fresh).push(row);
-  return { known, pending: [...fresh, ...tried], fresh: fresh.length };
+  return { known, pending: [...fresh, ...tried], fresh: fresh.length, ...(retryAt && { retryAt }) };
 }
 
 /** Records a stored batch. The caller holds the session's extraction lock. */
@@ -160,6 +165,7 @@ export async function markGraphCoverage(
   batch: CompressedObservation[],
   outcome: GraphPassOutcome,
 ): Promise<void> {
+  if (outcome === "deferred") return;
   const saved = await kv.get<GraphCoverage>(KV.graphCoverage, sessionId);
   // Evicted and forgotten observations leave the record with the next write.
   const observations = Object.fromEntries(

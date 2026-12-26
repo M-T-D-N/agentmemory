@@ -1,0 +1,1103 @@
+import { graphResumeQueue } from "../src/functions/graph-resume.js";
+import { llmCallerDeadline } from "../src/providers/_fetch.js";
+import { pinGraphState } from "../src/state/graph-generation.js";
+import { foregroundDeferred } from "../src/providers/graph-yield.js";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { createGraphIndexState } from "./helpers/graph-index-state.js";
+import { KV } from "../src/state/schema.js";
+import { initializeGraphIndex } from "../src/state/graph-retrieval-index.js";
+import { registerGraphFunction } from "../src/functions/graph.js";
+import { registerEvictFunction } from "../src/functions/evict.js";
+import { registerEventTriggers } from "../src/triggers/events.js";
+import { graphWork, GRAPH_LLM_RETRY_MS } from "../src/functions/graph-extraction.js";
+import * as providers from "../src/providers/index.js";
+import { ResilientProvider } from "../src/providers/resilient.js";
+import { FallbackChainProvider } from "../src/providers/fallback-chain.js";
+import type { MemoryProvider, GraphCoverage } from "../src/types.js";
+
+const answer = "<entities></entities>";
+const deferred = { code: "foreground_deferred" };
+const provider = (compress = vi.fn().mockResolvedValue(answer)) => ({
+  name: "test",
+  compress,
+  summarize: vi.fn(),
+});
+const stops: Array<() => void> = [];
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  vi.stubEnv("GRAPH_EXTRACTION_ENABLED", "true");
+  vi.stubEnv("GRAPH_EXTRACTION_BATCH_SIZE", "1");
+  vi.stubEnv("AGENTMEMORY_GRAPH_YIELD", "true");
+});
+afterEach(() => {
+  stops.splice(0).forEach((fn) => fn());
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
+async function setup(model: MemoryProvider, store?: ReturnType<typeof createGraphIndexState>) {
+  const state = store ?? createGraphIndexState();
+  const { kv } = state;
+  if (!store) await initializeGraphIndex(kv, { status: "ready" });
+  const handlers = new Map<string, (x: any) => Promise<any>>();
+  const sdk = {
+    registerFunction: (id: string, fn: any) => handlers.set(id, fn),
+    registerTrigger: () => {},
+    trigger: async ({ function_id: id, payload }: any) => handlers.get(id)?.(payload),
+  };
+  const stop: unknown = registerGraphFunction(sdk as never, kv, model);
+  if (typeof stop === "function") stops.push(stop as () => void);
+  const add = async (sid: string, ...ids: string[]) => {
+    if (!await kv.get(KV.sessions, sid)) await kv.set(KV.sessions, sid, { id: sid, project: "p" });
+    for (const id of ids)
+      await kv.set(KV.observations(sid), id, {
+        id,
+        sessionId: sid,
+        title: "record" + id,
+        type: "note",
+        timestamp: new Date().toISOString(),
+        narrative: "text",
+        facts: [],
+        files: [],
+        concepts: [],
+        importance: 3,
+      });
+  };
+  const call = (data: object) => handlers.get("mem::graph-extract")!(data);
+  const run = (sessionId: string) => call({ sessionId });
+  const resume = () => call({ resume: true });
+  const coverage = (id: string) => kv.get<GraphCoverage>(KV.graphCoverage, id);
+  const grant = async (sid: string) => {
+    const owner = `fixture-${sid}`;
+    await kv.update(KV.sessions, sid, [{ type: "set", path: "graphInstanceId", value: owner }]);
+    return { ...waiting(sid), owner };
+  };
+  return { state, kv, add, run, resume, coverage, handlers, sdk, grant };
+}
+const select = (base: MemoryProvider, factory: any) =>
+  "createGraphProvider" in providers ? (providers.createGraphProvider as any)(base, factory) : base;
+
+it("PR6-FIX-2 reports the missing general key even with a dedicated graph provider", async () => {
+  vi.resetModules();
+  vi.stubEnv("AGENTMEMORY_LLM_PROVIDER", "openai");
+  vi.stubEnv("OPENAI_API_KEY", "");
+  vi.stubEnv("AGENTMEMORY_GRAPH_PROVIDER", "anthropic");
+  vi.stubEnv("ANTHROPIC_API_KEY", "local-fixture-test-only-123456789");
+  const { graphProviderConfig, loadConfig } = await import("../src/config.js");
+  const notice = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+  try {
+    expect(graphProviderConfig()?.provider).toBe("anthropic");
+    loadConfig();
+    const message = notice.mock.calls.map(([text]) => text).join("");
+    expect(message).toContain("OPENAI_API_KEY");
+    expect(message).toContain("dedicated provider");
+    expect(message).not.toMatch(/No general LLM selected|Running zero-LLM/);
+  } finally {
+    notice.mockRestore();
+  }
+});
+
+function gate() {
+  let release!: () => void;
+  const ready = new Promise<void>(resolve => { release = resolve; });
+  return { ready, release };
+}
+
+it.each(["reset", "new observation"])("PR6-FIX-3 extracts a second stop after %s during a grant", async change => {
+  const entered = gate(), finish = gate();
+  const fn = vi.fn().mockImplementationOnce(async () => {
+    entered.release();
+    await finish.ready;
+    return answer;
+  }).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("s", "a");
+  const first = f.run("s");
+  await entered.ready;
+  if (change === "reset") await f.handlers.get("mem::graph-reset")!({});
+  else await f.add("s", "b");
+  const second = f.run("s");
+  await vi.advanceTimersByTimeAsync(0);
+  finish.release();
+  await Promise.all([first, second]);
+  await vi.advanceTimersByTimeAsync(10);
+  expect(fn).toHaveBeenCalledTimes(2);
+  expect((await f.coverage("s"))?.observations[change === "reset" ? "a" : "b"]?.llm).toBe(true);
+});
+
+const waiting = (sessionId: string) => ({ sessionId, batchSize: 1 });
+const completed = { success: true, nodesAdded: 0, edgesAdded: 0, llm: true, batches: 1, failedBatches: 0, remaining: 0 };
+const queueKey = "yield:legacy";
+
+it("PR6-R3-1 pins a waiting stop to the active generation when its grant starts", async () => {
+  const entered = gate(), finish = gate();
+  const fn = vi.fn().mockImplementationOnce(async () => {
+    entered.release();
+    await finish.ready;
+    return answer;
+  }).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  const retired = await pinGraphState(f.kv);
+  await f.add("a", "one");
+  await f.add("b", "two");
+  const first = f.run("a");
+  await entered.ready;
+  const second = f.run("b");
+  await vi.advanceTimersByTimeAsync(0);
+  try {
+    expect(fn).toHaveBeenCalledOnce();
+    await f.handlers.get("mem::graph-reset")!({});
+  } finally {
+    finish.release();
+  }
+  await Promise.all([first, second]);
+  expect((await f.coverage("b"))?.observations.two?.llm).toBe(true);
+  expect(await retired.get(KV.graphCoverage, "b")).toBeNull();
+});
+
+it.each([1, 2])("PR6-R3-2 times out generation read %i and ignores its late rejection", async stalledRead => {
+  const { kv, intercept } = createGraphIndexState();
+  const finish = gate();
+  let reads = 0;
+  intercept(async (op, p) => {
+    if (op === "state::get" && p.scope === KV.graphControl && p.key === "generation" && ++reads === stalledRead) {
+      await finish.ready;
+      throw Error("late generation read");
+    }
+  });
+  const run = vi.fn().mockResolvedValue(completed);
+  const q = graphResumeQueue(kv, true, run);
+  stops.push(q.stop);
+  let settled = false;
+  const attempt = q.dispatch(waiting("s"), undefined, { deadline: Date.now() + 50 })
+    .then(result => { settled = true; return result; }, () => undefined);
+  await vi.advanceTimersByTimeAsync(51);
+  const onTime = settled;
+  finish.release();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(onTime).toBe(true);
+  expect(await attempt).toMatchObject({ queued: true });
+  expect(run).not.toHaveBeenCalled();
+  await q.dispatch(waiting("s"));
+  expect(run).toHaveBeenCalledOnce();
+});
+
+it("PR6-R3-3 reports a recheck to the joining stop and the build without draining it inline", async () => {
+  const entered = gate(), finish = gate();
+  const fn = vi.fn().mockImplementationOnce(async () => {
+    entered.release();
+    await finish.ready;
+    return answer;
+  }).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("s", "first");
+  const build = f.handlers.get("mem::graph-build")!({});
+  await entered.ready;
+  await f.add("s", "second");
+  const stop = f.run("s");
+  await vi.advanceTimersByTimeAsync(0);
+  finish.release();
+  const [result, joined] = await Promise.all([build, stop]);
+  expect.soft(joined.queued).toBe(true);
+  expect(result).toMatchObject({ batches: 1, queued: true, truncated: true, remainingSessions: 1, llm: false });
+  expect(result.cursor).toBeUndefined();
+  expect(fn).toHaveBeenCalledOnce();
+  await vi.advanceTimersByTimeAsync(10);
+  expect((await f.coverage("s"))?.observations.second?.llm).toBe(true);
+});
+
+it.each(["initial", "queued"])("PR6-FIX-4 rotates a read failure (%s) behind healthy work", async kind => {
+  const { kv } = createGraphIndexState();
+  const run = vi.fn(async (_state, entry) => {
+    if (entry.sessionId === "a") throw Error("unavailable coverage");
+    return completed;
+  });
+  const q = graphResumeQueue(kv, true, run);
+  stops.push(q.stop);
+  if (kind === "queued") {
+    await kv.set(KV.graphControl, queueKey, [waiting("a"), waiting("b")]);
+    await q.dispatch().catch(() => undefined);
+  } else {
+    await q.dispatch(waiting("a"), async () => { throw Error("unavailable coverage"); }).catch(() => undefined);
+  }
+  const queue = await kv.get(KV.graphControl, queueKey);
+  const delayed = { ...waiting("a"), notBefore: Date.now() + 5000 };
+  expect(queue).toEqual(kind === "queued" ? [waiting("b"), delayed] : [delayed]);
+  await q.dispatch(waiting("b"));
+  expect(run.mock.calls.at(-1)?.[1].sessionId).toBe("b");
+});
+
+it("PR6-FIX-5 retains the failed cooldown and retries the checkpoint before another grant", async () => {
+  const { kv, intercept } = createGraphIndexState();
+  await kv.set(KV.graphControl, queueKey, [waiting("a"), waiting("b")]);
+  let offline = true;
+  const events: string[] = [];
+  intercept(async (fn, p) => {
+    if (fn === "state::set" && p.key === queueKey) {
+      if (offline) throw Error("checkpoint unavailable");
+      events.push("saved");
+    }
+  });
+  const run = vi.fn(async (_state, entry) => {
+    events.push(entry.sessionId);
+    return entry.sessionId === "a" ? { ...completed, success: false, failedBatches: 1 } : completed;
+  });
+  const q = graphResumeQueue(kv, true, run);
+  stops.push(q.stop);
+  const wake = () => q.dispatch().catch(() => undefined);
+  await wake();
+  await wake();
+  expect(events).toEqual(["a", "b"]);
+  await q.dispatch(waiting("a")).catch(() => undefined);
+  vi.setSystemTime(Date.now() + 5001);
+  await wake();
+  expect(events).toEqual(["a", "b"]);
+  offline = false;
+  await wake();
+  expect(events.slice(2, 4)).toEqual(["saved", "a"]);
+});
+
+it.each(["same", "different"])("PR6-FIX-6 forwards the build deadline to the queued head (%s session)", async order => {
+  const deadlines: Array<number | undefined> = [];
+  const f = await setup(provider(vi.fn(async () => {
+    deadlines.push(llmCallerDeadline());
+    return answer;
+  })));
+  if (order === "different") await f.add("a", "first");
+  await f.add("s", "one", "two");
+  await f.kv.set(KV.graphControl, queueKey, [await f.grant("s")]);
+  const checkpoints: unknown[] = [];
+  f.state.intercept(async (fn, p) => {
+    if (fn === "state::set" && p.key === queueKey) checkpoints.push(p.value);
+  });
+  const now = Date.now();
+  await f.handlers.get("mem::graph-build")!({ budgetMs: 50 });
+  expect(deadlines[0]).toBe(now + 50 + 60_000);
+  expect(checkpoints.length).toBeGreaterThan(0);
+  expect(JSON.stringify(checkpoints)).not.toContain("deadline");
+});
+
+it("PR6-FIX-6 stops a hung queued batch at the build deadline plus one batch of grace", async () => {
+  const finish = gate();
+  const f = await setup(provider(vi.fn(async () => { await finish.ready; return answer; })));
+  await f.add("s", "one");
+  await f.kv.set(KV.graphControl, queueKey, [await f.grant("s")]);
+  let settled = false;
+  const build = f.handlers.get("mem::graph-build")!({ budgetMs: 50 }).then(result => {
+    settled = true;
+    return result;
+  });
+  await vi.advanceTimersByTimeAsync(60_051);
+  const onTime = settled;
+  finish.release();
+  const result = await build;
+  expect(onTime).toBe(true);
+  expect(result.failedBatches).toBe(1);
+});
+
+it("PR6-FIX-6 expires a build waiting for the yield lock without a late callback", async () => {
+  const entered = gate(), finish = gate();
+  const fn = vi.fn().mockImplementationOnce(async () => {
+    entered.release();
+    await finish.ready;
+    return answer;
+  }).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("z", "active");
+  await f.add("a", "waiting");
+  const active = f.run("z");
+  await entered.ready;
+  let settled = false;
+  const build = f.handlers.get("mem::graph-build")!({ budgetMs: 50 }).then(result => {
+    settled = true;
+    return result;
+  });
+  await vi.advanceTimersByTimeAsync(51);
+  const onTime = settled;
+  finish.release();
+  const [result] = await Promise.all([build, active]);
+  await vi.advanceTimersByTimeAsync(20);
+  expect(onTime).toBe(true);
+  expect(result).toMatchObject({ truncated: true, queued: true });
+  expect(result.cursor).toBeUndefined();
+  expect(fn).toHaveBeenCalledOnce();
+});
+
+it("PR6-FIX-7 reports cooling sessions and resumes before the first skipped session", async () => {
+  const f = await setup(provider());
+  await f.add("a", "first");
+  await f.add("b", "cooling");
+  await f.add("c", "healthy");
+  await f.kv.set(KV.graphControl, queueKey, [{ ...await f.grant("b"), notBefore: Date.now() + 5000 }]);
+  const build = f.handlers.get("mem::graph-build")!;
+  const result = await build({});
+  expect((await f.coverage("c"))?.observations.healthy?.llm).toBe(true);
+  expect(result).toMatchObject({ queued: true, truncated: true, remainingSessions: 1, llm: false, cursor: "a" });
+  vi.setSystemTime(Date.now() + 5000);
+  expect(await build({ cursor: result.cursor })).toMatchObject({ truncated: false, remainingSessions: 0 });
+  expect((await f.coverage("b"))?.observations.cooling?.llm).toBe(true);
+});
+
+it("isolates the explicit graph provider from the general model", async () => {
+  vi.stubEnv("AGENTMEMORY_GRAPH_PROVIDER", "openai");
+  vi.stubEnv("OPENAI_API_KEY", "local-fixture-test-only-123456789");
+  const base = provider(),
+    graph = provider(),
+    factory = vi.fn(() => graph);
+  const f = await setup(select(base, factory));
+  await f.add("s", "a");
+  await f.run("s");
+  expect(graph.compress).toHaveBeenCalledOnce();
+  expect(factory).toHaveBeenCalledWith(expect.objectContaining({ provider: "openai" }));
+  expect(base.compress).not.toHaveBeenCalled();
+  expect(base.summarize).not.toHaveBeenCalled();
+  expect(graph.summarize).not.toHaveBeenCalled();
+});
+it("fails closed for invalid routes and initialization failures", () => {
+  const base = provider(),
+    factory = vi.fn(() => {
+      throw Error("cannot initialize");
+    });
+  vi.stubEnv("AGENTMEMORY_GRAPH_PROVIDER", "invalid");
+  expect(() => select(base, factory)).toThrow(/GRAPH_PROVIDER/);
+  expect(factory).not.toHaveBeenCalled();
+  vi.stubEnv("AGENTMEMORY_GRAPH_PROVIDER", "openai");
+  vi.stubEnv("OPENAI_API_KEY", "local-fixture-test-only-123456789");
+  expect(() => select(base, factory)).toThrow(/cannot initialize/);
+  expect(base.compress).not.toHaveBeenCalled();
+});
+it("retains the default route and ordinary errors when disabled", async () => {
+  vi.stubEnv("AGENTMEMORY_GRAPH_PROVIDER", "");
+  vi.stubEnv("AGENTMEMORY_GRAPH_YIELD", "false");
+  const base = provider(vi.fn().mockRejectedValue(deferred));
+  expect(select(base, vi.fn())).toBe(base);
+  const f = await setup(base);
+  await f.add("s", "a");
+  expect((await f.run("s")).failedBatches).toBe(1);
+  expect((await f.coverage("s"))?.observations.a?.failures).toBe(1);
+});
+it.each(["throw", "result"])("does not commit or charge a deferred request (%s)", async (mode) => {
+  const fn = vi.fn();
+  if (mode === "throw") fn.mockRejectedValue(deferred);
+  else fn.mockResolvedValue(deferred);
+  const f = await setup(provider(fn));
+  await f.add("s", "a");
+  expect(await f.run("s")).toMatchObject({
+    deferred: true,
+    failedBatches: 0,
+    batches: 0,
+    remaining: 1,
+    llm: false,
+  });
+  expect(await f.coverage("s")).toBeNull();
+});
+it("preserves prior failures and timestamps exactly", async () => {
+  const fn = vi.fn().mockRejectedValueOnce(Error("network")).mockRejectedValue(deferred);
+  const f = await setup(provider(fn));
+  await f.add("s", "a");
+  await f.run("s");
+  const prior = structuredClone(await f.coverage("s"));
+  vi.setSystemTime(Date.now() + 500);
+  const second = await f.run("s");
+  expect(second.failedBatches).toBe(0);
+  expect(second.llmFailed).toBeUndefined();
+  expect(await f.coverage("s")).toEqual(prior);
+});
+it("commits the first batch once and resumes the next after worker restart", async () => {
+  const fn = vi.fn().mockResolvedValueOnce(answer).mockRejectedValueOnce(deferred).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("s", "a", "b");
+  expect(await f.run("s")).toMatchObject({ batches: 1, deferred: true, remaining: 1, failedBatches: 0 });
+  expect(Object.keys((await f.coverage("s"))!.observations)).toEqual(["a"]);
+  stops.pop()?.();
+  const next = await setup(provider(fn), f.state);
+  await vi.advanceTimersByTimeAsync(5100);
+  expect((await next.coverage("s"))?.observations.b?.llm).toBe(true);
+  expect(fn.mock.calls.filter(([, v]) => v.includes("recorda"))).toHaveLength(1);
+  expect(fn.mock.calls.filter(([, v]) => v.includes("recordb"))).toHaveLength(2);
+});
+it("resumes in arrival order, one batch per grant, coalescing simultaneous wakes", async () => {
+  const fn = vi.fn().mockRejectedValueOnce(deferred).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  for (const s of ["z", "a", "m"]) {
+    await f.add(s, s + "1", s + "2");
+    await f.run(s);
+    vi.setSystemTime(Date.now() + 100);
+  }
+  expect(fn).toHaveBeenCalledTimes(1);
+  await Promise.all([f.resume(), f.resume(), f.resume()]);
+  expect(fn).toHaveBeenCalledTimes(2);
+  for (let i = 0; i < 5; i++) await f.resume();
+  expect(fn.mock.calls.slice(1).map(([, v]) => v.match(/record([zam]\d)/)?.[1])).toEqual([
+    "z1",
+    "a1",
+    "m1",
+    "z2",
+    "a2",
+    "m2",
+  ]);
+  await f.resume();
+  expect(fn).toHaveBeenCalledTimes(7);
+});
+it("keeps a deferred build cursor before the interrupted session", async () => {
+  const f = await setup(provider(vi.fn().mockRejectedValue(deferred)));
+  await f.add("z", "one");
+  const result = await f.handlers.get("mem::graph-build")!({});
+  expect(result).toMatchObject({ deferred: true, failedBatches: 0, truncated: true, remainingSessions: 1 });
+  expect(result.cursor).toBeUndefined();
+});
+it.each(["transport", "xml", "unknown"])("backs off real %s errors for an hour", async (kind) => {
+  const fn = vi.fn();
+  if (kind === "xml") fn.mockResolvedValue("refusal");
+  else fn.mockRejectedValue(kind === "transport" ? Error("foreground_deferred") : { code: "other" });
+  const f = await setup(provider(fn));
+  await f.add("s", "a");
+  for (let n = 1; n <= 3; n++) {
+    expect((await f.run("s")).failedBatches).toBe(1);
+    expect((await f.coverage("s"))?.observations.a?.failures).toBe(n);
+  }
+  vi.setSystemTime(Date.now() + GRAPH_LLM_RETRY_MS - 1);
+  expect((await graphWork(f.kv, "s", true)).pending).toHaveLength(0);
+  vi.setSystemTime(Date.now() + 1);
+  expect((await graphWork(f.kv, "s", true)).pending).toHaveLength(1);
+});
+it("does not fall through a chain or charge its circuit breaker on yield", async () => {
+  const first = provider(vi.fn().mockRejectedValue(deferred)),
+    second = provider();
+  const model = new ResilientProvider(new FallbackChainProvider([first, second]));
+  const f = await setup(model);
+  await f.add("s", "a");
+  await f.run("s");
+  for (let i = 0; i < 6; i++) await f.resume();
+  expect(second.compress).not.toHaveBeenCalled();
+  expect(first.compress).toHaveBeenCalledTimes(7);
+  expect(await f.coverage("s")).toBeNull();
+});
+it("recognizes a structured HTTP refusal before retrying the transport", async () => {
+  vi.stubEnv("OPENAI_API_KEY", "local-fixture-test-only-123456789");
+  const transport = vi.fn(async () => Response.json({ error: deferred }, { status: 409 }));
+  vi.stubGlobal("fetch", transport);
+  const f = await setup(providers.createProvider({ provider: "openai", model: "fake", maxTokens: 100 }));
+  await f.add("s", "a");
+  expect((await f.run("s")).deferred).toBe(true);
+  expect(transport).toHaveBeenCalledOnce();
+});
+async function recoveryFixture() {
+  const compress = vi.fn().mockRejectedValueOnce(deferred).mockResolvedValue(answer);
+  const f = await setup(provider(compress));
+  const id = "stale";
+  await f.kv.set(KV.sessions, id, { id, project: "p", startedAt: "2020-01-01T00:00:00Z" });
+  await f.add(id, "a", "b");
+  registerEventTriggers(f.sdk as never, f.kv);
+  registerEvictFunction(f.sdk as never, f.kv);
+  const summarize = vi.fn(async () => {
+    await f.kv.set(KV.summaries, id, { sessionId: id, summary: "kept" });
+    return { success: true };
+  });
+  f.handlers.set("mem::summarize", summarize);
+  const evict = () => f.handlers.get("mem::evict")!({});
+  const live = () => f.kv.get(KV.sessions, id);
+  return { ...f, id, evict, live, summarize, compress };
+}
+
+it("holds stale recovery through deferral, restart and every queued graph batch", async () => {
+  const f = await recoveryFixture();
+  expect(await f.evict()).toMatchObject({ staleSessions: 0 });
+  expect(await f.live()).not.toBeNull();
+  expect(await f.kv.get(KV.summaries, f.id)).toMatchObject({ summary: "kept" });
+  await f.resume();
+  expect(await f.evict()).toMatchObject({ staleSessions: 0 });
+  stops.pop()!();
+  const restarted = await setup(provider(f.compress), f.state);
+  registerEvictFunction(restarted.sdk as never, f.kv);
+  const evict = () => restarted.handlers.get("mem::evict")!({});
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(await evict()).toMatchObject({ staleSessions: 0 });
+  await restarted.resume();
+  expect((await restarted.coverage(f.id))?.observations).toMatchObject({ a: { llm: true }, b: { llm: true } });
+  expect(await evict()).toMatchObject({ staleSessions: 1 });
+  expect(await f.live()).toBeNull();
+  expect(f.summarize).toHaveBeenCalledOnce();
+});
+
+it.each(["new observation", "new session", "activity"])("rechecks stale recovery after %s while waiting for graph work", async change => {
+  const f = await recoveryFixture();
+  expect(await f.evict()).toMatchObject({ staleSessions: 0 });
+  if (change === "new observation") await f.add(f.id, "c");
+  else await f.kv.update(KV.sessions, f.id, [
+    { type: "set", path: change === "new session" ? "graphInstanceId" : "updatedAt", value: "new" },
+  ]);
+  for (let i = 0; i < 5; i++) await f.resume();
+  expect(await f.evict()).toMatchObject({ staleSessions: 0 });
+  expect(await f.live()).not.toBeNull();
+});
+
+it("retries failed admission after a summary without losing the recovered graph inputs", async () => {
+  const f = await recoveryFixture();
+  const admit = f.handlers.get("mem::graph-extract")!;
+  f.handlers.set("mem::graph-extract", async () => { throw Error("admission failed"); });
+  expect(await f.evict()).toMatchObject({ staleSessions: 0 });
+  f.handlers.set("mem::graph-extract", admit);
+  expect(await f.evict()).toMatchObject({ staleSessions: 0 });
+  expect(await f.kv.get(KV.graphControl, "yield:legacy")).toMatchObject([{ sessionId: f.id }]);
+  for (let i = 0; i < 4; i++) await f.resume();
+  expect(await f.evict()).toMatchObject({ staleSessions: 1 });
+  expect(await f.live()).toBeNull();
+});
+
+it.each(["low", "cap"])("R7 keeps recovery inputs after failed admission under %s pressure", async reason => {
+  const f = await recoveryFixture();
+  if (reason === "cap") await f.kv.set(KV.config, "eviction", { maxObservationsPerProject: 1 });
+  else await f.kv.update(KV.observations(f.id), "a", [
+    { type: "set", path: "importance", value: 1 },
+    { type: "set", path: "timestamp", value: "2020-01-01T00:00:00Z" },
+  ]);
+  const admit = f.handlers.get("mem::graph-extract")!;
+  f.handlers.set("mem::graph-extract", async () => { throw Error("no queue"); });
+  expect(await f.evict()).toMatchObject({ staleSessions: 0, capEvictions: 0, lowImportanceObs: 0 });
+  expect(await f.kv.list(KV.observations(f.id))).toHaveLength(2);
+  expect(await f.kv.get(KV.summaries, f.id)).not.toBeNull();
+  expect(await f.handlers.get("mem::evict")!({ dryRun: true })).toMatchObject({ capEvictions: 0, lowImportanceObs: 0 });
+  f.handlers.set("mem::graph-extract", admit);
+  expect(await f.evict()).toMatchObject({ staleSessions: 0 });
+  expect(await f.kv.get(KV.graphControl, "yield:legacy")).toMatchObject([{ sessionId: f.id }]);
+  for (let i = 0; i < 4; i++) await f.resume();
+  expect(await f.evict()).toMatchObject({ staleSessions: 1 });
+});
+
+it.each(["queued", "admission failed"])("R7 enforces the cap past protected observations (%s)", async mode => {
+  const f = await recoveryFixture();
+  if (mode !== "queued") f.handlers.set("mem::graph-extract", async () => { throw Error("no queue"); });
+  await f.add("other", "c", "d");
+  await f.kv.update(KV.observations("other"), "c", [{ type: "set", path: "importance", value: 4 }]);
+  await f.kv.update(KV.observations("other"), "d", [{ type: "set", path: "importance", value: 5 }]);
+  await f.kv.set(KV.config, "eviction", { maxObservationsPerProject: 3 });
+  expect(await f.evict()).toMatchObject({ staleSessions: 0, capEvictions: 1 });
+  expect(await f.kv.list(KV.observations(f.id))).toHaveLength(2);
+  expect(await f.kv.list(KV.observations("other"))).toMatchObject([{ id: "d" }]);
+});
+
+it("R7 counts ordinary deletions only once before enforcing the cap", async () => {
+  const f = await recoveryFixture();
+  await f.add("other", "c", "d");
+  await f.kv.update(KV.observations("other"), "c", [
+    { type: "set", path: "importance", value: 1 },
+    { type: "set", path: "timestamp", value: "2020-01-01T00:00:00Z" },
+  ]);
+  await f.kv.set(KV.config, "eviction", { maxObservationsPerProject: 3 });
+  expect(await f.handlers.get("mem::evict")!({ dryRun: true })).toMatchObject({ lowImportanceObs: 1, capEvictions: 0 });
+  expect(await f.evict()).toMatchObject({ lowImportanceObs: 1, capEvictions: 0 });
+  expect(await f.kv.list(KV.observations("other"))).toMatchObject([{ id: "d" }]);
+});
+
+it("R7 skips an unrelated live grant without ignoring its contribution to the project cap", async () => {
+  const f = await setup(provider());
+  registerEvictFunction(f.sdk as never, f.kv);
+  await f.add("live", "a", "b");
+  await f.add("other", "c", "d");
+  await f.kv.set(KV.graphControl, "yield:legacy", [await f.grant("live")]);
+  await f.kv.set(KV.config, "eviction", { maxObservationsPerProject: 1 });
+  const evict = f.handlers.get("mem::evict")!;
+  expect(await evict({ dryRun: true })).toMatchObject({ capEvictions: 2 });
+  expect(await evict({})).toMatchObject({ capEvictions: 2 });
+  expect(await f.kv.list(KV.observations("live"))).toHaveLength(2);
+  expect(await f.kv.list(KV.observations("other"))).toHaveLength(0);
+});
+
+it("R7 does not delete an extra record after a lost cap deletion acknowledgement", async () => {
+  const f = await setup(provider());
+  registerEvictFunction(f.sdk as never, f.kv);
+  await f.add("live", "a", "b", "c");
+  await f.kv.set(KV.config, "eviction", { maxObservationsPerProject: 2 });
+  const del = f.kv.delete.bind(f.kv);
+  vi.spyOn(f.kv, "delete").mockImplementation(async (scope, key) => {
+    const value = await del(scope, key);
+    if (scope === KV.observations("live") && key === "a") throw Error("lost reply");
+    return value;
+  });
+  await f.handlers.get("mem::evict")!({});
+  expect(await f.kv.list(KV.observations("live"))).toHaveLength(2);
+});
+
+it("R8 never substitutes a higher priority victim for a concurrently edited row", async () => {
+  const f = await setup(provider());
+  registerEvictFunction(f.sdk as never, f.kv);
+  await f.add("live", "a", "b");
+  const scope = KV.observations("live");
+  await f.kv.update(scope, "b", [{ type: "set", path: "importance", value: 8 }]);
+  await f.kv.set(KV.config, "eviction", { maxObservationsPerProject: 1 });
+  let edited = false;
+  f.state.intercept(async (fn, p) => {
+    if (!edited && fn === "state::get" && p.scope === scope && p.key === "a") {
+      edited = true;
+      await f.kv.update(scope, "a", [{ type: "set", path: "title", value: "compressed" }]);
+    }
+  });
+  const evict = f.handlers.get("mem::evict")!;
+  expect(await evict({})).toMatchObject({ capEvictions: 0 });
+  expect(edited).toBe(true);
+  expect(await f.kv.get(scope, "a")).toMatchObject({ title: "compressed" });
+  expect(await f.kv.get(scope, "b")).toMatchObject({ importance: 8 });
+  expect(await evict({})).toMatchObject({ capEvictions: 1 });
+  expect(await f.kv.list(scope)).toMatchObject([{ id: "b" }]);
+});
+
+it.each(["low", "cap"])("R8 preview matches the %s sweep after graph recovery drains", async reason => {
+  const f = await recoveryFixture();
+  if (reason === "cap") await f.kv.set(KV.config, "eviction", { maxObservationsPerProject: 1 });
+  else await f.kv.update(KV.observations(f.id), "a", [
+    { type: "set", path: "importance", value: 1 },
+    { type: "set", path: "timestamp", value: "2020-01-01T00:00:00Z" },
+  ]);
+  expect(await f.evict()).toMatchObject({ staleSessions: 0 });
+  const preview = () => f.handlers.get("mem::evict")!({ dryRun: true });
+  expect(await preview()).toMatchObject({ staleSessions: 0, lowImportanceObs: 0, capEvictions: 0 });
+  for (let i = 0; i < 4; i++) await f.resume();
+  const expected = { staleSessions: 1, lowImportanceObs: Number(reason === "low"), capEvictions: Number(reason === "cap") };
+  expect(await preview()).toMatchObject(expected);
+  expect(await f.kv.list(KV.observations(f.id))).toHaveLength(2);
+  expect(await f.evict()).toMatchObject(expected);
+  expect(await f.kv.list(KV.observations(f.id))).toHaveLength(1);
+});
+
+it("protects queued recovery inputs from ordinary observation eviction", async () => {
+  const f = await recoveryFixture();
+  await f.kv.update(KV.observations(f.id), "a", [
+    { type: "set", path: "importance", value: 1 },
+    { type: "set", path: "timestamp", value: "2020-01-01T00:00:00Z" },
+  ]);
+  await f.kv.set(KV.config, "eviction", { maxObservationsPerProject: 1 });
+  expect(await f.evict()).toMatchObject({ staleSessions: 0, lowImportanceObs: 0, capEvictions: 0 });
+  expect(await f.kv.list(KV.observations(f.id))).toHaveLength(2);
+});
+
+it.each(["read", "prepare"])("isolates a recovery receipt %s failure to its session", async fail => {
+  const f = await recoveryFixture();
+  await f.grant(f.id);
+  await f.kv.set(KV.sessions, "idle", { id: "idle", project: "p", startedAt: "2020-01-01T00:00:00Z" });
+  const get = f.kv.get.bind(f.kv), set = f.kv.set.bind(f.kv);
+  if (fail === "read") {
+    vi.spyOn(f.kv, "get").mockImplementation(async (...args) => {
+      if (args[0] === KV.graphControl && args[1].startsWith("evict:")) throw Error("receipt unavailable");
+      return get(...args);
+    });
+  } else {
+    vi.spyOn(f.kv, "set").mockImplementation(async (...args) => {
+      if (args[0] === KV.graphControl && args[1].startsWith("evict:")) throw Error("receipt unavailable");
+      return set(...args);
+    });
+  }
+  expect(await f.evict()).toMatchObject({ staleSessions: 1 });
+  expect(await f.live()).not.toBeNull();
+  expect(await f.kv.get(KV.sessions, "idle")).toBeNull();
+});
+
+it("wakes deferred work even when a repeated session stop has an unchanged summary", async () => {
+  const fn = vi.fn().mockRejectedValueOnce(deferred).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("s", "a");
+  await f.run("s");
+  registerEventTriggers(f.sdk as never, f.kv);
+  f.handlers.set("mem::summarize", async () => ({ unchanged: true }));
+  await f.handlers.get("event::session::stopped")!({ sessionId: "s" });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(fn).toHaveBeenCalledTimes(2);
+});
+
+it("rotates a waiting session if a second refusal applies only to its request", async () => {
+  const fn = vi
+    .fn()
+    .mockRejectedValueOnce(deferred)
+    .mockRejectedValueOnce(deferred)
+    .mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  for (const s of ["a", "b"]) {
+    await f.add(s, s);
+    await f.run(s);
+  }
+  await f.resume();
+  await f.resume();
+  expect((await f.coverage("b"))?.observations.b?.llm).toBe(true);
+  expect(await f.coverage("a")).toBeNull();
+});
+it("leaves non-graph fallback enabled on a shared provider", async () => {
+  const first = provider(vi.fn().mockRejectedValue(deferred)),
+    second = provider();
+  const model = new ResilientProvider(new FallbackChainProvider([first, second]));
+  const f = await setup(model);
+  await f.add("s", "a");
+  await f.run("s");
+  expect(await model.compress("not graph", "text")).toBe(answer);
+  expect(second.compress).toHaveBeenCalledTimes(1);
+});
+it("resumes a durable queue after a failed checkpoint without republishing coverage", async () => {
+  const fn = vi.fn().mockRejectedValueOnce(deferred).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("s", "a");
+  await f.run("s");
+  const remove = f.kv.delete.bind(f.kv);
+  const error = vi.spyOn(f.kv, "delete").mockImplementation(async (s, k) => {
+    if (s === KV.graphControl && k.startsWith("yield:")) throw Error("lost checkpoint");
+    return remove(s, k);
+  });
+  await expect(f.resume()).rejects.toThrow("lost checkpoint");
+  error.mockRestore();
+  await f.resume();
+  expect(fn).toHaveBeenCalledTimes(2);
+});
+
+it("paces real failures and lets a healthy waiter proceed first", async () => {
+  const fn = vi
+    .fn()
+    .mockRejectedValueOnce(deferred)
+    .mockRejectedValueOnce(Error("network"))
+    .mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("s", "a", "b");
+  await f.run("s");
+  await f.resume();
+  await vi.advanceTimersByTimeAsync(100);
+  expect(fn).toHaveBeenCalledTimes(2);
+  expect((await f.coverage("s"))?.observations.a?.failures).toBe(1);
+  await f.add("next", "c");
+  await f.run("next");
+  await vi.advanceTimersByTimeAsync(10);
+  expect((await f.coverage("next"))?.observations.c?.llm).toBe(true);
+  expect(fn).toHaveBeenCalledTimes(3);
+  await vi.advanceTimersByTimeAsync(5100);
+  expect((await f.coverage("s"))?.observations.a?.llm).toBe(true);
+});
+
+it("keeps zero-progress storage failures across restart without spinning", async () => {
+  const { kv } = createGraphIndexState();
+  const ok = {
+    success: true,
+    batches: 0,
+    failedBatches: 0,
+    remaining: 1,
+    llm: false,
+    nodesAdded: 0,
+    edgesAdded: 0,
+  };
+  const run = vi
+    .fn()
+    .mockResolvedValueOnce({ ...ok, deferred: true })
+    .mockResolvedValueOnce({ ...ok, success: false, error: "temporary" })
+    .mockResolvedValue({ ...ok, remaining: 0 });
+  const q = graphResumeQueue(kv, true, run);
+  await q.dispatch({ sessionId: "s", batchSize: 1 });
+  await q.dispatch();
+  q.stop();
+  const restarted = graphResumeQueue(kv, true, run);
+  stops.push(restarted.stop);
+  await vi.advanceTimersByTimeAsync(200);
+  expect(run).toHaveBeenCalledTimes(2);
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(run).toHaveBeenCalledTimes(3);
+});
+
+it("keeps a refused last batch until the circuit opens for requests again", async () => {
+  const fn = vi
+    .fn()
+    .mockRejectedValueOnce(deferred)
+    .mockRejectedValueOnce(Error("circuit_breaker_open"))
+    .mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("s", "a");
+  await f.run("s");
+  await f.resume();
+  await vi.advanceTimersByTimeAsync(5100);
+  expect((await f.coverage("s"))?.observations.a?.llm).toBe(true);
+});
+
+it.each([true, false])(
+  "shares the head grant between named and generic wakes (named first %s)",
+  async (named) => {
+    const fn = vi.fn().mockRejectedValueOnce(deferred).mockResolvedValue(answer);
+    const f = await setup(provider(fn));
+    await f.add("s", "a", "b");
+    await f.run("s");
+    const direct = () => f.run("s");
+    const pair = named ? [direct(), f.resume()] : [f.resume(), direct()];
+    const [one, two] = await Promise.all(pair);
+    expect(fn).toHaveBeenCalledTimes(2);
+    expect(two).toEqual(one);
+    expect((await f.coverage("s"))?.observations.b).toBeUndefined();
+  },
+);
+
+it("build makes progress when the oldest waiter sorts after its first session", async () => {
+  const fn = vi.fn().mockRejectedValueOnce(deferred).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("z", "z1", "z2");
+  await f.add("a", "a1");
+  await f.run("z");
+  const build = f.handlers.get("mem::graph-build")!;
+  const first = await build({});
+  expect(first.batches).toBeGreaterThan(0);
+  expect(fn.mock.calls[1]?.[1]).toContain("recordz1");
+  if (first.truncated) await build({ cursor: first.cursor });
+  expect((await f.coverage("z"))?.observations.z2?.llm).toBe(true);
+  expect((await f.coverage("a"))?.observations.a1?.llm).toBe(true);
+  expect(fn).toHaveBeenCalledTimes(4);
+});
+
+it.each([{ cause: deferred }, { body: { error: deferred } }])(
+  "recognizes a wrapped provider refusal %j",
+  async (error) => {
+    const f = await setup(provider(vi.fn().mockRejectedValue(error)));
+    await f.add("s", "a");
+    expect(await f.run("s")).toMatchObject({ deferred: true, failedBatches: 0 });
+    expect(await f.coverage("s")).toBeNull();
+  },
+);
+it("bounds traversal and ignores cycles, text and arbitrary model output", () => {
+  const cycle: any = { body: { error: deferred } };
+  cycle.cause = cycle;
+  expect(foregroundDeferred(cycle)).toBe(true);
+  delete cycle.body;
+  expect(foregroundDeferred(cycle)).toBe(false);
+  let deep: unknown = deferred;
+  for (let i = 0; i < 20; i++) deep = { cause: deep };
+  expect(foregroundDeferred(deep)).toBe(false);
+  expect(foregroundDeferred({ message: deferred.code, content: deferred })).toBe(false);
+});
+it("recognizes mixed-case JSON on HTTP errors", async () => {
+  vi.stubEnv("OPENAI_API_KEY", "local-fixture-test-only-123456789");
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      Response.json(
+        { error: deferred },
+        {
+          status: 409,
+          headers: { "content-type": "APPLICATION/JSON; charset=UTF-8" },
+        },
+      ),
+    ),
+  );
+  const f = await setup(providers.createProvider({ provider: "openai", model: "fake", maxTokens: 100 }));
+  await f.add("s", "a");
+  expect((await f.run("s")).deferred).toBe(true);
+});
+
+it.each(["openai", "agent-sdk"])(
+  "graph route leaves the primary %s notice available exactly once",
+  async (route) => {
+    vi.resetModules();
+    vi.stubEnv("AGENTMEMORY_GRAPH_PROVIDER", route);
+    vi.stubEnv("AGENTMEMORY_LLM_PROVIDER", route);
+    vi.stubEnv("AGENTMEMORY_ALLOW_AGENT_SDK", "true");
+    vi.stubEnv("AGENTMEMORY_SUPPRESS_COST_WARNING", "0");
+    vi.stubEnv("OPENAI_MODEL", "gpt-4o");
+    vi.stubEnv("OPENAI_API_KEY", "local-fixture-test-only-123456789");
+    const { graphProviderConfig, loadConfig } = await import("../src/config.js");
+    const notice = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      expect(graphProviderConfig()?.provider).toBe(route);
+      expect(notice).not.toHaveBeenCalled();
+      loadConfig();
+      loadConfig();
+      expect(
+        notice.mock.calls.filter(([line]) => /premium tier|agent-sdk fallback/.test(String(line))),
+      ).toHaveLength(1);
+    } finally {
+      notice.mockRestore();
+    }
+  },
+);
+
+it("does not initialize or call a dedicated provider with extraction off", async () => {
+  vi.stubEnv("GRAPH_EXTRACTION_ENABLED", "false");
+  vi.stubEnv("AGENTMEMORY_GRAPH_PROVIDER", "openai");
+  vi.stubEnv("OPENAI_API_KEY", "local-fixture-test-only-123456789");
+  const base = provider(),
+    make = vi.fn(() => provider());
+  const f = await setup(select(base, make));
+  await f.add("s", "a");
+  await f.run("s");
+  expect(make).not.toHaveBeenCalled();
+  expect(base.compress).not.toHaveBeenCalled();
+});
+
+it("a different session stopping wakes the oldest waiter within 10ms", async () => {
+  const fn = vi.fn().mockRejectedValueOnce(deferred).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("S1", "a");
+  await f.add("S2", "b");
+  await f.run("S1");
+  registerEventTriggers(f.sdk as never, f.kv);
+  f.handlers.set("mem::summarize", async () => ({ unchanged: false }));
+  await f.handlers.get("event::session::stopped")!({ sessionId: "S2", skipConsolidation: true });
+  await vi.advanceTimersByTimeAsync(10);
+  expect(fn.mock.calls[1]?.[1]).toContain("recorda");
+  await vi.advanceTimersByTimeAsync(10);
+  expect((await f.coverage("S2"))?.observations.b?.llm).toBe(true);
+});
+
+it("holds the third failure for one hour and lets a build visit fresh sessions", async () => {
+  const fn = vi
+    .fn()
+    .mockRejectedValueOnce(deferred)
+    .mockRejectedValueOnce(Error("network"))
+    .mockRejectedValueOnce(Error("network"))
+    .mockRejectedValueOnce(Error("network"))
+    .mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("a", "first");
+  await f.run("a");
+  await f.resume();
+  await vi.advanceTimersByTimeAsync(10000);
+  expect((await f.coverage("a"))?.observations.first?.failures).toBe(3);
+  await vi.advanceTimersByTimeAsync(5000);
+  await f.add("b", "second");
+  await f.handlers.get("mem::graph-build")!({});
+  expect((await f.coverage("b"))?.observations.second?.llm).toBe(true);
+  await vi.advanceTimersByTimeAsync(GRAPH_LLM_RETRY_MS - 5001);
+  expect(fn).toHaveBeenCalledTimes(5);
+  await vi.advanceTimersByTimeAsync(1);
+  expect((await f.coverage("a"))?.observations.first?.llm).toBe(true);
+});
+
+it("reports a coverage error even when a stop requested another turn", async () => {
+  const entered = gate(), finish = gate();
+  const f = await setup(provider(vi.fn(async () => {
+    entered.release();
+    await finish.ready;
+    return answer;
+  })));
+  await f.add("s", "a");
+  f.state.intercept(async (fn, p) => {
+    if (fn === "state::set" && p.scope === KV.graphCoverage) throw Error("coverage unavailable");
+  });
+  const build = f.handlers.get("mem::graph-build")!({});
+  await entered.ready;
+  const stop = f.run("s");
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+  } finally {
+    finish.release();
+  }
+  const [result] = await Promise.all([build, stop]);
+  expect(result).toMatchObject({ success: false, error: "coverage unavailable", queued: true, truncated: true });
+});
+
+it.each([answer, '<entities><entity name="Retired" type="concept"/></entities>'])(
+  "discards an in-flight answer after the session ID is reused (%s)", async response => {
+    const entered = gate(), finish = gate();
+    const fn = vi.fn().mockImplementationOnce(async () => {
+      entered.release();
+      await finish.ready;
+      return response;
+    }).mockResolvedValue(answer);
+    const f = await setup(provider(fn));
+    await f.add("s", "prior", "unused");
+    const running = f.run("s");
+    await entered.ready;
+    try {
+      await f.kv.delete(KV.sessions, "s");
+      for (const id of ["prior", "unused"]) await f.kv.delete(KV.observations("s"), id);
+      await f.add("s", "live");
+    } finally {
+      finish.release();
+    }
+    expect(await running).toMatchObject({ success: true, nodesAdded: 0, remaining: 0 });
+    expect(await f.coverage("s")).toBeNull();
+    expect(await f.kv.listKeys(KV.graphNodes)).toEqual([]);
+    expect(fn).toHaveBeenCalledOnce();
+    await f.run("s");
+    expect((await f.coverage("s"))?.observations.live?.llm).toBe(true);
+  },
+);
+
+it.each(["timer", "explicit"])("binds a stored grant to the original session after ID reuse (%s)", async wake => {
+  const fn = vi.fn().mockRejectedValueOnce(deferred).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("s", "before");
+  await f.run("s");
+  stops.pop()!();
+  await f.kv.delete(KV.observations("s"), "before");
+  await f.kv.delete(KV.graphCoverage, "s");
+  await f.kv.delete(KV.sessions, "s");
+  const restarted = await setup(provider(fn), f.state);
+  await restarted.add("s", "after");
+  if (wake === "timer") {
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(fn).toHaveBeenCalledOnce();
+    expect(await restarted.coverage("s")).toBeNull();
+  }
+  await restarted.run("s");
+  expect(fn).toHaveBeenCalledTimes(2);
+  expect(fn.mock.calls[1]?.[1]).toContain("recordafter");
+  expect((await restarted.coverage("s"))?.observations.after?.llm).toBe(true);
+});
+
+it.each(["stop", "build"])("extracts fresh work while one observation is cooling (%s)", async wake => {
+  const fn = vi.fn().mockRejectedValueOnce(deferred)
+    .mockRejectedValueOnce(Error("retry")).mockRejectedValueOnce(Error("retry"))
+    .mockRejectedValueOnce(Error("retry")).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("s", "old");
+  await f.run("s");
+  await f.resume();
+  await vi.advanceTimersByTimeAsync(15000);
+  await f.add("s", "fresh");
+  if (wake === "stop") await f.run("s");
+  else await f.handlers.get("mem::graph-build")!({});
+  expect((await f.coverage("s"))?.observations.fresh?.llm).toBe(true);
+  expect(fn.mock.calls[4]?.[1]).not.toContain("recordold");
+  await vi.advanceTimersByTimeAsync(GRAPH_LLM_RETRY_MS - 5001);
+  expect(fn).toHaveBeenCalledTimes(5);
+  await vi.advanceTimersByTimeAsync(1);
+  expect((await f.coverage("s"))?.observations.old?.llm).toBe(true);
+});
+
+it("persists the first grant before provider deferral even if its rotation fails", async () => {
+  const fn = vi.fn().mockRejectedValueOnce(deferred).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("s", "a");
+  f.state.intercept(async (id, p) => {
+    if (id === "state::set" && p.key === queueKey && fn.mock.calls.length) throw Error("lost rotation");
+  });
+  await expect(f.run("s")).rejects.toThrow("lost rotation");
+  stops.pop()!();
+  f.state.intercept();
+  const restarted = await setup(provider(fn), f.state);
+  await vi.advanceTimersByTimeAsync(5000);
+  expect((await restarted.coverage("s"))?.observations.a?.llm).toBe(true);
+});
+
+it.each([true, false])("acknowledges a stop only after durable admission (unchanged %s)", async unchanged => {
+  const fn = vi.fn().mockRejectedValueOnce(deferred).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("s", "a");
+  registerEventTriggers(f.sdk as never, f.kv);
+  f.handlers.set("mem::summarize", async () => ({ unchanged }));
+  let attempts = 0;
+  f.state.intercept(async (id, p) => {
+    if (id === "state::set" && p.key === queueKey && !attempts++) throw Error("admission interrupted");
+  });
+  await f.handlers.get("event::session::stopped")!({ sessionId: "s", skipConsolidation: true });
+  expect(await f.kv.get(KV.graphControl, queueKey)).toMatchObject([{ sessionId: "s" }]);
+  expect(fn).not.toHaveBeenCalled();
+  stops.pop()!();
+  f.state.intercept();
+  const restarted = await setup(provider(fn), f.state);
+  await vi.advanceTimersByTimeAsync(10000);
+  expect((await restarted.coverage("s"))?.observations.a?.llm).toBe(true);
+});
+
+it("keeps a build cursor before a different waiter that yields again", async () => {
+  const f = await setup(provider(vi.fn().mockRejectedValue(deferred)));
+  await f.add("z", "last");
+  await f.add("a", "first");
+  await f.run("z");
+  expect(await f.handlers.get("mem::graph-build")!({})).toMatchObject({
+    deferred: true,
+    batches: 0,
+    truncated: true,
+    remainingSessions: 2,
+  });
+  expect(await f.coverage("z")).toBeNull();
+  expect(await f.coverage("a")).toBeNull();
+});

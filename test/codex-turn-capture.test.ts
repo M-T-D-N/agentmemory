@@ -386,6 +386,74 @@ it.each([false, true])("retains an 800 KiB claim in 1 MiB, migrating=%s", async 
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+it("replays a retained claim after the current record budget shrinks", async () => {
+  retained();
+  const dir = mkdtempSync(join(tmpdir(), "replay-"));
+  const url = "http://127.0.0.1:31311";
+  try {
+    const body = { data: { turn_id: "t", prompt: "a".repeat(800 * 1024) } };
+    expect(appendSpool(url, "evc_1234567890", body, "unreachable", { dir }).spooled).toBe(true);
+    vi.stubEnv("AGENTMEMORY_RETAIN_TURN_TEXT", "false");
+    expect(appendSpool(url, "evc_1234567891", body, "unreachable", { dir }).spooled).toBe(false);
+    const send = vi.fn(async () => ({ outcome: "delivered" as const, mark: { bootId: "1234567890abcdef", durableAfterMs: 60000 } }));
+    expect(await drainSpool(url, send, { dir, recovery: { url, dir } })).toMatchObject({ delivered: 1, remaining: 0 });
+    expect(send).toHaveBeenCalledOnce();
+    expect((await drainSpool(url, send, { dir })).delivered).toBe(0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it("refuses deletion when cleanup intent cannot be recorded", async () => {
+  const { kv, sdk, send } = retained();
+  registerRememberFunction(sdk as never, kv as never);
+  const id = (await send("no-marker")).observationId!;
+  const set = kv.set;
+  kv.set = async (s, k, value) => {
+    if (s === KV.turnPageCleanup) throw Error("no marker");
+    return set(s, k, value);
+  };
+  await sdk.trigger("mem::forget", { sessionId: "s", observationIds: [id] });
+  expect(await kv.get(KV.observations("s"), id)).not.toBeNull();
+  expect(await kv.listKeys(KV.turnText("s", id))).toHaveLength(1);
+});
+
+it("keeps cleanup discoverable if replacement loses the delete acknowledgement", async () => {
+  const { kv, send } = retained();
+  await kv.set(KV.sessions, "s", { id: "s", project: "p", startedAt: new Date().toISOString() });
+  const id = (await send("replace-delete")).observationId!;
+  const del = kv.delete;
+  kv.delete = async (scope, key) => {
+    const result = await del(scope, key);
+    if (scope === KV.observations("s") && key === id) throw Error("lost delete");
+    return result;
+  };
+  const empty: import("../src/types.js").ExportData = { version: VERSION, exportedAt: new Date().toISOString(), sessions: [], observations: {}, memories: [], summaries: [] };
+  await expect(createImporter(kv as never)({ exportData: empty, strategy: "replace" })).rejects.toThrow("lost delete");
+  expect(await kv.get(KV.observations("s"), id)).toBeNull();
+  const { drainDeletedTurnPages } = await import("../src/capture/event-record.js");
+  await drainDeletedTurnPages(kv as never);
+  expect(await kv.listKeys(KV.turnText("s", id))).toEqual([]);
+});
+
+it("retries a targeted cleanup for an unprefixed import after its owner is gone", async () => {
+  const { kv, sdk } = retained();
+  registerRememberFunction(sdk as never, kv as never);
+  const id = "imported";
+  await kv.set(KV.turnText("s", id), "0", { text: "private" });
+  await kv.set(KV.turnPageCleanup, "s:" + id, { sessionId: "s", obsId: id });
+  await sdk.trigger("mem::forget", { sessionId: "s", observationIds: [id] });
+  expect(await kv.listKeys(KV.turnText("s", id))).toEqual([]);
+  expect(await kv.get(KV.turnPageCleanup, "s:" + id)).toBeNull();
+});
+
+it("scans malformed private tag prefixes within the foreground hook budget", async () => {
+  const { stripPrivateData } = await import("../src/functions/privacy.js");
+  const text = "<private ".repeat(32768);
+  const start = performance.now();
+  expect(stripPrivateData(text)).toBe(text);
+  expect(performance.now() - start).toBeLessThan(1500);
+  expect(stripPrivateData("public<Private a='x'>inside<private>nested</private></PRIVATE>visible")).toBe("public[REDACTED]visible");
+});
+
 it("does not replace a full index with the preview without KV", async () => {
   const { kv, send } = retained();
   const id = (await send("idx", "stop", "a ".repeat(4000) + "hiddenfixture" + " b".repeat(4000))).observationId!;
@@ -421,6 +489,53 @@ it("keeps the first live final on a conflicting retry", async () => {
   expect(next).toMatchObject({ status: "duplicate", observationId: first.observationId });
   const [row] = await kv.list<CompressedObservation>(KV.observations("s"));
   expect(await readTurnText(kv as never, row)).toBe("first final");
+});
+
+it("delivers the last large turn queued after another drain claimed its batch", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "am-follow-up-"));
+  const url = "http://127.0.0.1:12402";
+  vi.stubEnv("AGENTMEMORY_URL", url);
+  vi.stubEnv("AGENTMEMORY_RETAIN_TURN_TEXT", "true");
+  vi.stubEnv("AGENTMEMORY_CAPTURE_SPOOL_DIR", dir);
+  vi.stubEnv("AGENTMEMORY_CAPTURE_DRAIN_CHILD", "0");
+  const spawn = vi.fn(() => ({ on: vi.fn(), unref: vi.fn() }));
+  const post = vi.fn(async (_: string, init: RequestInit) => new Response("{}", { status: 201 }));
+  vi.stubGlobal("fetch", post);
+  vi.resetModules();
+  vi.doMock("node:child_process", async importOriginal => ({
+    ...await importOriginal<typeof import("node:child_process")>(), spawn,
+  }));
+  let release!: () => void;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  const claimed = vi.fn(async () => { await barrier; return "delivered" as const; });
+  appendSpool(url, "first", {}, "timeout");
+  const active = drainSpool(url, claimed);
+  const followUps: Promise<void>[] = [];
+  try {
+    expect(claimed).toHaveBeenCalledOnce();
+    const { captureObservation, runDrainChild } = await import("../src/hooks/_capture.js");
+    expect(await captureObservation({
+      project: "p", sessionId: "s", cwd: "/p", hookType: "stop", timestamp: new Date().toISOString(),
+      eventId: "evc_final", data: { turn_id: "a", last_assistant_message: "z".repeat(300 * 1024) },
+    }, 100)).toBe("spooled");
+    expect(spawn).toHaveBeenCalledOnce();
+    vi.stubEnv("AGENTMEMORY_CAPTURE_DRAIN_CHILD", "1");
+    followUps.push(runDrainChild(), runDrainChild());
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(post).not.toHaveBeenCalled();
+    release();
+    expect((await active).delivered).toBe(1);
+    await Promise.all(followUps);
+    expect(post).toHaveBeenCalledOnce();
+    expect(JSON.parse(String(post.mock.calls[0][1].body))).toMatchObject({ eventId: "evc_final" });
+  } finally {
+    release();
+    await Promise.allSettled([active, ...followUps]);
+    vi.doUnmock("node:child_process");
+    vi.unstubAllGlobals();
+    vi.resetModules();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 it.each([false, true])("delivers large turns over HTTP if spooling fails, retention=%s", async enabled => {
@@ -734,7 +849,7 @@ it("repairs a retained access log on skip retry across local page generations", 
   expect(await target.get(KV.config, receipt!)).toBeNull();
 });
 
-it.each([false, true])("reindexes a committed retained import after lost acknowledgement, failed confirmation=%s", async failRead => {
+it.each([0, 1, 2])("reindexes a committed retained import after lost acknowledgement, failed confirmations=%i", async failRead => {
   const { kv, send } = retained();
   const id = (await send("recoverindex", "stop", "oldimportfixture")).observationId!;
   const scope = KV.observations("s");
@@ -746,11 +861,11 @@ it.each([false, true])("reindexes a committed retained import after lost acknowl
     observations: { s: [incoming] }, turnTextData: { s: { [id]: "newimportfixture" } },
   };
   const set = kv.set, get = kv.get;
-  let uncertain = false;
+  let uncertain = 0;
   kv.get = async <T>(s: string, k: string) => {
-    if (s === scope && k === id && uncertain) {
-      uncertain = false;
-      throw new Error("first confirmation lost");
+    if (s === scope && k === id && uncertain > 0) {
+      uncertain--;
+      throw new Error("confirmation lost");
     }
     return get<T>(s, k);
   };

@@ -73,7 +73,7 @@ async function ensureGitRepo(dir: string): Promise<void> {
   }
 }
 
-const BLOB_ATTRIBUTES = "*.txt -text -filter -diff";
+const BLOB_ATTRIBUTES = "*.txt -text -filter -diff -ident";
 
 function ensureAttribute(path: string, rule: string) {
   const existing = existsSync(path) ? readFileSync(path, "utf8") : "";
@@ -481,10 +481,23 @@ export function registerSnapshotFunction(
   async function applyArchive(archive: SnapshotArchive, undo: SnapshotArchive, slots: SlotChanges): Promise<string | null> {
     const removed: Array<Memory | CompressedObservation> = [];
     const images = archive.keyed?.[KV.imageRefs] ?? {};
+    const unpublished = { ...images };
     await claimImageCounts(state, images, 1);
     const imported = await createImporter(state, {
       undo: exportPart(undo), removed, loadTurnText: archive.loadTurnText,
-    })({ exportData: exportPart(archive), strategy: "replace" });
+      beforePublish(row) {
+        // An attempted owner may have committed even if the reply was lost.
+        for (const ref of imageRefsOf(row)) {
+          if (!Object.hasOwn(unpublished, ref)) continue;
+          const left = Number(unpublished[ref]) - 1;
+          if (left > 0) unpublished[ref] = left;
+          else delete unpublished[ref];
+        }
+      },
+    })({ exportData: exportPart(archive), strategy: "replace" }).catch(async error => {
+      await claimImageCounts(state, unpublished, -1);
+      throw error;
+    });
     if (!imported.success) {
       // Refused before anything was changed.
       await claimImageCounts(state, images, -1);
@@ -628,7 +641,7 @@ export function registerSnapshotFunction(
             }
             for (const [sessionId, observations] of Object.entries(archive.observations ?? {})) {
               for (const observation of observations) {
-                await claimImages(kv, KV.observations(sessionId), observation, imageVectors);
+                const claim = () => claimImages(kv, KV.observations(sessionId), observation, imageVectors);
                 const reconcile = () => {
                   getSearchIndex().remove(observation.id);
                   vectorIndexRemove(observation.id);
@@ -636,14 +649,17 @@ export function registerSnapshotFunction(
                 };
                 if (observation.turnText) {
                   try {
-                    await restoreObservation(kv, observation, archive.turnTextData, archive.loadTurnText);
+                    await restoreObservation(kv, observation, archive.turnTextData, archive.loadTurnText, { beforePublish: claim });
                   } catch (error) {
                     // Queue the authoritative row for the post-restore indexing pass even after a lost reply.
                     const committed = await kv.get<CompressedObservation>(KV.observations(sessionId), observation.id).catch(() => null);
                     if (committed) reconcile();
                     throw error;
                   }
-                } else await kv.set(KV.observations(sessionId), observation.id, observation);
+                } else {
+                  await claim();
+                  await kv.set(KV.observations(sessionId), observation.id, observation);
+                }
                 reconcile();
               }
             }
@@ -682,6 +698,7 @@ export function registerSnapshotFunction(
               observations.filter(({ revision }) => revision.isCurrent()).map(({ record }) => record),
               memories.filter(({ revision }) => revision.isCurrent()).map(({ record }) => record),
               kv,
+              new Map(observations.map(({ record, revision }) => [record, revision])),
             );
           } catch (err) {
             indexError = err;

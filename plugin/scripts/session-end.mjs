@@ -4,7 +4,7 @@ import { createReadStream, realpathSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { REST_URL, authHeaders, captureObservation, isDrainChild, runDrainChild, transportBlocked, withEventId } from "./_capture.mjs";
 //#region src/functions/privacy.ts
-const PRIVATE_TAG_TOKEN_RE = /<private(?=\s|>)[^>]*>|<\/private\s*>/gi;
+const PRIVATE_TAG_TOKEN_RE = /<private(?=\s|>)|<\/private\s*>/gi;
 function redactPrivateBlocks(input) {
 	const tokens = new RegExp(PRIVATE_TAG_TOKEN_RE.source, PRIVATE_TAG_TOKEN_RE.flags);
 	let out = "";
@@ -12,6 +12,11 @@ function redactPrivateBlocks(input) {
 	let depth = 0;
 	for (let match = tokens.exec(input); match; match = tokens.exec(input)) {
 		const closing = match[0].startsWith("</");
+		if (!closing) {
+			const end = input.indexOf(">", tokens.lastIndex);
+			if (end === -1) break;
+			tokens.lastIndex = end + 1;
+		}
 		if (depth === 0) {
 			if (closing) continue;
 			out += input.slice(cursor, match.index);

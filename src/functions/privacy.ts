@@ -1,6 +1,6 @@
 import type { IIIClient } from "iii-sdk";
 
-const PRIVATE_TAG_TOKEN_RE = /<private(?=\s|>)[^>]*>|<\/private\s*>/gi;
+const PRIVATE_TAG_TOKEN_RE = /<private(?=\s|>)|<\/private\s*>/gi;
 
 function redactPrivateBlocks(input: string): string {
   const tokens = new RegExp(PRIVATE_TAG_TOKEN_RE.source, PRIVATE_TAG_TOKEN_RE.flags);
@@ -9,6 +9,12 @@ function redactPrivateBlocks(input: string): string {
   let depth = 0;
   for (let match = tokens.exec(input); match; match = tokens.exec(input)) {
     const closing = match[0].startsWith("</");
+    // Scan each attribute list once, even for many unterminated prefixes.
+    if (!closing) {
+      const end = input.indexOf(">", tokens.lastIndex);
+      if (end === -1) break;
+      tokens.lastIndex = end + 1;
+    }
     if (depth === 0) {
       if (closing) continue;
       out += input.slice(cursor, match.index);

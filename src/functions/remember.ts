@@ -311,7 +311,7 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
           known ??
           (await kv.get<ObservationRef>(KV.observations(sessionId), obsId));
         if (!obs) {
-          await cleanup(obsId, () => clearDeletedTurnPages(kv, sessionId, obsId, undefined, { rethrow: true }));
+          await cleanup(obsId, () => clearDeletedTurnPages(kv, sessionId, obsId, undefined, { rethrow: true, missingOwner: true }));
           return false;
         }
         // First, because nothing links the session's text to this observation once it is gone. A whole session goes anyway.

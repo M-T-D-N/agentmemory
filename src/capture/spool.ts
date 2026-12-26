@@ -130,6 +130,7 @@ export interface DrainResult {
 const DEFAULT_MAX_BYTES = 5 * 1024 * 1024;
 const MIN_MAX_BYTES = 64 * 1024;
 const MAX_RECORD_BYTES = 256 * 1024;
+const MAX_RETAINED_RECORD_BYTES = 25 * 1024 * 1024;
 const DEFAULT_MAX_AGE_HOURS = 168;
 const LOCK_STALE_MS = 10_000;
 const DRAIN_LOCK_STALE_MS = 120_000;
@@ -165,7 +166,7 @@ export function spoolPolicy(env: NodeJS.ProcessEnv = process.env): SpoolPolicy {
     enabled: env["AGENTMEMORY_CAPTURE_SPOOL"] !== "false",
     maxBytes,
     maxAgeMs: maxAgeHours * 3600_000,
-    maxRecordBytes: retained ? Math.min(25 * 1024 * 1024, maxBytes) : Math.min(MAX_RECORD_BYTES, Math.floor(maxBytes / 4)),
+    maxRecordBytes: retained ? Math.min(MAX_RETAINED_RECORD_BYTES, maxBytes) : Math.min(MAX_RECORD_BYTES, Math.floor(maxBytes / 4)),
   };
 }
 
@@ -725,6 +726,26 @@ function ownsFile(file: string, ttl?: number): () => boolean {
   };
 }
 
+// Only detached hooks wait. Coalesce the waiters and release their lock
+// before the next claim, so a later append can always schedule its own turn.
+async function waitForDrainLock(paths: SpoolPaths): Promise<boolean> {
+  const waiter = paths.drainLock + ".next";
+  const end = Date.now() + DRAIN_LOCK_STALE_MS + 1_000;
+  // tryLock removes expired files. Retry acquisition only for that case.
+  const reserve = () => tryLock(waiter, DRAIN_LOCK_STALE_MS + 2_000);
+  if (!reserve() && (existsSync(waiter) || !reserve())) return false;
+  const ownsWait = ownsFile(waiter);
+  try {
+    while (Date.now() < end && ownsWait() && fileSize(paths.file) > 0) {
+      if (tryLock(paths.drainLock, DRAIN_LOCK_STALE_MS)) return true;
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    return false;
+  } finally {
+    if (ownsWait()) releaseLock(waiter);
+  }
+}
+
 export async function drainSpool(
   url: string,
   send: (record: SpoolRecord) => Promise<DrainOutcome | Delivery>,
@@ -733,6 +754,7 @@ export async function drainSpool(
     dir?: string;
     maxRecords?: number;
     deadlineMs?: number;
+    waitForDrain?: boolean;
     replayRetained?: boolean;
     recovery?: { url: string; dir?: string };
     readCaptureStatus?: () => Promise<unknown>;
@@ -751,8 +773,10 @@ export async function drainSpool(
   try {
     ensureDir(paths.dir);
   } catch {}
+  if (!tryLock(paths.drainLock, DRAIN_LOCK_STALE_MS) && !(options.waitForDrain && await waitForDrainLock(paths))) {
+    return { ...result, skipped: "locked" };
+  }
   const deadline = Date.now() + Math.min(options.deadlineMs || DRAIN_SEND_WINDOW_MS, DRAIN_SEND_WINDOW_MS);
-  if (!tryLock(paths.drainLock, DRAIN_LOCK_STALE_MS)) return { ...result, skipped: "locked" };
   const ownsDrain = ownsFile(paths.drainLock, DRAIN_LOCK_STALE_MS);
   try {
     // An HTTP upgrade on the same port shares a queue with the destination's new acknowledgements.
@@ -813,7 +837,7 @@ export async function drainSpool(
       try {
         // A smaller current budget must still allow replay of an older admitted line.
         const replacement = {
-          bytes: sameFile ? Math.min(bytes, Math.max(MAX_RECORD_BYTES, policy.maxRecordBytes)) : 0,
+          bytes: sameFile ? Math.min(bytes, MAX_RETAINED_RECORD_BYTES) : 0,
           valid: () => ownsDrain() && valid(),
         };
         let limit = policy.maxRecordBytes;

@@ -267,7 +267,11 @@ export async function writeTurnText(kv: StateKV, row: TurnRow, text: string) {
 
 export async function restoreObservation(
   kv: StateKV, row: CompressedObservation, data?: TurnTextData, load?: TurnTextLoader,
-  onLostAck?: (committed: CompressedObservation) => Promise<void>,
+  hooks?: {
+    beforePublish?: () => void | Promise<void>;
+    onLostAck?: (committed: CompressedObservation) => Promise<void>;
+    onUnknown?: (staged: CompressedObservation) => void;
+  },
 ) {
   const text = await archivedText(row, data, load);
   if (!row.turnText || !validTurnText(row, text)) throw new Error("Invalid retained turn text");
@@ -277,14 +281,18 @@ export async function restoreObservation(
   const staged = { ...row, turnText: ref };
   await stagePages(kv, staged, Buffer.from(text), ref);
   try {
+    await hooks?.beforePublish?.();
     await kv.set(scope, row.id, staged);
   } catch (error) {
     // The store may have committed before the reply was lost. An unknown result needs both copies.
     const confirm = () => kv.get<CompressedObservation>(scope, row.id);
     const committed = await confirm().catch(confirm).catch(() => undefined);
     if (committed !== undefined) await reclaimPages(kv, staged, ref.gen, committed?.turnText?.gen === ref.gen);
-    else await deferTurnPageCleanup(kv, row.sessionId, row.id);
-    if (committed && committed.turnText?.gen === ref.gen) await onLostAck?.(committed);
+    else {
+      hooks?.onUnknown?.(staged);
+      await deferTurnPageCleanup(kv, row.sessionId, row.id);
+    }
+    if (committed && committed.turnText?.gen === ref.gen) await hooks?.onLostAck?.(committed);
     throw error;
   }
   await reclaimPages(kv, staged, ref.gen, true);

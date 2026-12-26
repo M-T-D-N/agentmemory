@@ -608,17 +608,17 @@ describe("capture spool retention until durable", () => {
 
   it("keeps ineligible records queued without spending the batch on them", async () => {
     const url = "http://localhost:4899";
-    for (let i = 0; i < 5; i++) appendSpool(url, `blocked-${i}`, { sessionId: "blocked" }, "offline");
-    for (let i = 0; i < 3; i++) appendSpool(url, `open-${i}`, { sessionId: "open" }, "offline");
+    for (let i = 0; i < 5; i++) appendSpool(url, `blocked-${i}`, { sessionId: "blocked" }, "offline", { dir });
+    for (let i = 0; i < 3; i++) appendSpool(url, `open-${i}`, { sessionId: "open" }, "offline", { dir });
     const sent: string[] = [];
     const drain = () => drainSpool(url, async record => { sent.push(record.eventId); return "delivered"; }, {
-      maxRecords: 2, eligible: async record => record.body.sessionId !== "blocked",
+      dir, maxRecords: 2, eligible: async record => record.body.sessionId !== "blocked",
     });
     const first = await drain();
     expect(first).toMatchObject({ delivered: 2, remaining: 6 });
     expect(first.error).toBeUndefined();
     await drain();
     expect(sent).toEqual(["open-0", "open-1", "open-2"]);
-    expect(lines(spoolPaths(url).file).map(record => record.eventId)).toEqual([0, 1, 2, 3, 4].map(i => `blocked-${i}`));
+    expect(lines(spoolPaths(url, dir).file).map(record => record.eventId)).toEqual([0, 1, 2, 3, 4].map(i => `blocked-${i}`));
   });
 });

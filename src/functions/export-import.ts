@@ -44,6 +44,7 @@ import { recordAudit, safeAudit } from "./audit.js";
 import {
   describeEmbeddingProvider,
   indexRecords,
+  deferRetainedIndex,
   getSearchIndex,
   vectorIndexRemove,
   flushIndexSave,
@@ -394,7 +395,13 @@ function findUnsaved(
 // adds the memories and observations that it deletes to `removed`.
 export function createImporter(
   state: StateKV,
-  snapshot?: { checkOnly?: boolean; loadTurnText?: TurnTextLoader; undo?: ExportData; removed?: Array<Memory | CompressedObservation> },
+  snapshot?: {
+    checkOnly?: boolean;
+    loadTurnText?: TurnTextLoader;
+    undo?: ExportData;
+    removed?: Array<Memory | CompressedObservation>;
+    beforePublish?: (row: Memory | CompressedObservation) => void;
+  },
 ) {
   const ceiling = (max: number) => (snapshot ? Infinity : max);
   return (
@@ -592,7 +599,10 @@ export function createImporter(
         if (existing) stats.skipped++;
         const write = async () => {
           if (publish) await publish();
-          else await kv.set(scope, id, row);
+          else {
+            if (scope !== KV.lessons) snapshot?.beforePublish?.(row as Memory | CompressedObservation);
+            await kv.set(scope, id, row);
+          }
           await onWrite?.();
         };
         // A missing log alone cannot distinguish a partial import from local data.
@@ -637,7 +647,14 @@ export function createImporter(
       const sessionKeys = [...obsBuckets, ...importData.sessions.map((session) => session.id),
         ...importData.summaries.map((summary) => summary.sessionId), ...replaceSessions.map((session) => session.id)]
         .map((id) => `obs:${id}`);
-      const indexObs: CompressedObservation[] = [];
+      const indexObs = new Map<CompressedObservation, SearchIndexRevision>();
+      const uncertain = new Map<CompressedObservation, SearchIndexRevision>();
+      const trackObservation = (row: CompressedObservation) => {
+        const idx = getSearchIndex();
+        idx.remove(row.id);
+        vectorIndexRemove(row.id);
+        indexObs.set(row, idx.watchRevision(row.id));
+      };
       const indexMems = new Map<Memory, SearchIndexRevision>();
       // A memory that is forgotten between the read and the delete would give up its image twice.
       const storeKeys = strategy === "replace" ? ["mem:remember", ...sessionKeys] : sessionKeys;
@@ -797,17 +814,19 @@ export function createImporter(
           const restore = (o: CompressedObservation, index: number) => {
             let published = o;
             return restoreTarget(KV.observations(sessionId), o, async () => {
+              trackObservation(published);
               await indexObservationSession(kv, o.id, sessionId).catch(() => {});
               stats.observations++;
-              indexObs.push(published);
             }, importData.observations[sessionId]![index], o.turnText ? async () => {
               // A failed stage still owns its old search entries. Only the writer
               // knows which generation proves a lost acknowledgement.
-              published = await restoreObservation(kv, o, importData.turnTextData, snapshot?.loadTurnText, async committed => {
-                getSearchIndex().remove(o.id);
-                vectorIndexRemove(o.id);
-                indexObs.push(committed);
-                await indexObservationSession(kv, o.id, sessionId).catch(() => {});
+              published = await restoreObservation(kv, o, importData.turnTextData, snapshot?.loadTurnText, {
+                beforePublish: () => snapshot?.beforePublish?.(o),
+                onUnknown: staged => uncertain.set(staged, getSearchIndex().watchRevision(o.id)),
+                onLostAck: async committed => {
+                  trackObservation(committed);
+                  await indexObservationSession(kv, o.id, sessionId).catch(() => {});
+                },
               });
             } : undefined);
           };
@@ -996,19 +1015,35 @@ export function createImporter(
       } finally {
         // Keep slow embeddings behind all restore writes. runChunked settles
         // siblings before throwing, so these lists contain only committed rows.
-        if (indexObs.length || indexMems.size) {
+        if (indexObs.size || indexMems.size || uncertain.size) {
           try {
+            // Reconcile only the attempted generation, after other writes
+            // settle. A failure while staging pages never enters this map.
+            for (const [staged, revision] of uncertain) {
+              const { sessionId, id } = staged;
+              await withKeyedLock(`obs:${sessionId}`, async () => {
+                const live = await kv.get<CompressedObservation>(KV.observations(sessionId), id).catch(() => undefined);
+                if (!revision.isCurrent()) return;
+                if (live === undefined) return deferRetainedIndex(kv, staged);
+                if (!live?.turnText || live.turnText.gen !== staged.turnText?.gen) return;
+                trackObservation(live);
+                await indexObservationSession(kv, id, sessionId).catch(() => {});
+              });
+            }
             // A sync or deletion during the restore owns the newer search entry.
             const current: Memory[] = [];
             for (const [memory, revision] of indexMems) {
               if (revision.isCurrent()) current.push(memory);
             }
-            await indexRecords(indexObs, current, kv);
+            await indexRecords([...indexObs.keys()], current, kv, indexObs);
+            if (indexObs.size) await flushIndexSave();
           } catch (err) {
             logger.warn("Import indexing failed; restart rebuild will recover", {
               error: err instanceof Error ? err.message : String(err),
             });
           } finally {
+            for (const revision of uncertain.values()) revision.release();
+            for (const revision of indexObs.values()) revision.release();
             for (const revision of indexMems.values()) revision.release();
           }
         }

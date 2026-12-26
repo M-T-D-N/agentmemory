@@ -67,13 +67,14 @@ export async function clearTurnPages(
   }
 }
 
-export async function deferTurnPageCleanup(kv: StateKV, sessionId: string, obsId: string) {
+export async function deferTurnPageCleanup(kv: StateKV, sessionId: string, obsId: string, required = false) {
   const entry = { sessionId, obsId, failedAt: new Date().toISOString() };
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       await kv.set(KV.turnPageCleanup, `${sessionId}:${obsId}`, entry);
       return;
-    } catch {
+    } catch (error) {
+      if (attempt && required) throw error;
       if (attempt) logger.warn("Could not record deferred turn page cleanup", { sessionId, obsId });
     }
   }
@@ -85,6 +86,12 @@ export async function markCaptureEventDeleted(
 ): Promise<void> {
   const key = observation?.captureKey;
   if (!observation) return;
+  // Deletion can commit without a reply. Register the cleanup before either
+  // tombstone or owner deletion. A failed delete keeps its live pages on replay.
+  if (observation.turnText) {
+    if (!observation.sessionId) throw Error("Missing retained observation session");
+    await deferTurnPageCleanup(kv, observation.sessionId, observation.id, true);
+  }
   if (!isCaptureKey(key)) return;
   const scope = captureEventScope(key);
   const existing = await kv.get<CompletedEvent>(scope, key);
@@ -108,11 +115,15 @@ export async function markCaptureEventDeleted(
 type CleanupEntry = { sessionId: string; obsId: string; failedAt: string };
 
 export async function clearDeletedTurnPages(
-  kv: StateKV, sessionId: string, id: string, manifest?: unknown, options?: { rethrow?: boolean },
+  kv: StateKV, sessionId: string, id: string, manifest?: unknown, options?: { rethrow?: boolean; missingOwner?: boolean },
 ) {
-  if (!manifest && !id.startsWith("obs_turn_")) return;
   const key = `${sessionId}:${id}`;
   try {
+    if (!manifest && !id.startsWith("obs_turn_")) {
+      if (!options?.missingOwner) return;
+      const pending = await kv.get<CleanupEntry>(KV.turnPageCleanup, key);
+      if (pending?.sessionId !== sessionId || pending.obsId !== id) return;
+    }
     await clearTurnPages(kv, sessionId, id);
     await kv.delete(KV.turnPageCleanup, key).catch(() => {});
   } catch (error) {

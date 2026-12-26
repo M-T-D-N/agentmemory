@@ -322,7 +322,7 @@ function hookAuthHeaders(endpoint) {
 }
 //#endregion
 //#region src/functions/privacy.ts
-const PRIVATE_TAG_TOKEN_RE = /<private(?=\s|>)[^>]*>|<\/private\s*>/gi;
+const PRIVATE_TAG_TOKEN_RE = /<private(?=\s|>)|<\/private\s*>/gi;
 function redactPrivateBlocks(input) {
 	const tokens = new RegExp(PRIVATE_TAG_TOKEN_RE.source, PRIVATE_TAG_TOKEN_RE.flags);
 	let out = "";
@@ -330,6 +330,11 @@ function redactPrivateBlocks(input) {
 	let depth = 0;
 	for (let match = tokens.exec(input); match; match = tokens.exec(input)) {
 		const closing = match[0].startsWith("</");
+		if (!closing) {
+			const end = input.indexOf(">", tokens.lastIndex);
+			if (end === -1) break;
+			tokens.lastIndex = end + 1;
+		}
 		if (depth === 0) {
 			if (closing) continue;
 			out += input.slice(cursor, match.index);
@@ -436,6 +441,7 @@ function sendOutcome(status, body) {
 const DEFAULT_MAX_BYTES = 5 * 1024 * 1024;
 const MIN_MAX_BYTES = 64 * 1024;
 const MAX_RECORD_BYTES = 256 * 1024;
+const MAX_RETAINED_RECORD_BYTES = 25 * 1024 * 1024;
 const DEFAULT_MAX_AGE_HOURS = 168;
 const LOCK_STALE_MS = 1e4;
 const DRAIN_LOCK_STALE_MS = 12e4;
@@ -471,7 +477,7 @@ function spoolPolicy(env = process.env) {
 		enabled: env["AGENTMEMORY_CAPTURE_SPOOL"] !== "false",
 		maxBytes,
 		maxAgeMs: maxAgeHours * 36e5,
-		maxRecordBytes: retained ? Math.min(25 * 1024 * 1024, maxBytes) : Math.min(MAX_RECORD_BYTES, Math.floor(maxBytes / 4))
+		maxRecordBytes: retained ? Math.min(MAX_RETAINED_RECORD_BYTES, maxBytes) : Math.min(MAX_RECORD_BYTES, Math.floor(maxBytes / 4))
 	};
 }
 function spoolDir(env = process.env) {
@@ -976,6 +982,22 @@ function ownsFile(file, ttl) {
 		}
 	};
 }
+async function waitForDrainLock(paths) {
+	const waiter = paths.drainLock + ".next";
+	const end = Date.now() + DRAIN_LOCK_STALE_MS + 1e3;
+	const reserve = () => tryLock(waiter, DRAIN_LOCK_STALE_MS + 2e3);
+	if (!reserve() && (existsSync(waiter) || !reserve())) return false;
+	const ownsWait = ownsFile(waiter);
+	try {
+		while (Date.now() < end && ownsWait() && fileSize(paths.file) > 0) {
+			if (tryLock(paths.drainLock, DRAIN_LOCK_STALE_MS)) return true;
+			await new Promise((resolve) => setTimeout(resolve, 150));
+		}
+		return false;
+	} finally {
+		if (ownsWait()) releaseLock(waiter);
+	}
+}
 async function drainSpool(url, send, options = {}) {
 	const policy = options.policy ?? spoolPolicy();
 	const result = {
@@ -999,11 +1021,11 @@ async function drainSpool(url, send, options = {}) {
 	try {
 		ensureDir(paths.dir);
 	} catch {}
-	const deadline = Date.now() + Math.min(options.deadlineMs || DRAIN_SEND_WINDOW_MS, DRAIN_SEND_WINDOW_MS);
-	if (!tryLock(paths.drainLock, DRAIN_LOCK_STALE_MS)) return {
+	if (!tryLock(paths.drainLock, DRAIN_LOCK_STALE_MS) && !(options.waitForDrain && await waitForDrainLock(paths))) return {
 		...result,
 		skipped: "locked"
 	};
+	const deadline = Date.now() + Math.min(options.deadlineMs || DRAIN_SEND_WINDOW_MS, DRAIN_SEND_WINDOW_MS);
 	const ownsDrain = ownsFile(paths.drainLock, DRAIN_LOCK_STALE_MS);
 	try {
 		if (options.replayRetained && !sameFile) reconcileSent(url, null, {
@@ -1077,7 +1099,7 @@ async function drainSpool(url, send, options = {}) {
 			let outcome;
 			try {
 				const replacement = {
-					bytes: sameFile ? Math.min(bytes, Math.max(MAX_RECORD_BYTES, policy.maxRecordBytes)) : 0,
+					bytes: sameFile ? Math.min(bytes, MAX_RETAINED_RECORD_BYTES) : 0,
 					valid: () => ownsDrain() && valid()
 				};
 				let limit = policy.maxRecordBytes;
@@ -1288,9 +1310,9 @@ function keepUntilDurable(eventId, body, mark, deadline) {
 	}
 	return requeued;
 }
-function startDrainChild() {
+function startDrainChild(followUp = false) {
 	if (process.env[DRAIN_CHILD_ENV] === "1") return;
-	if (!process.argv[1] || drainInProgress(REST_URL)) return;
+	if (!process.argv[1] || !followUp && drainInProgress(REST_URL)) return;
 	try {
 		const child = spawn(process.execPath, [process.argv[1]], {
 			detached: true,
@@ -1322,7 +1344,7 @@ async function captureObservation(body, timeoutMs) {
 	const encoded = JSON.stringify(payload);
 	if (largeTurn(payload, encoded) && spoolPolicy().enabled) {
 		if (appendSpool(REST_URL, eventId, payload, "large-turn").spooled) {
-			startDrainChild();
+			startDrainChild(true);
 			return "spooled";
 		}
 	}
@@ -1351,7 +1373,8 @@ async function runDrainChild() {
 		dir,
 		recovery: { url: REST_URL },
 		maxRecords: DRAIN_MAX_RECORDS,
-		deadlineMs: DRAIN_DEADLINE_MS
+		deadlineMs: DRAIN_DEADLINE_MS,
+		waitForDrain: true
 	}).catch(() => void 0);
 }
 //#endregion

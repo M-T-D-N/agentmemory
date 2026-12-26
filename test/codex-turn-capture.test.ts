@@ -734,7 +734,7 @@ it("repairs a retained access log on skip retry across local page generations", 
   expect(await target.get(KV.config, receipt!)).toBeNull();
 });
 
-it("reindexes a committed retained import after lost acknowledgement", async () => {
+it.each([false, true])("reindexes a committed retained import after lost acknowledgement, failed confirmation=%s", async failRead => {
   const { kv, send } = retained();
   const id = (await send("recoverindex", "stop", "oldimportfixture")).observationId!;
   const scope = KV.observations("s");
@@ -745,10 +745,21 @@ it("reindexes a committed retained import after lost acknowledgement", async () 
     version: VERSION, exportedAt: new Date().toISOString(), sessions: [], memories: [], summaries: [],
     observations: { s: [incoming] }, turnTextData: { s: { [id]: "newimportfixture" } },
   };
-  const set = kv.set;
+  const set = kv.set, get = kv.get;
+  let uncertain = false;
+  kv.get = async <T>(s: string, k: string) => {
+    if (s === scope && k === id && uncertain) {
+      uncertain = false;
+      throw new Error("first confirmation lost");
+    }
+    return get<T>(s, k);
+  };
   kv.set = async (s, k, v) => {
     const result = await set(s, k, v);
-    if (s === scope && k === id) throw new Error("ack lost");
+    if (s === scope && k === id) {
+      uncertain = failRead;
+      throw new Error("ack lost");
+    }
     return result;
   };
   expect(getSearchIndex().search("oldimportfixture").map(hit => hit.obsId)).toContain(id);

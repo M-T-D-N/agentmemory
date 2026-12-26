@@ -441,7 +441,8 @@ function getRebuildEmbedBatchSize(): number {
 async function indexRetained(idx: SearchIndex, kv: StateKV, obs: CompressedObservation) {
   const lease = idx.watchRevision(obs.id)
   const stillOwned = async () => {
-    const live = await kv.get<CompressedObservation>(KV.observations(obs.sessionId), obs.id)
+    const read = () => kv.get<CompressedObservation>(KV.observations(obs.sessionId), obs.id)
+    const live = await read().catch(read)
     return !!live?.turnText && live.turnText.gen === obs.turnText?.gen && live.turnText.sha256 === obs.turnText?.sha256
   }
   try {
@@ -480,7 +481,20 @@ export async function indexRecords(
     if (!obs.title || !obs.narrative) continue
     if (obs.turnText && !kv) continue
     if (obs.turnText && kv) {
-      if (!await indexRetained(idx, kv, obs)) continue
+      try {
+        if (!await indexRetained(idx, kv, obs)) continue
+      } catch {
+        // Hand off only this row. Jobs already leased for the batch still
+        // need to flush, and the remaining sessions may be healthy.
+        const rows = keywordRetry.repairs.get(obs.sessionId)?.rows ?? new Map<string, boolean>()
+        rows.set(obs.id, vectorEnabled)
+        keywordRetry.repairs.set(obs.sessionId, { rows })
+        keywordRetry.sessions.add(obs.sessionId)
+        bm25RebuildIncomplete = true
+        scheduleKeywordRetry(kv)
+        logger.warn("retained indexing deferred", { observationId: obs.id })
+        continue
+      }
     } else idx.add(obs)
     if (vectorEnabled) revisions.set(obs, idx.watchRevision(obs.id))
     count++
@@ -812,6 +826,9 @@ const KEYWORD_RETRY_MIN_PAGE_SIZE = 25
 const KEYWORD_RETRY_CONCURRENCY = 4
 
 type KeywordRetryState = {
+  // Replacements can already have a stale keyword entry. Store only IDs
+  // and whether the original batch also requested vector indexing.
+  repairs: Map<string, { rows: Map<string, boolean> }>
   memories: boolean
   sessionList: boolean
   sessions: Set<string>
@@ -824,6 +841,7 @@ type KeywordRetryState = {
 }
 
 const keywordRetry: KeywordRetryState = {
+  repairs: new Map(),
   memories: false,
   sessionList: false,
   sessions: new Set(),
@@ -871,6 +889,7 @@ function clearKeywordRetryTimer(): void {
 
 function resetKeywordRetry(): void {
   clearKeywordRetryTimer()
+  keywordRetry.repairs.clear()
   keywordRetry.generation++
   keywordRetry.memories = false
   keywordRetry.sessionList = false
@@ -940,6 +959,7 @@ async function retryKeywordRebuild(kv: StateKV, generation: number): Promise<voi
     const pending = [...keywordRetry.sessions]
     for (let batch = 0; batch < pending.length; batch += KEYWORD_RETRY_CONCURRENCY) {
       const chunk = pending.slice(batch, batch + KEYWORD_RETRY_CONCURRENCY)
+      const repairs = chunk.map(id => keywordRetry.repairs.get(id))
       const results = await Promise.all(chunk.map((id) =>
         listSessionObservations(kv, KV.observations(id), pageSize).catch(() => null)))
       if (!current()) return
@@ -948,12 +968,17 @@ async function retryKeywordRebuild(kv: StateKV, generation: number): Promise<voi
         if (!observations) continue
         let failed = false
         for (const obs of observations) {
-          if (!obs.title || !obs.narrative || idx.has(obs.id)) continue
+          const vectorRepair = repairs[i]?.rows.get(obs.id)
+          if (!obs.title || !obs.narrative || (idx.has(obs.id) && vectorRepair === undefined)) continue
           if (obs.turnText) {
             try {
               const indexed = await indexRetained(idx, kv, obs)
               if (!current()) return
               if (!indexed) continue
+              if (vectorRepair) {
+                await vectorIndexAddGuarded(obs.id, obs.sessionId, observationEmbedText(obs), { kind: "observation", logId: obs.id })
+                if (!current()) return
+              }
             } catch {
               if (!current()) return
               failed = true
@@ -963,7 +988,11 @@ async function retryKeywordRebuild(kv: StateKV, generation: number): Promise<voi
           added++
         }
         if (!current()) return
-        if (!failed) keywordRetry.sessions.delete(chunk[i])
+        // A subsequent batch can queue another repair during list or embed.
+        if (!failed && repairs[i] === keywordRetry.repairs.get(chunk[i])) {
+          keywordRetry.repairs.delete(chunk[i])
+          keywordRetry.sessions.delete(chunk[i])
+        }
       }
     }
   } catch (err) {

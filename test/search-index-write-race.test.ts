@@ -2,9 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SearchIndex } from "../src/state/search-index.js";
 import { VectorIndex } from "../src/state/vector-index.js";
 import { KV } from "../src/state/schema.js";
+import { mockKV } from "./helpers/mocks.js";
+import { writeTurnText } from "../src/functions/observation-source.js";
 import {
   backfillVectorBacklog, getPendingVectorBackfillCount, getSearchIndex,
-  indexRecords, rebuildKeywordIndex, setEmbeddingProvider, setIndexPersistence,
+  getKeywordRetryStatus, indexRecords, rebuildKeywordIndex, setEmbeddingProvider, setIndexPersistence,
   setPendingVectorBackfillCount, setVectorIndex, vectorIndexAddBatchGuarded,
   vectorIndexAddGuarded, vectorIndexRemove,
 } from "../src/functions/search.js";
@@ -20,7 +22,7 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 const oldVector = () => new Float32Array([1, 0]);
-const newVector = () => new Float32Array([0, 1]);
+const newVector = (): Float32Array => new Float32Array([0, 1]);
 const observation = (id: string, text = id): CompressedObservation => ({
   id, sessionId: "session", type: "discovery", title: text, narrative: text,
   timestamp: "2026-10-12T12:00:00.000Z", facts: [], concepts: [], files: [], importance: 5,
@@ -54,6 +56,41 @@ afterEach(() => {
 });
 
 describe("search indexing async write ownership", () => {
+  it.each([1, 2])("isolates %i failed retained owner reads and repairs both indexes", async faults => {
+    vi.useFakeTimers();
+    try {
+      const kv = mockKV();
+      const row = observation("recoverable");
+      await writeTurnText(kv as never, row, "restoredquartz");
+      const scope = KV.observations(row.sessionId);
+      await kv.set(scope, row.id, row);
+      const get = kv.get;
+      kv.get = async <T>(s: string, k: string) => {
+        if (s === scope && k === row.id && faults-- > 0) throw new Error("temporary owner read failure");
+        return get<T>(s, k);
+      };
+      const immediate = faults === 1;
+      if (!immediate) await indexRecords([observation(row.id, "stalequartz")], []);
+      const count = await indexRecords([observation("first"), row, observation("last")], [], kv as never);
+      expect(count).toBe(immediate ? 3 : 2);
+      for (const id of ["first", "last"]) {
+        expect(getSearchIndex().has(id)).toBe(true);
+        expect(vectors.has(id)).toBe(true);
+      }
+      if (!immediate) {
+        expect(getKeywordRetryStatus().failedSessions).toBe(1);
+        await vi.advanceTimersByTimeAsync(30_001);
+      }
+      expect(getKeywordRetryStatus().failedSessions).toBe(0);
+      expect(getSearchIndex().search("stalequartz")).toHaveLength(0);
+      expect(getSearchIndex().search("restoredquartz").map(hit => hit.obsId)).toContain(row.id);
+      if (!immediate) expect(embedding.embed).toHaveBeenCalledTimes(1);
+      expect(vectors.has(row.id)).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps newer keywords/vectors and deletion while accepting unaffected rows from the same old batch", async () => {
     const entered = deferred<void>();
     const pending = deferred<Float32Array[]>();

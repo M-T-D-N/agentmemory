@@ -357,6 +357,28 @@ export function registerCaptureFunctions(
 
   const ambiguousPrompt = new Error("Cannot verify clipped legacy prompt");
 
+  // In a pre-scrubbed hook replay, an old cut can end within the field
+  // name or retain punctuation that a stricter scrub now hides. Compare
+  // the rest of the visible text, even across several adjacent fields.
+  function maskedPrefix(preview: string, prompt: string) {
+    const mask = "[REDACTED_SECRET]";
+    let i = 0, j = 0;
+    while (i < preview.length) {
+      if (prompt.startsWith(mask, j)) {
+        if (!preview.startsWith(mask, i)) {
+          const cut = preview.slice(i);
+          return mask.startsWith(cut) || /^(?:[\w.-]+[ \t]*[:=]?|(?:Bearer|Basic)\s+\S*)$/i.test(cut);
+        }
+        i += mask.length;
+        j += mask.length;
+        if (j === prompt.length || /[\s,;]/.test(prompt[j])) {
+          while (i < preview.length && !/[\s,;]/.test(preview[i])) i++;
+        }
+      } else if (preview[i++] !== prompt[j++]) return false;
+    }
+    return true;
+  }
+
   // A historical prefix can disprove a replay, never prove one. Check
   // the live prefix first because clipping can split a masked field.
   function matchesPreview(input: string, preview: string) {
@@ -364,6 +386,7 @@ export function registerCaptureFunctions(
     const prefix = scrubImportText(preview).trim().normalize("NFD");
     const prompt = scrubImportText(input).trim().normalize("NFD");
     if (prompt.startsWith(prefix)) return true;
+    if (input.includes("[REDACTED_SECRET]") && maskedPrefix(prefix, prompt)) return true;
     // Canonical ordering may insert later marks before the last visible
     // mark. Those already visible must still occur in the same order.
     const marks = /(?<!\p{M})\p{M}+$/u.exec(prefix);
@@ -526,6 +549,16 @@ export function registerCaptureFunctions(
       }
     }
     const key = captureKey(payload.project, payload.sessionId, eventId);
+    // Called only by duplicate() under the observation lock. Forget may
+    // have committed its marker or deleted the row since the initial read.
+    async function repairIndex(id: string, expectedKey: string) {
+      const live = await kv.get<CompressedObservation>(KV.observations(payload.sessionId), id);
+      if (!live || live.id !== id || live.sessionId !== payload.sessionId ||
+          (live.captureKey !== expectedKey && (live.captureKey !== undefined || id.startsWith("obs_turn_")))) return;
+      const receipt = await kv.get<CompletedEvent>(eventScope(expectedKey), expectedKey);
+      if (receipt && (receipt.state === "deleted" || receipt.observationId !== id)) return;
+      await restoreIndexEntries(live, kv);
+    }
     if (input.recovery && (!turn || guardedRecovery.getStore() !== key)) {
       return { status: "rejected", eventId, error: "Missing exclusion guard", retryable: false };
     }
@@ -558,7 +591,7 @@ export function registerCaptureFunctions(
             return { status: "rejected", eventId, error: "Cannot verify Codex observation", retryable: true };
           }
           if (stored !== null) {
-            return duplicate("completed", done.observationId, stored ? () => restoreIndexEntries(stored, kv).catch(() => {}) : undefined);
+            return duplicate("completed", done.observationId, stored ? () => repairIndex(stored.id, key).catch(() => {}) : undefined);
           }
           storedObservationId = done.observationId;
           logger.warn("capture event was marked stored but its observation is missing, storing it again", {
@@ -580,7 +613,7 @@ export function registerCaptureFunctions(
           .catch(error => error === ambiguousPrompt ? ambiguousPrompt : null);
         if (stored instanceof Error) return { status: "rejected", eventId, error: stored.message, retryable: true };
         if (stored === null) return { status: "rejected", eventId, error: "Incomplete turn text", retryable: true };
-        if (stored) return duplicate("completed", stored.id, () => restoreIndexEntries(stored, kv).catch(() => {}));
+        if (stored) return duplicate("completed", stored.id, () => repairIndex(stored.id, prior).catch(() => {}));
       }
       if (!turn && clientEventId && !storedObservationId) {
         const legacy = await legacyPromptCapture(payload, key);

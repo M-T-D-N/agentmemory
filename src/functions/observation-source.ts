@@ -280,7 +280,8 @@ export async function restoreObservation(
     await kv.set(scope, row.id, staged);
   } catch (error) {
     // The store may have committed before the reply was lost. An unknown result needs both copies.
-    const committed = await kv.get<CompressedObservation>(scope, row.id).catch(() => undefined);
+    const confirm = () => kv.get<CompressedObservation>(scope, row.id);
+    const committed = await confirm().catch(confirm).catch(() => undefined);
     if (committed !== undefined) await reclaimPages(kv, staged, ref.gen, committed?.turnText?.gen === ref.gen);
     else await deferTurnPageCleanup(kv, row.sessionId, row.id);
     if (committed && committed.turnText?.gen === ref.gen) await onLostAck?.(committed);

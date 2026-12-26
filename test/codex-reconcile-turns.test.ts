@@ -10,6 +10,9 @@ import { captureKey, codexEvent } from "../src/capture/event-id.js";
 import { captureEventScope, guardedRecovery } from "../src/capture/event-record.js";
 import type { CompressedObservation, HookPayload } from "../src/types.js";
 import { registerObserveFunction } from "../src/functions/observe.js";
+import { scrubImportText, stripPrivateData } from "../src/functions/privacy.js";
+import { getSearchIndex } from "../src/functions/search.js";
+import { withKeyedLock } from "../src/state/keyed-mutex.js";
 import { KV } from "../src/state/schema.js";
 import { mockKV, mockSdk } from "./helpers/mocks.js";
 
@@ -247,6 +250,60 @@ it.each([
   const { kv, send } = await clippedBeforeUpgrade(message, visible);
   expect(await send(replay)).toMatchObject({ status: "rejected", retryable: true });
   expect(await kv.listKeys(KV.observations("s"))).toHaveLength(1);
+});
+
+it.each(["sk-" + "x".repeat(20), "password=canary"])("keeps a stable prompt identity across adjacent fields %s", async tail => {
+  const text = "inspect AKIA" + "1".repeat(16) + tail;
+  const clean = scrubImportText(text);
+  expect(clean).toBe("inspect [REDACTED_SECRET][REDACTED_SECRET]");
+  expect(scrubImportText(clean)).toBe(clean);
+  expect(scrubImportText(stripPrivateData(text))).toBe(clean);
+  const { send, recover, kv } = legacyPrompt(text);
+  const original = await send();
+  expect(await send(clean)).toMatchObject({ status: "duplicate", observationId: original.observationId });
+  expect(await recover()).toMatchObject({ confirmed: 1 });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(1);
+});
+
+it.each(["legacy", "retained", "current", "marked"])("does not revive a forgotten %s observation while waiting to repair its index", async path => {
+  const { kv, publish, send, rec } = legacyPrompt("racing deletion", path === "retained");
+  if (path !== "current") await publish();
+  const id = path === "current" ? (await send()).observationId! : rec.observationId;
+  const scope = KV.observations("s");
+  const { captureKey: key } = (await kv.get<CompressedObservation>(scope, id))!;
+  const get = kv.get;
+  let observed!: () => void;
+  const ready = new Promise<void>(resolve => { observed = resolve; });
+  kv.get = async <T>(s: string, k: string) => {
+    const value = await get<T>(s, k);
+    if (s === scope && k === id) observed();
+    return value;
+  };
+  let replay!: Promise<CaptureResult>;
+  await withKeyedLock("obs:s", async () => {
+    replay = send();
+    await ready;
+    await kv.set(captureEventScope(key!), key!, { state: "deleted", observationId: id, sessionId: "s" });
+    if (path !== "marked") await kv.delete(scope, id);
+    getSearchIndex().remove(id);
+  });
+  expect(await replay).toMatchObject({ status: "duplicate", observationId: id });
+  expect(getSearchIndex().has(id)).toBe(false);
+});
+
+it.each([
+  ["password=canary words", "pass"],
+  ["DEMO_PASSWORD=canary", "DEMO_PASSWORD="],
+  ["Bearer abcdefghi", "Bearer abc"],
+  ["password=" + "x".repeat(25) + "!tail next", "[REDACTED_SECRET]!tail n"],
+  ["password=" + "x".repeat(30) + "!tail next, auth: q", "[REDACTED_SECRET]!tail next, aut"],
+  ["password=" + "x".repeat(30) + "!tail next, token=" + "y".repeat(30), "[REDACTED_SECRET]!tail next, [RED"],
+])("defers pre-scrubbed hook replays at a clipped %s field", async (field, cut) => {
+  const input = "check\r\n" + field + " end";
+  const { send, kv } = await clippedBeforeUpgrade(input, "check\r\n" + cut);
+  expect(await send(scrubImportText(input))).toMatchObject({ status: "rejected", retryable: true });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(1);
+  expect(await send("other [REDACTED_SECRET]")).toMatchObject({ status: "accepted" });
 });
 
 it("accepts a change after a complete redaction marker in the visible prefix", async () => {

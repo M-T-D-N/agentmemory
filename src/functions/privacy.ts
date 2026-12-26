@@ -72,6 +72,19 @@ export function stripSecrets(input: string): string {
 }
 
 function redactSecrets(input: string, importing: boolean): string {
+  // Masking one value can expose a word boundary for the next. The hook,
+  // worker and importer must agree even when the hook already scrubbed it.
+  let text = input;
+  for (let pass = 0; pass < 4; pass++) {
+    const clean = redactPass(text, importing);
+    if (clean === text) return clean;
+    text = clean;
+  }
+  // Never return a partially scrubbed or unstable value.
+  return "[REDACTED_SECRET]";
+}
+
+function redactPass(input: string, importing: boolean): string {
   let result = input.replace(new RegExp(PRIVATE_KEY_BLOCK_RE.source, PRIVATE_KEY_BLOCK_RE.flags), "[REDACTED_SECRET]");
   result = result.replace(new RegExp(URL_CREDENTIALS_RE.source, URL_CREDENTIALS_RE.flags), "[REDACTED_SECRET]@");
   result = result.replace(JSON_CREDENTIAL_RE, '$1[REDACTED_SECRET]"');

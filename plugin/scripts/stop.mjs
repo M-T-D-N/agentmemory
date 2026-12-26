@@ -107,6 +107,15 @@ function scrubImportText(text) {
 	return stripImportData(text.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "").normalize("NFC"));
 }
 function redactSecrets(input, importing) {
+	let text = input;
+	for (let pass = 0; pass < 4; pass++) {
+		const clean = redactPass(text, importing);
+		if (clean === text) return clean;
+		text = clean;
+	}
+	return "[REDACTED_SECRET]";
+}
+function redactPass(input, importing) {
 	let result = input.replace(new RegExp(PRIVATE_KEY_BLOCK_RE.source, PRIVATE_KEY_BLOCK_RE.flags), "[REDACTED_SECRET]");
 	result = result.replace(new RegExp(URL_CREDENTIALS_RE.source, URL_CREDENTIALS_RE.flags), "[REDACTED_SECRET]@");
 	result = result.replace(JSON_CREDENTIAL_RE, "$1[REDACTED_SECRET]\"");

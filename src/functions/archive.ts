@@ -16,7 +16,7 @@ import { createGraphIndexReader } from "../state/graph-retrieval-index.js";
 import { addSessionToProjectIndex, removeSessionFromProjectIndex } from "../state/session-index.js";
 import { indexObservationSession, shardFor, unindexObservationSession } from "../state/obs-index.js";
 import { recordAudit } from "./audit.js";
-import { persistGraphRecords } from "../state/graph-ingestion.js";
+import { checkArchiveRow, persistGraphRecords } from "../state/graph-ingestion.js";
 import { address, digest, lifecycle, lifecycleLocks, eventAddresses, graphOwnerProject,
   sessionVault, imageVault, type ObservationVault } from "./lifecycle.js";
 import { flushIndexSave, getSearchIndex, indexRecords, vectorIndexRemove } from "./search.js";
@@ -362,6 +362,26 @@ async function transition(root: StateKV, d: Input, sid: string) {
       }
     }
   }
+  const applyGraph = async (checkOnly: boolean) => {
+    const active = items.filter(x => !deferred.has(x.row));
+    await persistGraphRecords(
+      kv,
+      active.filter(x => x.row.scope === KV.graphNodes).map(x => x.value as GraphNode),
+      active.filter(x => x.row.scope === KV.graphEdges).map(x => x.value as GraphEdge),
+      {
+        archive: {
+          checkOnly, remove: !restoring,
+          history: active
+            .filter(x => x.row.scope === KV.graphEdgeHistory)
+            .map(({ row, value }) => ({ scope: row.scope, key: row.id, value: restoring ? value : null })),
+        },
+      },
+    );
+  };
+  if (graph) {
+    if (!restoring) for (const { row, value } of items) checkArchiveRow(row.scope, row.id, value);
+    await applyGraph(true);
+  }
   await kv.set(KV.lifecycle, "active", true);
   if (graph) await kv.set(KV.lifecycle, GRAPH_TRANSITION, id);
   await kv.set(KV.lifecycle, id, { ...state, at, input, phase: restoring ? "restoring" : "moving",
@@ -382,22 +402,7 @@ async function transition(root: StateKV, d: Input, sid: string) {
       if (digest(await kv.get(KV.archiveRows, vault(row))) !== row.hash) return conflict();
     }
   }
-  if (graph) {
-    const active = items.filter((x) => !deferred.has(x.row));
-    await persistGraphRecords(
-      kv,
-      active.filter((x) => x.row.scope === KV.graphNodes).map((x) => x.value as GraphNode),
-      active.filter((x) => x.row.scope === KV.graphEdges).map((x) => x.value as GraphEdge),
-      {
-        archive: {
-          remove: !restoring,
-          history: active
-            .filter((x) => x.row.scope === KV.graphEdgeHistory)
-            .map(({ row, value }) => ({ scope: row.scope, key: row.id, value: restoring ? value : null })),
-        },
-      },
-    );
-  }
+  if (graph) await applyGraph(false);
   const ownerKeys: string[] = [];
   for (const { row, value } of items) {
     if (graph) continue;

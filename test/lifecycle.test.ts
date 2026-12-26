@@ -849,6 +849,51 @@ it("R1-B transfers shared edges even without a snapshot", async () => {
   expect(await kv.get(KV.graphNodeDegree, "a")).toBe(1);
   expect(await r.finish()).toBe(true);
 });
+it.each([1, 2])("R5 compacts an oversized journal with %s large nodes without losing rows or stranding the transition", async count => {
+  const { kv, move } = await graphFixture();
+  const { assertGraphWritable } = await import("../src/state/graph-generation.js");
+  const snapshot = (await kv.get<import("../src/types.js").GraphSnapshot>(KV.graphSnapshot, "current"))!;
+  const nodes = snapshot.topNodes.map((n, i) => i < count ? { ...n, properties: { details: "가".repeat(1500000) } } : n);
+  for (const n of nodes) await kv.set(KV.graphNodes, n.id, n);
+  await kv.set(KV.graphSnapshot, "current", { ...snapshot, topNodes: nodes });
+  const original = kv.set.bind(kv);
+  const sizes: number[] = [];
+  vi.spyOn(kv, "set").mockImplementation(async (s, k, v) => {
+    if (s === KV.graphSnapshot) sizes.push(Buffer.byteLength(JSON.stringify(v)));
+    await original(s, k, v);
+  });
+  const hidden = await move("e");
+  expect(hidden).toMatchObject({ success: true });
+  await assertGraphWritable(kv);
+  expect(await kv.get(KV.graphSnapshot, "current")).toMatchObject({ stats: { totalEdges: 0 } });
+  if (count === 2) expect(await kv.get(KV.graphSnapshot, "current")).toMatchObject({ sampleIncomplete: true });
+  expect(await move("e", hidden.fingerprint)).toMatchObject({ success: true });
+  expect(await kv.get(KV.graphSnapshot, "current")).toMatchObject({ stats: { totalEdges: 1 } });
+  for (const n of nodes) expect(await kv.get(KV.graphNodes, n.id)).toEqual(n);
+  expect(Math.max(...sizes)).toBeLessThanOrEqual(8388608);
+  await assertGraphWritable(kv);
+});
+
+it("R5 plans derived writes before acquiring an archive hold", async () => {
+  const { kv, move } = await graphFixture();
+  const key = JSON.stringify(["adjacency", "a"]);
+  await kv.set(KV.graphMembership, key, { ids: ["e", "x".repeat(8388608)] });
+  expect(await move("e")).toMatchObject({ success: false, error: expect.stringContaining("8 MiB") });
+  expect(await kv.get(KV.graphEdges, "e")).toBeTruthy();
+  expect(await kv.listKeys(KV.lifecycle)).toEqual([]);
+  expect(await kv.listKeys(KV.archiveRows)).toEqual([]);
+});
+
+it("R5 refuses an unjournalable history row before acquiring any archive holds", async () => {
+  const { kv, move } = await graphFixture();
+  const edge = (await kv.get<import("../src/types.js").GraphEdge>(KV.graphEdges, "e"))!;
+  await kv.set(KV.graphEdgeHistory, "e", { ...edge, note: "가".repeat(2800000) });
+  expect(await move("e")).toMatchObject({ success: false, error: expect.stringContaining("8 MiB") });
+  expect(await kv.get(KV.graphEdges, "e")).toEqual(edge);
+  expect(await kv.listKeys(KV.lifecycle)).toEqual([]);
+  expect(await kv.listKeys(KV.archiveRows)).toEqual([]);
+});
+
 it("R1-B bounds hub and large history journals by count and encoded size", async () => {
   const { kv } = await graphFixture();
   const { persistGraphRecords } = await import("../src/state/graph-ingestion.js");
@@ -1191,6 +1236,24 @@ it("R4 does not rank an unlisted old capture above a newer indexed capture on re
   const hidden = await move("observation", "a");
   expect(await move("observation", "a", hidden.fingerprint)).toMatchObject({ success: true });
   expect(await search()).toEqual([expect.objectContaining({ observationId: "b" })]);
+});
+
+it("R5 preserves explicit image ranks across sessions when expanding a legacy owner", async () => {
+  const { kv, move, ref, search } = visionFixture();
+  await kv.set(KV.sessions, "s", { ...session, observationCount: 2 });
+  await kv.set(KV.sessions, "other", { ...session, id: "other" });
+  for (const [sessionId, id, day] of [["s", "a", "01"], ["other", "b", "02"], ["s", "c", "03"]]) {
+    await kv.set(KV.observations(sessionId), id, { id, timestamp: "2026-12-" + day + "T00:00:00Z", sessionId, imageRef: ref });
+  }
+  const older = { sessionId: "other", observationId: "b" };
+  const newest = { sessionId: "s", observationId: "c" };
+  await kv.set(KV.imageEmbeddings, ref, { imageRef: ref, vector: [1], owners: [{ sessionId: "s" }, older, newest] });
+  const hidden = await move("observation", "a");
+  expect(hidden).toMatchObject({ success: true });
+  expect(await search()).toEqual([expect.objectContaining(newest)]);
+  expect(await kv.get(KV.imageEmbeddings, ref)).toMatchObject({ owners: [older, newest] });
+  expect(await move("observation", "a", hidden.fingerprint)).toMatchObject({ success: true });
+  expect(await search()).toEqual([expect.objectContaining(newest)]);
 });
 
 it.each(["a", "b"])("R4 preserves a shared legacy vector and its newest capture when archiving %s", async id => {

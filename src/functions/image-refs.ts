@@ -212,7 +212,11 @@ export async function moveImageOwner(
     const legacy = (o: ImageOwner) => !o.observationId && o.sessionId === session;
     if (owners.some(legacy)) {
       const captures = await expandSessionOwner(kv, filePath, session, id, timestamp);
-      const expanded = owners.flatMap(o => legacy(o) ? captures : [o]);
+      // A legacy session token fills only gaps. An explicitly indexed capture
+      // keeps its position relative to newer and older owners in other sessions.
+      const explicit = new Set(owners.filter(o => !o.sessionId || o.sessionId === session).map(o => o.observationId));
+      const missing = captures.filter(o => !explicit.has(o.observationId));
+      const expanded = owners.flatMap(o => legacy(o) ? missing : [o]);
       owners = [...new Map(expanded.map(o => [ownerKey(o), o])).values()];
     }
     const matches = (o: ImageOwner) => o.observationId === id && (!o.sessionId || o.sessionId === session);

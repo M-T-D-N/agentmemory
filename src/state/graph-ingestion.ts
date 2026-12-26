@@ -10,12 +10,26 @@ export interface GraphIngestionOptions {
   mode?: "merge" | "skip" | "lww";
   replace?: boolean;
   /** Internal lifecycle operation. Journal each bounded batch of the verified set. */
-  archive?: { remove: boolean; history: GraphMutationWrite[] };
+  archive?: { remove: boolean; history: GraphMutationWrite[]; checkOnly?: boolean };
 }
 
 const TOP_N = 500;
 const BATCH_SIZE = 50;
 const MAX_SNAPSHOT_EDGES = 2000;
+const JOURNAL_BYTES = 8 * 1024 * 1024;
+const OVERSIZE = "Graph reconciliation batch exceeds the 8 MiB state payload budget; reduce graph record size";
+
+export function checkArchiveRow(scope: string, key: string, value: unknown) {
+  // Even a one-row restore needs to fit this absolute write.
+  if (Buffer.byteLength(JSON.stringify({ scope, key, value })) > JOURNAL_BYTES) throw Error(OVERSIZE);
+}
+
+function omitSample(snapshot: GraphSnapshot) {
+  snapshot.topNodes = [];
+  snapshot.topEdges = [];
+  snapshot.topDegrees = {};
+  snapshot.sampleIncomplete = true;
+}
 const nodeKey = (node: GraphNode) => `${node.type}|${node.name}`;
 const edgeKey = (edge: GraphEdge) => `${edge.sourceNodeId}|${edge.targetNodeId}|${edge.type}`;
 const membershipKey = (scope: string, key: string) => JSON.stringify([scope, key]);
@@ -86,6 +100,9 @@ export async function persistGraphRecords(
     const history = options.archive?.history ?? [];
     if (history.some(write => write.scope !== KV.graphEdgeHistory)) throw new Error("Invalid history row");
     const total = records.length + history.length;
+    // A read-only pass under graph:persist must plan subsequent batches
+    // against the writes of earlier batches without publishing any of them.
+    const preview = options.archive?.checkOnly ? new Map<string, GraphMutationWrite>() : undefined;
     let batchSize = BATCH_SIZE;
     for (let offset = 0; offset < total;) {
       const counters = { ...result };
@@ -94,7 +111,8 @@ export async function persistGraphRecords(
         const next = structuredClone(snapshot);
         const writes = new Map<string, GraphMutationWrite>();
         const get = async <T>(scope: string, key: string): Promise<T | null> => {
-          const staged = writes.get(JSON.stringify([scope, key]));
+          const id = JSON.stringify([scope, key]);
+          const staged = writes.get(id) ?? preview?.get(id);
           return staged ? staged.value as T | null : target.get<T>(scope, key);
         };
         const set = (scope: string, key: string, value: unknown) => {
@@ -230,9 +248,21 @@ export async function persistGraphRecords(
         const pending = { ...before, dirty: true, pendingMutation: { writes: [...writes.values()], snapshot: next } };
         // Absolute writes make replay idempotent even if the engine committed a
         // write whose response was lost. The final snapshot clears the journal.
-        if (Buffer.byteLength(JSON.stringify(pending), "utf8") > 8 * 1024 * 1024) {
-          if (options.archive && batchSize > 1) return null;
-          throw new Error("Graph reconciliation batch exceeds the 8 MiB state payload budget; reduce graph record size");
+        const oversized = () => Buffer.byteLength(JSON.stringify(pending), "utf8") > JOURNAL_BYTES;
+        if (oversized()) {
+          if (!options.archive) throw Error(OVERSIZE);
+          // Recovery installs the next snapshot. Omit the old sample first,
+          // then the new sample if necessary. Never truncate canonical rows.
+          omitSample(pending);
+          if (oversized()) omitSample(next);
+          if (oversized()) {
+            if (Math.min(batchSize, total - offset) > 1) return null;
+            throw Error(OVERSIZE);
+          }
+        }
+        if (preview) {
+          for (const [id, write] of writes) preview.set(id, write);
+          return next;
         }
         await target.set(KV.graphSnapshot, "current", pending);
         for (const write of writes.values()) {
@@ -245,7 +275,7 @@ export async function persistGraphRecords(
       if (!batch) {
         // Nothing has been published yet. Replan this range with a smaller journal.
         Object.assign(result, counters);
-        batchSize = Math.floor(batchSize / 2);
+        batchSize = Math.floor(Math.min(batchSize, total - offset) / 2);
         continue;
       }
       snapshot = batch;

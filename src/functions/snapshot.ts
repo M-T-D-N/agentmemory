@@ -611,6 +611,8 @@ export function registerSnapshotFunction(
         if (invalid) return { success: false, error: invalid };
         if (!await allowsArchive(kv,archive)) return {success:false,error:"replay_blocked"};
         validateGraphRecords(archive.graphNodes ?? [], archive.graphEdges ?? []);
+        if ((archive.graphNodes?.length || archive.graphEdges?.length) && await graphArchivePending(kv))
+          return { success: false, error: "archive_in_progress" };
         const memoryIds = new Set<string>();
         const observationSessions = new Map<string, string>();
         const imageVectors = archive.keyed?.[KV.imageEmbeddings] ?? {};

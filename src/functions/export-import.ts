@@ -561,7 +561,8 @@ export function createImporter(
       if (snapshot?.checkOnly && strategy === "merge" && await conflictsWithRetained(kv, importData.observations)) {
         return { success: false, error: RETAINED_CONFLICT };
       }
-      if (strategy === "replace" && await graphArchivePending(kv)) return { success: false, error: "archive_in_progress" };
+      if ((strategy === "replace" || importData.graphNodes?.length || importData.graphEdges?.length) &&
+          await graphArchivePending(kv)) return { success: false, error: "archive_in_progress" };
       if (!await allowsArchive(kv, importData)) return {success:false,error:"replay_blocked"};
       if (snapshot?.checkOnly) {
         for (const rows of Object.values(importData.observations)) {

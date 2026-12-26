@@ -100,6 +100,28 @@ afterEach(() => {
 });
 
 describe("Git snapshot ingestion", () => {
+  it.each(["snapshot", "merge", "skip"] as const)("R5 preflights a pending graph transition before %s writes", async method => {
+    const r = await setup();
+    const { GRAPH_TRANSITION } = await import("../src/state/graph-generation.js");
+    const { createImporter } = await import("../src/functions/export-import.js");
+    const owner = "f".repeat(64);
+    await r.kv.set(KV.lifecycle, "active", true);
+    await r.kv.set(KV.lifecycle, GRAPH_TRANSITION, owner);
+    await r.kv.set(KV.lifecycle, owner, { phase: "moving", rows: [{ scope: KV.graphNodes, id: "unrelated" }] });
+    const key = method === "skip" ? "new" : "existing";
+    const live = memory("existing", "live");
+    await r.kv.set(KV.memories, live.id, live);
+    const data: import("../src/types.js").ExportData = { version: VERSION, exportedAt: timestamp, memories: [memory(key, "overwrite")],
+      sessions: [], observations: {}, summaries: [], graphNodes: [node("incoming")] };
+    const result = method === "snapshot"
+      ? await r.call("mem::snapshot-restore", { commitHash: r.archive(data), mode: "merge" })
+      : await createImporter(r.kv)({ exportData: data, strategy: method });
+    expect(await r.kv.get(KV.memories, live.id)).toEqual(live);
+    expect(await r.kv.get(KV.memories, "new")).toBeNull();
+    expect(result).toMatchObject({ success: false, error: "archive_in_progress" });
+    expect(await r.kv.get(KV.graphNodes, "incoming")).toBeNull();
+  });
+
   it.each(["merge", "replace"])("preserves CRLF turn bytes under Git text attributes on %s", async mode => {
     const r = await setup();
     r.archive({});

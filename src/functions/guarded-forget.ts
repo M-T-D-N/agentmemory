@@ -1,6 +1,7 @@
 import { type IIIClient } from "iii-sdk";
 import { getEnvVar } from "../config.js";
 import {
+  cancelForgottenCaptures,
   captureEventScope,
   clearTurnPages,
   isCaptureKey,
@@ -9,7 +10,7 @@ import {
 } from "../capture/event-record.js";
 import { KV } from "../state/schema.js";
 import type { StateKV } from "../state/kv.js";
-import type { Session, CompressedObservation, Memory } from "../types.js";
+import type { Session, CompressedObservation, Memory, ArchiveManifest } from "../types.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { removeSessionFromProjectIndex } from "../state/session-index.js";
 import { indexObservationSession, shardFor, unindexObservationSession } from "../state/obs-index.js";
@@ -18,7 +19,7 @@ import { recordAudit } from "./audit.js";
 import { deleteFacetsForTargets } from "./facets.js";
 import { forgetInSession } from "./session-title.js";
 import { getSearchIndex, vectorIndexRemove, flushIndexSave, indexRecords } from "./search.js";
-import { address, blocked, digest, lifecycle, lifecycleLocks, eventAddresses } from "./lifecycle.js";
+import { address, blocked, digest, lifecycle, lifecycleLocks, eventAddresses, sessionVault, imageVault, type ObservationVault } from "./lifecycle.js";
 
 export interface ForgetInput {
   sessionId?: string;
@@ -42,6 +43,7 @@ type Target = {
   key?: string;
   images?: string[];
   events?: string[];
+  archive?: { id: string; manifestHash: string; keys: string[]; evidence: string };
 };
 type Plan = {
   project: string;
@@ -50,6 +52,7 @@ type Plan = {
   targets: Target[];
   missing: string[];
   whole: boolean;
+  metadataHash?: string;
 };
 
 // A prompt without cwd may have a durable receipt but no implicit session header.
@@ -119,7 +122,40 @@ async function preview(kv: StateKV, input: ForgetInput): Promise<Plan> {
       events: eventAddresses(project, session, row),
     });
   }
+  let metadataHash: string | undefined;
   if (whole) {
+    const metadata = await kv.get<ObservationVault>(KV.archiveRows, sessionVault(project, session));
+    if (metadata) {
+      if (metadata.header.project !== project || metadata.header.id !== session) throw Error("owner_conflict");
+      metadataHash = digest(metadata);
+      for (const holder of [...metadata.holders].sort()) {
+        const manifest = await kv.get<ArchiveManifest>(KV.lifecycle, holder);
+        const row = manifest?.rows.find(r => r.scope === bucket);
+        if (!manifest || !row || manifest.phase !== "hidden" || manifest.project !== project ||
+            holder !== address(project, "observation", row.id, session) ||
+            digest([project,holder,manifest.generation,manifest.rows,manifest.op]) !== manifest.fingerprint ||
+            targets.some(t => t.kind === "observation" && t.id === row.id)) throw Error("archive_conflict");
+        const vault = (r: typeof row) => digest([holder,manifest.fingerprint,r.scope,r.id]);
+        const obs = await kv.get<CompressedObservation>(KV.archiveRows, vault(row));
+        if (!obs || obs.sessionId !== session || obs.id !== row.id || digest(obs) !== row.hash)
+          throw Error("archive_conflict");
+        const images = [...new Set([obs.imageData, obs.imageRef].filter((x): x is string => !!x))];
+        const keys = manifest.rows.map(vault);
+        const hashes: string[] = [];
+        for (const key of keys) hashes.push(digest(await kv.get(KV.archiveRows, key)));
+        for (const image of images) {
+          const key = imageVault(vault(row), image);
+          keys.push(key);
+          hashes.push(digest(await kv.get(KV.archiveRows, key)));
+        }
+        const pages = KV.turnText(session, row.id);
+        for (const page of (await kv.listKeys(pages)).sort())
+          hashes.push(digest([page,await kv.get(pages,page)]));
+        targets.push({kind:"observation",id:row.id,hash:row.hash,key:obs.captureKey,images,
+          events:eventAddresses(project,session,obs),
+          archive:{id:holder,manifestHash:digest(manifest),keys,evidence:digest(hashes)}});
+      }
+    }
     const summary = await kv.get(KV.summaries, session);
     if (summary) targets.push({ kind: "summary", id: session, hash: digest(summary) });
     if (owner) targets.push({ kind: "session", id: session, hash: digest(owner) });
@@ -131,11 +167,12 @@ async function preview(kv: StateKV, input: ForgetInput): Promise<Plan> {
     owner,
     whole,
     targets,
+    metadataHash,
     missing,
     input.repairEmpty ?? false,
     input.replacement ?? null,
   ]);
-  return { project, session, whole, targets, missing, fingerprint };
+  return { project, session, whole, targets, missing, fingerprint, metadataHash };
 }
 
 async function repair(
@@ -222,6 +259,7 @@ async function repair(
 }
 
 interface Receipt {
+  through?: number;
   guard: boolean;
   at: string;
   repairedHash?: string;
@@ -244,8 +282,20 @@ async function commitForget(kv: StateKV, sdk: IIIClient, op: string, receipt: Re
         : kind === "summary"
           ? KV.summaries
           : bucket;
+  const archived = new Set<string>();
+  if (whole) {
+    const metadata = await kv.get(KV.archiveRows, sessionVault(project, session));
+    if (metadata && digest(metadata) !== receipt.plan.metadataHash) return reject("version_conflict");
+  }
   for (const t of targets) {
+    if (t.archive) {
+      const manifest = await kv.get<{ op: string }>(KV.lifecycle, t.archive.id);
+      if (manifest && manifest.op !== op && digest(manifest) !== t.archive.manifestHash)
+        return reject("version_conflict");
+      archived.add(t.archive.id);
+    }
     const row = await kv.get(scope(t.kind), t.id);
+    if (t.archive && row) return reject("version_conflict");
     if (row && digest(row) !== t.hash) return reject("version_conflict");
   }
   const currentOwner = session ? await kv.get<Session>(KV.sessions, session) : null;
@@ -264,11 +314,24 @@ async function commitForget(kv: StateKV, sdk: IIIClient, op: string, receipt: Re
     } else if (t.kind === "memory") markers.add(address(project, t.kind, t.id));
   }
   for (const k of markers) {
-    const old = await kv.get<{ op: string }>(KV.lifecycle, k);
-    if (old && old.op !== op) return reject("decision_conflict");
+    const old = await kv.get<{ op: string; parent?: string }>(KV.lifecycle, k);
+    if (old && old.op !== op && !archived.has(k) && !(old.parent && archived.has(old.parent)))
+      return reject("decision_conflict");
   }
   await kv.set(KV.lifecycle, "active", true);
+  if (whole && receipt.through === undefined) {
+    const prior = await kv.get<{forgottenAtMs:number}>(KV.captureSessionForgotten, session);
+    receipt.through = Math.max(Date.now(), (prior?.forgottenAtMs ?? 0) + 1);
+  }
   await kv.set(KV.lifecycle, op, receipt);
+  if (whole && receipt.through !== undefined) {
+    const prior = await kv.get<{forgottenAtMs:number}>(KV.captureSessionForgotten, session);
+    if (!prior || prior.forgottenAtMs < receipt.through) {
+      await kv.set(KV.captureSessionForgotten, session, {
+        sessionId: session, forgottenAtMs: receipt.through, forgottenAt: new Date(receipt.through).toISOString(),
+      });
+    }
+  }
   const decision = { project, session, op, generation: fingerprint };
   for (const k of markers) await kv.set(KV.lifecycle, k, decision);
   const { decrementImageRef } = await import("./image-refs.js");
@@ -276,9 +339,18 @@ async function commitForget(kv: StateKV, sdk: IIIClient, op: string, receipt: Re
     if (t.kind === "observation") {
       if (!whole) await (await forgetInSession(kv, session, t.id)).remove();
       await markCaptureEventDeleted(kv, { id: t.id, sessionId: session, captureKey: t.key });
-      await clearTurnPages(kv, session, t.id);
     }
-    await kv.delete(scope(t.kind), t.id);
+    if (t.archive) {
+      for (const key of t.archive.keys) await kv.delete(KV.archiveRows, key);
+      if (!receipt.guard) {
+        for (const key of t.events ?? []) {
+          if ((await kv.get<{parent?:string}>(KV.lifecycle,key))?.parent === t.archive.id)
+            await kv.delete(KV.lifecycle,key);
+        }
+        await kv.delete(KV.lifecycle, t.archive.id);
+      }
+    } else await kv.delete(scope(t.kind), t.id);
+    if (t.kind === "observation") await clearTurnPages(kv, session, t.id);
     if (t.kind === "session") {
       await kv.delete(KV.summaryRepairs, session);
       await kv.delete(KV.graphCoverage, session);
@@ -289,9 +361,6 @@ async function commitForget(kv: StateKV, sdk: IIIClient, op: string, receipt: Re
       vectorIndexRemove(t.id);
       if (t.kind === "memory") await kv.delete(KV.accessLog, t.id);
       else await unindexObservationSession(kv, t.id);
-      await deleteFacetsForTargets(kv, [t.id], {
-        targetTypes: t.kind === "memory" ? ["memory"] : ["memory", "observation"],
-      });
       for (const image of t.images ?? [])
         await decrementImageRef(
           kv,
@@ -301,6 +370,13 @@ async function commitForget(kv: StateKV, sdk: IIIClient, op: string, receipt: Re
           "release:" + digest([op, fingerprint, t.kind, t.id, image]),
         );
     }
+  }
+  if (whole && receipt.plan.metadataHash) await kv.delete(KV.archiveRows, sessionVault(project, session));
+  for (const kind of ["memory","observation"] as const) {
+    const ids = targets.filter(t => t.kind === kind).map(t => t.id);
+    if (ids.length) await deleteFacetsForTargets(kv, ids, {
+      targetTypes: kind === "memory" ? ["memory"] : ["memory", "observation"],
+    });
   }
   await flushIndexSave();
   if (targets.length)
@@ -362,7 +438,12 @@ export function guardedForget(
             !data.observationIds.every(valid)))
       )
         return reject("invalid_selector");
+      const session = data.sessionId ?? "";
+      const owner = session ? await kv.get<Session>(KV.sessions, session) : null;
+      const hasArchives = owner && !data.observationIds && !data.memoryId &&
+        await kv.get(KV.archiveRows, sessionVault(owner.project, session));
       if (
+        !hasArchives &&
         data.project === undefined &&
         !mode() &&
         !data.dryRun &&
@@ -371,54 +452,68 @@ export function guardedForget(
         !data.requestId
       )
         return legacy(data);
-      const session = data.sessionId ?? "";
-      const owner = session ? await kv.get<Session>(KV.sessions, session) : null;
+      let through: number | undefined;
+      const commit = async (op: string, receipt: Receipt) => {
+        try {
+          return await commitForget(kv, sdk, op, receipt);
+        } finally {
+          through = receipt.through;
+        }
+      };
       const memory = data.memoryId ? await kv.get<Memory>(KV.memories, data.memoryId) : null;
-      return await withKeyedLock(
-        "lifecycle:project:" +
-          (owner?.project ??
-            (await ownerProject(kv, session, data.observationIds)) ??
-            (memory ? memory.project || "global" : data.project ?? "")),
-        () =>
-          lifecycleLocks(session ? [session] : [], data.memoryId, false, async () => {
-            const request = digest(data);
-            const op = "forget:" + digest(data.requestId ?? request);
-            const receipt = await kv.get<Receipt>(KV.lifecycle, op);
-            if (!data.dryRun && receipt && (data.requestId || !receipt.result)) {
-              if (request !== receipt.input) return reject("request_conflict");
-              if (receipt.result) return receipt.result;
-              if (receipt.repairedHash) return repair(kv, data, receipt.plan, op, request, receipt);
-              return commitForget(kv, sdk, op, receipt);
-            }
-            const plan = await preview(kv, data);
-            if (!plan.targets.length && !data.dryRun && !data.fingerprint && !data.repairEmpty) {
-              return { success: true, deleted: 0, notFound: plan.missing, failed: 0, cleanupFailed: 0 };
-            }
-            const count = (kind: Target["kind"]) => plan.targets.filter((t) => t.kind === kind).length;
-            if (data.dryRun)
-              return {
-                success: true,
-                fingerprint: plan.fingerprint,
-                counts: {
-                  memories: count("memory"),
-                  sessions: count("session"),
-                  observations: count("observation"),
-                  summaries: count("summary"),
-                },
-                deleted: plan.targets.length,
-                notFound: plan.missing,
-              };
-            if (data.fingerprint !== undefined && data.fingerprint !== plan.fingerprint)
-              return reject("stale_plan");
-            if (data.repairEmpty) return repair(kv, data, plan, op, request);
-            return commitForget(kv, sdk, op, {
-              input: request,
-              plan,
-              guard: mode(),
-              at: new Date().toISOString(),
-            });
-          }),
-      );
+      try {
+        return await withKeyedLock(
+          "lifecycle:project:" +
+            (owner?.project ??
+              (await ownerProject(kv, session, data.observationIds)) ??
+              (memory ? memory.project || "global" : data.project ?? "")),
+          () =>
+            lifecycleLocks(session ? [session] : [], data.memoryId, false, async () => {
+              const request = digest(data);
+              const op = "forget:" + digest(data.requestId ?? request);
+              const receipt = await kv.get<Receipt>(KV.lifecycle, op);
+              if (!data.dryRun && receipt && (data.requestId || !receipt.result)) {
+                if (request !== receipt.input) return reject("request_conflict");
+                if (receipt.result) {
+                  through = receipt.through;
+                  return receipt.result;
+                }
+                if (receipt.repairedHash) return repair(kv, data, receipt.plan, op, request, receipt);
+                return commit(op, receipt);
+              }
+              const plan = await preview(kv, data);
+              if (!plan.whole && !plan.targets.length && !data.dryRun && !data.fingerprint && !data.repairEmpty) {
+                return { success: true, deleted: 0, notFound: plan.missing, failed: 0, cleanupFailed: 0 };
+              }
+              const count = (kind: Target["kind"]) => plan.targets.filter((t) => t.kind === kind).length;
+              if (data.dryRun)
+                return {
+                  success: true,
+                  fingerprint: plan.fingerprint,
+                  counts: {
+                    memories: count("memory"),
+                    sessions: count("session"),
+                    observations: count("observation"),
+                    summaries: count("summary"),
+                  },
+                  deleted: plan.targets.length,
+                  notFound: plan.missing,
+                };
+              if (data.fingerprint !== undefined && data.fingerprint !== plan.fingerprint)
+                return reject("stale_plan");
+              if (data.repairEmpty) return repair(kv, data, plan, op, request);
+              return commit(op, {
+                input: request,
+                plan,
+                guard: mode(),
+                at: new Date().toISOString(),
+              });
+            }),
+        );
+      } finally {
+        // A capture takes its own lock before obs. Cancel only after releasing obs.
+        if (through !== undefined) await cancelForgottenCaptures(kv, session, through);
+      }
     } catch (err) {
       return reject(err instanceof Error ? err.message : "forget_failed");
     }

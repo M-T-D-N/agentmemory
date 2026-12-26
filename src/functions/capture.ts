@@ -403,7 +403,9 @@ export function registerCaptureFunctions(
     }
     const permanent = !failure;
     const message = failure ?? (result && typeof result.error === "string" ? result.error : "mem::observe returned no observation");
-    if (result?.code !== "session_capacity" && (permanent || rec.attempts >= policy.maxAttempts)) {
+    const held = result?.code === "archived_source";
+    if (held) rec.attempts--;
+    if (!held && result?.code !== "session_capacity" && (permanent || rec.attempts >= policy.maxAttempts)) {
       const dead: InboxRecord = { ...rec, status: "dead", updatedAt: now.toISOString(), deadAt: now.toISOString(), lastError: message };
       delete dead.nextAttemptAt;
       await saveInbox(dead);
@@ -446,21 +448,30 @@ export function registerCaptureFunctions(
     if (input.recovery && (!turn || guardedRecovery.getStore() !== key)) {
       return { status: "rejected", eventId, error: "Missing exclusion guard", retryable: false };
     }
+    async function refusal(observationId?: string): Promise<CaptureResult | undefined> {
+      const decision = await blocked(kv, payload.project, payload.sessionId, observationId, {
+        captureKey: key, codexTurn: turn?.turn,
+      });
+      if (!decision) return;
+      const retryable = decision === "held";
+      return { status: "rejected", eventId, error: retryable ? "archived_source" : "replay_blocked", retryable };
+    }
     function duplicate(state: "completed" | InboxState, observationId: string, restore?: () => Promise<unknown>): Promise<CaptureResult> {
       return withKeyedLock(`obs:${payload.sessionId}`, async () => {
         if (getEnvVar("AGENTMEMORY_AGENT_SCOPE") === "isolated") {
           const owner = await kv.get<Session>(KV.sessions, payload.sessionId);
           if (sessionOwnerConflict(owner, payload.project ?? "", payload.agentId)) return rejectConflict(eventId);
         }
+        const denied = await refusal(observationId);
+        if (denied) return denied;
         await restore?.();
         counters.duplicates++;
         return { status: "duplicate", state, eventId, observationId, deduplicated: true };
       });
     }
     return withKeyedLock(`capture:${key}`, async () => {
-      if (await blocked(kv,payload.project,payload.sessionId,turn ? "obs_turn_"+key.slice(4) : undefined,{captureKey:key,codexTurn:turn?.turn})) {
-        return {status:"rejected",eventId,error:"replay_blocked",retryable:false};
-      }
+      const denied = await refusal(turn ? "obs_turn_" + key.slice(4) : undefined);
+      if (denied) return denied;
       let storedObservationId: string | undefined;
       if (clientEventId) {
         const done = await kv.get<CompletedEvent>(eventScope(key), key);

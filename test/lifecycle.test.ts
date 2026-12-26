@@ -874,3 +874,256 @@ it("R1-B bounds hub and large history journals by count and encoded size", async
   await persistGraphRecords(kv, [], [edge], { archive: { remove: false, history } });
   expect(await kv.get(KV.graphEdgeHistory, "hub9")).toBeTruthy();
 }, 30000);
+
+import { readFileSync } from "node:fs";
+import { address, allowsArchive } from "../src/functions/lifecycle.js";
+import { registerApiTriggers } from "../src/triggers/api.js";
+import { registerVisionSearchFunctions } from "../src/functions/vision-search.js";
+import { registerGovernanceFunction } from "../src/functions/governance.js";
+import { recordAudit, addAuditListener } from "../src/functions/audit.js";
+import { incrementImageRef, decrementImageRef } from "../src/functions/image-refs.js";
+
+function archiveFixture() {
+  const tools = setup();
+  const move = (entityType: string, id: string, fingerprint?: string) =>
+    tools.call("archive", { entityType, id, project: "p", requestId: (fingerprint ? "show" : "hide") + id,
+      ...(entityType === "observation" ? { sessionId: "s" } : {}),
+      ...(fingerprint ? { action: "restore", fingerprint } : { action: "archive" }) });
+  return { ...tools, move };
+}
+
+it.each(["archive", "forget-plan", "forget"])("PR4-FIX-1 rejects unknown %s fields before dispatch", async route => {
+  const { sdk, kv } = setup();
+  registerApiTriggers(sdk as never, kv as never);
+  const dispatch = vi.fn(async () => ({ success: true }));
+  sdk.registerFunction("mem::" + route, dispatch);
+  for (const body of [{sessionId: "s", extra: 1}, [], Object.create({sessionId: "s"})]) {
+    expect(await sdk.trigger("api::" + route, { headers: {}, body })).toMatchObject({status_code:400});
+  }
+  expect(dispatch).not.toHaveBeenCalled();
+});
+
+it("PR4-FIX-1 emits closed schemas with required selectors", () => {
+  const paths = JSON.parse(readFileSync("website/public/openapi.json","utf8")).paths;
+  for (const route of ["archive","forget-plan","forget"]) {
+    const { schema } = paths["/agentmemory/"+route].post.requestBody.content["application/json"];
+    expect(schema.additionalProperties).toBe(false);
+    if (route === "archive") {
+      expect(schema.required).toEqual(expect.arrayContaining(["action","entityType","id","project","requestId"]));
+      expect(schema.properties.action.enum).toEqual(["archive","restore"]);
+    } else expect(schema.anyOf).toEqual(expect.arrayContaining([{required:["sessionId"]},{required:["memoryId"]}]));
+  }
+});
+
+it("PR4-FIX-2 restores shared edges after a graph replacement", async () => {
+  const { kv, move } = await graphFixture();
+  const { replaceGraphGeneration, pinGraphState } = await import("../src/state/graph-generation.js");
+  const a = await move("a"), b = await move("b");
+  await replaceGraphGeneration(kv,async () => {});
+  expect(await move("a",a.fingerprint)).toMatchObject({success:true});
+  const active = await pinGraphState(kv);
+  expect(await active.get(KV.graphEdges,"e")).toBeNull();
+  expect(await move("b",b.fingerprint)).toMatchObject({success:true});
+  expect(await active.get(KV.graphEdges,"e")).toMatchObject({sourceNodeId:"a",targetNodeId:"b"});
+});
+
+it("PR4-FIX-3 refuses session starts during holds and after guarded deletion",async () => {
+  const { kv,sdk,move,call }=archiveFixture();
+  registerApiTriggers(sdk as never,kv as never);
+  sdk.registerFunction("mem::context",async()=>({context:""}));
+  const start=()=>sdk.trigger("api::session::start",{headers:{},body:{sessionId:"s",project:"p",cwd:"/test"}});
+  await kv.set(KV.sessions,"s",session);
+  const { fingerprint }=await move("session","s");
+  expect(await start()).toMatchObject({status_code:409,body:{error:"archived_source",retryable:true}});
+  expect(await kv.get(KV.sessions,"s")).toBeNull();
+  expect(await move("session","s",fingerprint)).toMatchObject({success:true});
+  await call("forget",{sessionId:"s",requestId:"forget"});
+  expect(await start()).toMatchObject({status_code:409,body:{error:"replay_blocked",retryable:false}});
+});
+
+it.each(["a","b"])("PR4-FIX-4 restores session metadata only after both observations (%s first)",async first=>{
+  const {kv,move}=archiveFixture();
+  const header={...session,observationCount:2,title:"title",firstPrompt:"prompt",summary:"memo"};
+  await kv.set(KV.sessions,"s",header);
+  await kv.set(KV.summaries,"s",{sessionId:"s",text:"memo"});
+  const keys = new Map<string,string>();
+  for (const id of ["a","b"]) await kv.set(scope,id,{id,sessionId:"s",title:id});
+  for (const id of ["a","b"]) keys.set(id,(await move("observation",id)).fingerprint);
+  expect(await move("observation",first,keys.get(first))).toMatchObject({success:true});
+  expect(await kv.get(KV.summaries,"s")).toBeNull();
+  const last=first==="a"?"b":"a";
+  expect(await move("observation",last,keys.get(last))).toMatchObject({success:true});
+  expect(await kv.get(KV.sessions,"s")).toMatchObject(header);
+  expect(await kv.get(KV.summaries,"s")).toMatchObject({text:"memo"});
+  expect(await kv.listKeys(KV.archiveRows)).toHaveLength(0);
+});
+
+it.each(["session","observation"])("PR4-FIX-5 hides only archived %s owners from vision search",async kind=>{
+  const {kv,sdk,move,call}=archiveFixture();
+  const embed=async()=>new Float32Array([1]);
+  registerVisionSearchFunctions(sdk as never,kv as never,{embed,embedImage:embed} as never);
+  await kv.set(KV.sessions,"s",session);
+  await kv.set(scope,"a",{id:"a",sessionId:"s",imageRef:"x",imageData:"y"});
+  const a={sessionId:"s",observationId:"a"},b={sessionId:"other",observationId:"b"};
+  for(const ref of ["x","y"]) await kv.set(KV.imageEmbeddings,ref,{imageRef:ref,vector:[1],owners:ref==="x"?[b,a]:[a]});
+  const search=async(sessionId?:string)=>(await call("vision-search",{queryText:"x",sessionId})).results;
+  const id=kind==="session"?"s":"a";
+  const {fingerprint}=await move(kind,id);
+  expect(await search()).toEqual([expect.objectContaining(b)]);
+  expect(await search("s")).toEqual([]);
+  expect(await move(kind,id,fingerprint)).toMatchObject({success:true});
+  expect(await search("s")).toHaveLength(2);
+});
+
+it.each([true,false])("PR4-FIX-6 fences queued captures without replay guard (header %s)",async live=>{
+  const {kv,post,call}=setup();
+  vi.stubEnv("AGENTMEMORY_REPLAY_GUARD","false");
+  if(live) await kv.set(KV.sessions,"s",session);
+  const set=vi.mocked(kv.set).getMockImplementation()!;
+  vi.mocked(kv.set).mockImplementation(async(s,k,v)=>{if(s===scope)throw Error("offline");return set(s,k,v)});
+  expect(await post()).toMatchObject({state:"retrying"});
+  vi.mocked(kv.set).mockImplementation(set);
+  expect(await call("forget",{sessionId:"s",requestId:"req-1"})).toMatchObject({success:true});
+  expect(await kv.get(KV.captureSessionForgotten,"s")).toBeTruthy();
+  expect(await kv.listKeys(KV.captureCodexInbox)).toHaveLength(0);
+  await call("capture-retry",{all:true});
+  expect(await kv.get(KV.sessions,"s")).toBeNull();
+  expect(await kv.listKeys(scope)).toHaveLength(0);
+});
+
+it("PR4-FIX-7 forget includes separately archived observations and cleans vault, holds and pages",async()=>{
+  const {kv,move,post,call}=archiveFixture();
+  vi.stubEnv("AGENTMEMORY_RETAIN_TURN_TEXT","true");
+  const {observationId:id}=await post();
+  await kv.set(KV.sessions,"s",{...session,observationCount:2,title:"title"});
+  await kv.set(scope,"b",{id:"b",sessionId:"s"});
+  const row=await kv.get<Record<string,unknown>>(scope,id);
+  await kv.set(scope,id,{...row,imageRef:"image"});
+  await kv.set(KV.imageRefs,"image",2);
+  expect(await move("observation",id)).toMatchObject({success:true});
+  const plan=await call("forget-plan",{sessionId:"s"});
+  expect(plan.counts.observations).toBe(2);
+  expect(await call("forget",{sessionId:"s",fingerprint:plan.fingerprint,requestId:"req"})).toMatchObject({success:true});
+  expect(await kv.get(KV.sessions,"s")).toBeNull();
+  expect(await kv.listKeys(scope)).toHaveLength(0);
+  expect(await kv.listKeys(KV.archiveRows)).toHaveLength(0);
+  expect(await kv.listKeys(KV.turnText("s",id))).toHaveLength(0);
+  expect(await kv.get(KV.imageRefs,"image")).toBe(1);
+  expect(await kv.get(KV.lifecycle,address("p","observation",id,"s"))).toMatchObject({op:expect.stringMatching(/^forget:/)});
+});
+
+it.each([1,2])("PR4-FIX-8 protects a successor after a lost release acknowledgement (count %i)",async n=>{
+  const {kv,sdk}=setup();
+  await kv.set(KV.imageRefs,"x",n);
+  const set=vi.mocked(kv.set).getMockImplementation()!;
+  let fail=true;
+  vi.mocked(kv.set).mockImplementation(async(s,k,v)=>{
+    if(fail && s===KV.lifecycle && k==="release:r2" && (v as {done?:boolean}).done){fail=false;throw Error("lost ack")}
+    return set(s,k,v);
+  });
+  const release=()=>decrementImageRef(kv as never,sdk as never,"x","a","release:r2");
+  await expect(release()).rejects.toThrow("lost ack");
+  await incrementImageRef(kv as never,"x");
+  await kv.set(KV.imageEmbeddings,"x",{owners:[{observationId:"new"}]});
+  await release();
+  expect(await kv.get(KV.imageRefs,"x")).toBe(n);
+  expect(await kv.get(KV.imageEmbeddings,"x")).toBeTruthy();
+});
+
+it("PR4-FIX-9 distinguishes a temporary capture hold from an exclusion",async()=>{
+  const {kv,move,post,call}=archiveFixture();
+  await kv.set(KV.sessions,"s",session);
+  const {fingerprint}=await move("session","s");
+  expect(await post()).toMatchObject({status:"rejected",error:"archived_source",retryable:true});
+  expect(await move("session","s",fingerprint)).toMatchObject({success:true});
+  await call("forget",{sessionId:"s"});
+  expect(await post()).toMatchObject({status:"rejected",error:"replay_blocked",retryable:false});
+});
+
+it("PR4-FIX-9 rechecks a duplicate after the optimistic lookup",async()=>{
+  const {kv,post}=setup();
+  expect(await post()).toMatchObject({state:"completed"});
+  await kv.set(KV.lifecycle,"active",true);
+  const get=kv.get.bind(kv);
+  vi.spyOn(kv,"get").mockImplementation(async (s,k)=>{
+    const value=await get(s,k);
+    if(s===scope) await kv.set(KV.lifecycle,address("p","session","s"),{op:"archive:busy"});
+    return value;
+  });
+  expect(await post()).toMatchObject({status:"rejected",error:"archived_source",retryable:true});
+});
+
+it("PR4-FIX-9 pauses observe without consuming attempts or dead-lettering",async()=>{
+  const {kv,sdk,post,call}=setup();
+  const observe=sdk.fns.get("mem::observe")!;
+  sdk.registerFunction("mem::observe",async payload=>{
+    await kv.set(KV.lifecycle,"active",true);
+    await kv.set(KV.lifecycle,address("p","session","s"),{op:"archive:busy"});
+    return observe(payload);
+  });
+  expect(await post()).toMatchObject({state:"retrying",attempts:0,error:"archived_source"});
+  await kv.delete(KV.lifecycle,address("p","session","s"));
+  sdk.registerFunction("mem::observe",observe);
+  expect(await call("capture-retry",{all:true})).toMatchObject({recovered:1});
+});
+
+it("PR4-FIX-10 blocks edge-only backups at the incident edge's own project",async()=>{
+  const {kv}=await graphFixture();
+  const node=await kv.get<Record<string,unknown>>(KV.graphNodes,"a");
+  await kv.set(KV.graphNodes,"a",{...node,properties:{project:"p"}});
+  const edge=await kv.get(KV.graphEdges,"e");
+  const sdk=mockSdk({looseTrigger:true});
+  registerRememberFunction(sdk as never,kv);
+  expect(await sdk.trigger("mem::archive",{entityType:"node",project:"p",id:"a",action:"archive",requestId:"a"})).toMatchObject({success:true});
+  expect(await allowsArchive(kv,{graphEdges:[edge as never]})).toBe(false);
+});
+
+it("PR4-FIX-11 notifies recovered audit entries exactly once",async()=>{
+  const {kv}=setup();
+  const set=vi.mocked(kv.set).getMockImplementation()!;
+  let fail=true;
+  vi.mocked(kv.set).mockImplementation(async(s,k,v)=>{
+    if(fail && s===KV.auditMonths){fail=false;throw Error("lost index")}
+    return set(s,k,v);
+  });
+  const listener=vi.fn(), unsubscribe=addAuditListener(listener);
+  const record=()=>recordAudit(kv as never,"forget","test",["o"],{},undefined,undefined,{id:"aud_r2",timestamp:"2026-12-25T00:00:00Z"});
+  try {
+    await expect(record()).rejects.toThrow("lost index");
+    expect(listener).not.toHaveBeenCalled();
+    await record();await record();
+    expect(listener).toHaveBeenCalledTimes(1);
+  } finally {unsubscribe()}
+});
+
+it("PR4-FIX-12 governance does not claim a guarded pre-delete failure",async()=>{
+  const {kv,sdk,call,post}=setup();
+  const {observationId:id}=await post();
+  registerGovernanceFunction(sdk as never,kv as never);
+  const set=vi.mocked(kv.set).getMockImplementation()!;
+  vi.mocked(kv.set).mockImplementation(async(s,k,v)=>{
+    if(s===KV.lifecycle)throw Error("storage failure");
+    return set(s,k,v);
+  });
+  expect(await call("governance-delete",{memoryIds:[id]})).toMatchObject({success:false,observationsDeleted:0,failed:1});
+  expect(await kv.get(scope,id)).toBeTruthy();
+});
+
+it("PR4-FIX-12 batches facet deletion for observations",async()=>{
+  const {kv,call}=setup();
+  await kv.set(KV.sessions,"s",{...session,observationCount:2});
+  for(const id of ["a","b"])await kv.set(scope,id,{id,sessionId:"s"});
+  const reads=vi.spyOn(kv,"list");
+  expect(await call("forget",{sessionId:"s",observationIds:["a","b"]})).toMatchObject({success:true});
+  expect(reads.mock.calls.filter(([s])=>s===KV.facets)).toHaveLength(1);
+});
+
+it("PR4-FIX-8 propagates unlink failures other than missing files",async()=>{
+  const {mkdir,mkdtemp,rmdir}=await import("node:fs/promises");
+  const {IMAGES_DIR,deleteImage}=await import("../src/utils/image-store.js");
+  const {join}=await import("node:path");
+  await mkdir(IMAGES_DIR,{recursive:true});
+  const dir=await mkdtemp(join(IMAGES_DIR,"release-fixture-"));
+  try { await expect(deleteImage(dir)).rejects.toThrow() }
+  finally { await rmdir(dir) }
+});

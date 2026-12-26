@@ -3,7 +3,7 @@ import { captureKey, codexTurnEventId } from "../capture/event-id.js";
 import type { StateKV } from "../state/kv.js";
 import { KV } from "../state/schema.js";
 import { withKeyedLock, withReentrantKeyedLock } from "../state/keyed-mutex.js";
-import type { ExportData } from "../types.js";
+import type { ExportData, Session } from "../types.js";
 
 export function digest(value: unknown): string {
   return createHash("sha256")
@@ -72,6 +72,20 @@ export async function blocked(
   }
   return held ? "held" : false;
 }
+export function graphOwnerProject(row: unknown): string {
+  const owner = row as { project?: string; properties?: { project?: string } };
+  return owner.project ?? owner.properties?.project ?? "global";
+}
+
+export interface ObservationVault {
+  header: Session;
+  summary: unknown;
+  holders: string[];
+}
+
+export const sessionVault = (project: string, sid: string) => address(project, "metadata", sid);
+export const imageVault = (vault: string, image: string) => digest(["owner", vault, image]);
+
 export async function allowsArchive(kv: StateKV, data: Partial<ExportData>) {
   if (!(await kv.get(KV.lifecycle, "active"))) return true;
   const owners = new Map<string, string>();
@@ -104,7 +118,7 @@ export async function allowsArchive(kv: StateKV, data: Partial<ExportData>) {
   ] as const) {
     for (const row of rows ?? []) {
       const v = row as { project?: string; properties?: { project?: string } };
-      const p = kind === "memory" ? v.project || "global" : v.project ?? v.properties?.project ?? "global";
+      const p = kind === "memory" ? v.project || "global" : graphOwnerProject(row);
       // Earlier unscoped forget operations used an empty partition.
       if (kind === "memory" && p === "global" && await kv.get(KV.lifecycle, address("", kind, row.id))) return false;
       if (await kv.get(KV.lifecycle, address(p, kind, row.id))) return false;

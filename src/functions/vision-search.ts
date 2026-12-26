@@ -126,7 +126,7 @@ export function registerVisionSearchFunctions(
       const stored = await kv.list<StoredEmbedding>(KV.imageEmbeddings);
       const scored = stored.flatMap((s) => {
         const owner = imageOwners(s).filter(({ sessionId }) => !data?.sessionId || sessionId === data.sessionId).at(-1);
-        if (data?.sessionId && !owner) return [];
+        if (!owner) return [];
         return [{
           imageRef: s.imageRef,
           score: cosine(queryVec!, s.vector),

@@ -333,8 +333,10 @@ export function registerObserveFunction(
         if (durable && payload.captureAcceptedAt && await wasForgotten(kv, payload.sessionId, payload.captureAcceptedAt)) {
           return { success: false, code: "session_forgotten" };
         }
-        if (await blocked(kv, payload.project ?? "", payload.sessionId, obsId, payload)) {
-          return {success:false,error:"replay_blocked"};
+        const decision = await blocked(kv, payload.project ?? "", payload.sessionId, obsId, payload);
+        if (decision) {
+          const code = decision === "held" ? "archived_source" : "replay_blocked";
+          return { success: false, code, error: code };
         }
         // In isolated mode, even a replay can update the index or consume a live prompt.
         const owner = isolated ? await kv.get<Session>(KV.sessions, payload.sessionId) : undefined;

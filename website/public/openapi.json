@@ -763,36 +763,98 @@
       "post": {
         "operationId": "postArchive",
         "summary": "POST /agentmemory/archive",
-        "description": "POST /agentmemory/archive. Handled by the iii function `api::archive`, which calls `mem::archive`. Requires the bearer secret. The JSON body is forwarded to the function, so it may carry fields beyond the ones listed.",
+        "description": "POST /agentmemory/archive. Handled by the iii function `api::archive`, which calls `mem::archive`. Requires the bearer secret.",
         "tags": [
           "archive"
         ],
         "requestBody": {
-          "required": false,
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
-                  "action": {},
-                  "entityType": {},
-                  "fingerprint": {
-                    "type": "string"
-                  },
-                  "id": {
-                    "type": "string"
+                  "sessionId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
                   },
                   "project": {
-                    "type": "string"
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                  },
+                  "fingerprint": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
                   },
                   "requestId": {
-                    "type": "string"
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
                   },
-                  "sessionId": {
-                    "type": "string"
+                  "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                  },
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "archive",
+                      "restore"
+                    ]
+                  },
+                  "entityType": {
+                    "type": "string",
+                    "enum": [
+                      "memory",
+                      "session",
+                      "observation",
+                      "node",
+                      "edge"
+                    ]
                   }
                 },
-                "additionalProperties": true
+                "required": [
+                  "id",
+                  "project",
+                  "action",
+                  "entityType",
+                  "requestId"
+                ],
+                "allOf": [
+                  {
+                    "if": {
+                      "properties": {
+                        "entityType": {
+                          "const": "observation"
+                        }
+                      }
+                    },
+                    "then": {
+                      "required": [
+                        "sessionId"
+                      ]
+                    }
+                  },
+                  {
+                    "if": {
+                      "properties": {
+                        "action": {
+                          "const": "restore"
+                        }
+                      }
+                    },
+                    "then": {
+                      "required": [
+                        "fingerprint"
+                      ]
+                    }
+                  }
+                ]
               }
             }
           }
@@ -3937,10 +3999,51 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
-                  "memoryId": {},
-                  "observationIds": {},
-                  "sessionId": {}
+                  "sessionId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                  },
+                  "project": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                  },
+                  "fingerprint": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                  },
+                  "requestId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                  },
+                  "memoryId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                  },
+                  "observationIds": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                    }
+                  },
+                  "dryRun": {
+                    "type": "boolean"
+                  },
+                  "repairEmpty": {
+                    "type": "boolean"
+                  },
+                  "replacement": {
+                    "type": "object"
+                  }
                 },
                 "anyOf": [
                   {
@@ -3954,7 +4057,26 @@
                     ]
                   }
                 ],
-                "additionalProperties": true
+                "dependentRequired": {
+                  "observationIds": [
+                    "sessionId"
+                  ]
+                },
+                "if": {
+                  "required": [
+                    "replacement"
+                  ]
+                },
+                "then": {
+                  "required": [
+                    "repairEmpty"
+                  ],
+                  "properties": {
+                    "repairEmpty": {
+                      "const": true
+                    }
+                  }
+                }
               }
             }
           }
@@ -4027,18 +4149,94 @@
       "post": {
         "operationId": "postForgetPlan",
         "summary": "POST /agentmemory/forget-plan",
-        "description": "POST /agentmemory/forget-plan. Handled by the iii function `api::forget-plan`, which calls `mem::forget-plan`. Requires the bearer secret. The JSON body is forwarded to the function, so it may carry fields beyond the ones listed.",
+        "description": "POST /agentmemory/forget-plan. Handled by the iii function `api::forget-plan`, which calls `mem::forget-plan`. Requires the bearer secret.",
         "tags": [
           "forget-plan"
         ],
         "requestBody": {
-          "required": false,
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "type": "object",
-                "properties": {},
-                "additionalProperties": true
+                "additionalProperties": false,
+                "properties": {
+                  "sessionId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                  },
+                  "project": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                  },
+                  "fingerprint": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                  },
+                  "requestId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                  },
+                  "memoryId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                  },
+                  "observationIds": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                    }
+                  },
+                  "dryRun": {
+                    "type": "boolean"
+                  },
+                  "repairEmpty": {
+                    "type": "boolean"
+                  },
+                  "replacement": {
+                    "type": "object"
+                  }
+                },
+                "anyOf": [
+                  {
+                    "required": [
+                      "sessionId"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "memoryId"
+                    ]
+                  }
+                ],
+                "dependentRequired": {
+                  "observationIds": [
+                    "sessionId"
+                  ]
+                },
+                "if": {
+                  "required": [
+                    "replacement"
+                  ]
+                },
+                "then": {
+                  "required": [
+                    "repairEmpty"
+                  ],
+                  "properties": {
+                    "repairEmpty": {
+                      "const": true
+                    }
+                  }
+                }
               }
             }
           }

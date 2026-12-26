@@ -18,6 +18,37 @@ const nodeKey = (node: GraphNode) => `${node.type}|${node.name}`;
 const edgeKey = (edge: GraphEdge) => `${edge.sourceNodeId}|${edge.targetNodeId}|${edge.type}`;
 const membershipKey = (scope: string, key: string) => JSON.stringify([scope, key]);
 
+// Imports can register several nodes under one name. Supersession may
+// retire the selected member without updating the canonical pointer.
+// The caller holds graph:persist and may repair the pointer on a fallback.
+export async function resolveGraphName(
+  kv: StateKV, type: GraphNode["type"], name: string, resetAt?: string, renamed?: string,
+): Promise<GraphNode | null> {
+  const key = `${type}|${name}`;
+  const canonical = await kv.get<string>(KV.graphNameIndex, key);
+  const read = async (id: string) => {
+    const node = await kv.get<GraphNode>(KV.graphNodes, id);
+    if (!node || node.id !== id || node.stale || node.type !== type ||
+        (resetAt && typeof node.createdAt === "string" && node.createdAt < resetAt)) return null;
+    return node;
+  };
+  if (canonical) {
+    const current = await read(canonical);
+    if (current && (current.name === name || (renamed && current.name === renamed))) return current;
+  }
+  const members = await kv.get<GraphIndexMembership>(KV.graphMembership, membershipKey(KV.graphNameIndex, key));
+  if (!members) return null;
+  for (let i = members.ids.length - 1; i >= 0; i--) {
+    const id = members.ids[i];
+    if (id === canonical) continue;
+    const candidate = await read(id);
+    if (candidate?.name !== name) continue;
+    await kv.set(KV.graphNameIndex, key, candidate.id);
+    return candidate;
+  }
+  return null;
+}
+
 function emptySnapshot(): GraphSnapshot {
   return { version: 1, topNodes: [], topEdges: [], topDegrees: {}, selfLinksExcluded: true,
     stats: { totalNodes: 0, totalEdges: 0, nodesByType: {}, edgesByType: {} },
@@ -110,14 +141,18 @@ export async function persistGraphRecords(
           const canonical = await get<string>(scope, key);
           const ids = new Set(saved?.ids ?? []);
           if (canonical) ids.add(canonical);
-          // A rename must not turn an obsolete lookup into a fallback
-          // owner. Otherwise moving the repaired row revives the bad key.
-          if (add && canonical && canonical !== id && scope === KV.graphNameIndex) {
-            const prior = await get<GraphNode>(KV.graphNodes, canonical);
-            if (!prior || prior.stale || prior.id !== canonical || nodeKey(prior) !== key) ids.delete(canonical);
-          }
-          if (add) ids.add(id); else ids.delete(id);
+          if (add && scope !== KV.graphNameIndex) ids.add(id);
+          else ids.delete(id);
           const members = [...ids];
+          // Removing a repaired owner must not revive a superseded one.
+          // A removal never takes another owner's pointer away.
+          while (scope === KV.graphNameIndex && (add || !canonical || canonical === id) && members.length) {
+            const last = members[members.length - 1];
+            const prior = await get<GraphNode>(KV.graphNodes, last);
+            if (prior && !prior.stale && prior.id === last && nodeKey(prior) === key) break;
+            members.pop();
+          }
+          if (add && scope === KV.graphNameIndex) members.push(id);
           set(KV.graphMembership, memberKey, members.length ? { ids: members } : null);
           set(scope, key, members.at(-1) ?? null);
         };

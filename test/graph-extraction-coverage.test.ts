@@ -103,6 +103,41 @@ describe("graph prompt batches", () => {
 });
 
 describe("mem::graph-extract", () => {
+  it.each(["stale", "missing", "renamed", "wrong type", "legacy", "plain"])(
+    "R14 reuses the last live name member behind a %s lookup", async lookup => {
+      const { kv, call, compress } = await setup();
+      const legacy: GraphNode = { id: "legacy", name: "A&amp;B", type: "concept", properties: {},
+        sourceObservationIds: ["a"], createdAt: "2026-10-02" };
+      const winner = { ...legacy, id: "winner", name: lookup === "legacy" ? legacy.name : "A&B" };
+      const current = { ...winner, id: "superseded" };
+      await persistGraphRecords(kv, [
+        ...(lookup === "legacy" || lookup === "plain" ? [] : [legacy]),
+        { ...winner, id: "earlier" }, winner, { ...winner, id: "stale" }, current,
+      ], []);
+      await kv.set(KV.graphNodes, "stale", { ...winner, id: "stale", stale: true });
+      const key = "concept|" + winner.name;
+      if (lookup === "missing") await kv.delete(KV.graphNameIndex, key);
+      if (lookup === "missing") await kv.delete(KV.graphNodes, current.id);
+      else await kv.set(KV.graphNodes, current.id, {
+        ...current, ...(lookup === "renamed" ? { name: "moved" } : lookup === "wrong type" ? { type: "file" } : { stale: true }),
+      });
+      for (let replay = 0; replay < 2; replay++) {
+        const name = lookup === "plain" ? "A&B" : "A&amp;B";
+        compress.mockResolvedValueOnce(`<entities><entity type="concept" name="${name}" source_refs="1"/>
+          <entity type="function" name="main" source_refs="1"/></entities>
+          <relationships><relationship type="uses" source="main" target="${name}" source_refs="1"/></relationships>`);
+        const result = await call<GraphExtractResult>("mem::graph-extract", {
+          observations: [observation("a", { files: [] })],
+        });
+        expect(result.success, result.error).toBe(true);
+        expect(await kv.get(KV.graphNameIndex, "concept|A&B")).toBe(winner.id);
+        expect(await kv.list(KV.graphEdges)).toEqual([expect.objectContaining({ targetNodeId: winner.id })]);
+        if (lookup !== "legacy" && lookup !== "plain") expect(await kv.get(KV.graphNodes, legacy.id)).toEqual(legacy);
+      }
+      await persistGraphRecords(kv, [{ ...winner, name: "different" }], []);
+      expect(await kv.get(KV.graphNameIndex, "concept|A&B")).toBe(lookup === "legacy" ? null : "earlier");
+    });
+
   it.each(["stale", "missing", "renamed", "live"])("R13 checks a %s decoded lookup before binding a legacy name", async lookup => {
     const { kv, call, compress } = await setup();
     const legacy: GraphNode = { id: "legacy", name: "A&amp;B", type: "concept", properties: {},

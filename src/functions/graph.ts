@@ -1,5 +1,5 @@
 import { getGraphIndexStatus } from "../state/graph-retrieval-index.js";
-import { persistGraphRecords } from "../state/graph-ingestion.js";
+import { persistGraphRecords, resolveGraphName } from "../state/graph-ingestion.js";
 import { backfillPromotedEdges, queryGraphIndex, type IndexedGraphQuery } from "./graph-index-query.js";
 import { isLegacyGraphState, pinGraphState, resetGraphGeneration } from "../state/graph-generation.js";
 import type { IIIClient } from "iii-sdk";
@@ -697,19 +697,9 @@ async function persistExtractedGraph(
     // same edge-index key instead of duplicating.
     const idRemap = new Map<string, string>();
 
-    const liveNode = async (id: string, type: GraphNode["type"]) => {
-      const row = await kv.get<GraphNode>(KV.graphNodes, id);
-      if (!row || row.id !== id || row.stale || row.type !== type ||
-          (legacyResetAt && typeof row.createdAt === "string" && row.createdAt < legacyResetAt)) return null;
-      return row;
-    };
     for (const node of nodes) {
       const indexKey = nameIndexKey(node.type, node.name);
-      const existingId = await kv.get<string>(KV.graphNameIndex, indexKey);
-      // A superseded or moved row can still be in the name index. Only
-      // a live exact match may take precedence over a cited legacy name.
-      const indexed = existingId ? await liveNode(existingId, node.type) : null;
-      let existing = indexed?.name === node.name ? indexed : null;
+      let existing = await resolveGraphName(kv, node.type, node.name, legacyResetAt);
       const legacy = legacyNames?.get(indexKey);
       const original = legacy?.spelling;
       const legacyKey = original && nameIndexKey(node.type, original);
@@ -718,15 +708,12 @@ async function persistExtractedGraph(
       // stored name a second time or conflate unrelated literal filenames.
       let repair: string | undefined;
       if (legacy && legacyKey && legacyKey !== indexKey) {
-        const prior = await kv.get<string>(KV.graphNameIndex, legacyKey);
-        if (prior && (!existing || existing.id === prior)) {
-          const candidate = prior === existingId ? indexed : await liveNode(prior, node.type);
-          if (candidate &&
-              (candidate.name === node.name || (!candidate.literalName && candidate.name === original)) &&
-              candidate.sourceObservationIds?.some(id => legacy.sources.has(id))) {
-            existing = candidate;
-            repair = legacyKey;
-          }
+        const candidate = await resolveGraphName(kv, node.type, legacy.spelling, legacyResetAt, node.name);
+        if (candidate && (!existing || existing.id === candidate.id) &&
+            (candidate.name === node.name || !candidate.literalName) &&
+            candidate.sourceObservationIds?.some(id => legacy.sources.has(id))) {
+          existing = candidate;
+          repair = legacyKey;
         }
       }
 

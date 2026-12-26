@@ -1,9 +1,9 @@
 import { expandSources, protectedSources, querySourcePage } from "../state/graph-provenance.js";
-import { pinProjectGraph, projectScoped, recoverProjectGraph, sameGraphPartition } from "../state/graph-project.js";
+import { partitionRoot, pinProjectGraph, projectScoped, recoverProjectGraph } from "../state/graph-project.js";
 import { createHash } from "node:crypto";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { withReentrantKeyedLock } from "../state/keyed-mutex.js";
-import { cascadeReset, generationMatches, getGraphGeneration, graphReplacementPending, pinGraphState } from "../state/graph-generation.js";
+import { cascadeReset, generationMatches, getGraphGeneration, graphReplacementPending, pinGraphState, pinGraphStateGeneration } from "../state/graph-generation.js";
 import type { IIIClient } from "iii-sdk";
 import type { StateKV } from "../state/kv.js";
 import { collectAll } from "../state/kv.js";
@@ -74,21 +74,18 @@ export function registerCascadeFunction(sdk: IIIClient, state: StateKV): void {
       let progressSaved = true;
       const progressKey = cascadeProgressKey(data.supersededMemoryId);
       const generation = await getGraphGeneration(kv);
-      let resetGeneration: string | undefined;
-      try {
-        resetGeneration = await cascadeReset(root);
-      } catch {
-        return { success: false, graphDeferred: true, retryable: true, progressSaved: false,
-          graphReason: "Cannot verify the graph reset boundary. Retry after storage recovery." };
-      }
       const sourceFingerprint = createHash("sha256").update(JSON.stringify(sourceIds)).digest("hex");
-      const matchesCheckpoint = (cp: GraphCascadeProgress | null) => {
+      const matchesCheckpoint = async (cp: GraphCascadeProgress | null) => {
         if (cp?.schema !== 1 || cp.sourceFingerprint !== sourceFingerprint) return false;
         if (cp.generation === generation) return cp.expectedRevision === undefined || cp.expectedRevision === revision;
-        // A replacement may preserve the supersession but not the old index
-        // positions. Only a revision-bound obligation can cross generations.
-        return cp.resetGeneration === resetGeneration && superseded.isLatest === false && cp.expectedRevision === revision &&
-          cp.supersededMemoryId === superseded.id && sameGraphPartition(cp.generation, superseded.project);
+        // Only cross-generation replay needs the reset boundary. A new
+        // supersession can always save progress against its own generation,
+        // even if the reset markers are temporarily unreadable.
+        if (!data.replay || superseded.isLatest !== false || cp.expectedRevision !== revision ||
+            cp.supersededMemoryId !== superseded.id) return false;
+        const previous = partitionRoot(cp.generation, superseded.project);
+        if (previous === undefined) return false;
+        return await cascadeReset(pinGraphStateGeneration(root, previous)) === await cascadeReset(root);
       };
       const expired = {
         success: false, graphDeferred: true, progressSaved: false, retryable: false,
@@ -114,7 +111,6 @@ export function registerCascadeFunction(sdk: IIIClient, state: StateKV): void {
         if (reason === undefined) await kv.delete(KV.graphControl, progressKey);
         else await kv.set<GraphCascadeProgress>(KV.graphControl, progressKey, {
           schema: 1, generation, sourceFingerprint, expectedRevision: revision, offset, reason,
-          ...(resetGeneration && { resetGeneration }),
           updatedAt: new Date().toISOString(), supersededMemoryId: data.supersededMemoryId,
         });
         return true;
@@ -136,13 +132,19 @@ export function registerCascadeFunction(sdk: IIIClient, state: StateKV): void {
             if (data.replay || (await kv.listKeys(KV.graphControl)).includes(progressKey)) throw error;
             return null;
           });
-          progressSaved = matchesCheckpoint(previous);
+          progressSaved = await matchesCheckpoint(previous);
           if (!progressSaved && data.replay) return expired;
           if (!progressSaved) progressSaved = await updateProgress(0, graphReason);
         } catch { progressSaved = false; }
         return { success: false, graphDeferred: true, graphReason, retryable: true, progressSaved };
       }
-      const matches = matchesCheckpoint(pending);
+      let matches: boolean;
+      try {
+        matches = await matchesCheckpoint(pending);
+      } catch {
+        return { success: false, graphDeferred: true, retryable: true, progressSaved: true,
+          graphReason: "Cannot verify the graph reset boundary. Retry after storage recovery." };
+      }
       if (data.replay && !matches) return expired;
       if (obsIds.size > 0) {
         let offset = matches && pending && pending.generation === generation && Number.isSafeInteger(pending.offset) && pending.offset >= 0 &&

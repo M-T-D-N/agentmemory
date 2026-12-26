@@ -539,11 +539,52 @@ it.each(["global", "project"])("keeps post-reset %s work across consecutive repl
     graphDeferred: true, progressSaved: true,
   });
   intercept();
+  const previous = await kv.get<string>(KV.graphControl, "generation");
+  const progress = (await kv.listKeys(KV.graphControl)).find(k => k.startsWith("cascade:"))!;
+  const saved = await kv.get(KV.graphControl, progress);
   for (let i = 0; i < 2; i++) await persistGraphRecords(kv, [row], [], {
     replace: true, ...(scope === "project" ? { graphScope: "project" } : {}),
   });
+  intercept(async (fn, p) => {
+    if (fn === "state::get" && p.scope === KV.graphControl && p.key === "cascade-reset:" + previous) {
+      throw Error("original reset marker offline");
+    }
+  });
+  expect(await call("mem::cascade-update", { supersededMemoryId: "m", replay: true }))
+    .toMatchObject({ success: false, retryable: true, graphDeferred: true, progressSaved: true });
+  expect(await kv.get(KV.graphControl, progress)).toEqual(saved);
+  intercept();
   expect(await call("mem::cascade-update", { supersededMemoryId: "m", replay: true }))
     .toMatchObject({ flagged: { nodes: 1 }, graphDeferred: false });
+});
+
+it.each(["project", "global"])("does not lose automatic %s invalidations when reset metadata is offline", async scope => {
+  const { kv, call, sdk, intercept } = fixture();
+  registerGraphFunction(sdk as never, kv, { name: "noop" } as never);
+  expect(await call("mem::graph-reset", {})).toMatchObject({ success: true });
+  vi.stubEnv("AGENTMEMORY_GRAPH_SCOPE", scope);
+  const row = { ...node("p"), sourceObservationIds: ["obs"] };
+  await persistGraphRecords(kv, [row], []);
+  const memory = { id: "m", project: "p", createdAt: "2026-01-01", updatedAt: "2026-02-01",
+    version: 1, isLatest: false, sourceObservationIds: ["obs"] };
+  await kv.set(KV.memories, "m", memory);
+  const { cascadeRevision } = await import("../src/state/memory-utils.js");
+  const request = { supersededMemoryId: "m", expectedRevision: cascadeRevision(memory) };
+  let indexOffline = true;
+  intercept(async (fn, p) => {
+    if (fn !== "state::get") return;
+    if (p.scope === KV.graphControl && p.key.startsWith("cascade-reset:")) throw Error("control offline");
+    if (indexOffline && p.scope.startsWith(KV.graphRetrievalControl + ":generation:")) throw Error("index offline");
+  });
+  // Automatic callers do not receive a retry response. Recovery must find the obligation.
+  await call("mem::cascade-update", request);
+  const key = (await kv.listKeys(KV.graphControl)).find(k => k.startsWith("cascade:"));
+  expect(key).toBeDefined();
+  expect(await kv.get(KV.graphControl, key!)).toMatchObject({ ...request, offset: 0 });
+  indexOffline = false;
+  await call("mem::cascade-update", { supersededMemoryId: "m", replay: true });
+  expect(await (await projectGraph(kv, "p")).get(KV.graphNodes, row.id)).toMatchObject({ stale: true });
+  expect(await kv.get(KV.graphControl, key!)).toBeNull();
 });
 
 it("preserves the checkpoint on reset-control read failures and discards unpublished reset markers", async () => {

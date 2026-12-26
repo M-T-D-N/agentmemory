@@ -17,9 +17,16 @@ export function projectKey(project?: string): string {
 
 const partitionPrefix = (project?: string) => "project-" + digest(projectKey(project)) + "-";
 
-export function sameGraphPartition(generation: string | null, project?: string) {
-  if (projectScoped()) return typeof generation === "string" && generation.startsWith(partitionPrefix(project));
-  return generation === null || (typeof generation === "string" && !generation.startsWith("project-"));
+// A null root is the legacy graph. Undefined means a different partition.
+export function partitionRoot(generation: string | null, project?: string): string | null | undefined {
+  if (!projectScoped()) {
+    if (generation === null) return null;
+    return typeof generation === "string" && !generation.startsWith("project-") ? generation : undefined;
+  }
+  const prefix = partitionPrefix(project);
+  if (typeof generation !== "string" || !generation.startsWith(prefix)) return undefined;
+  const root = generation.slice(prefix.length);
+  return root === "legacy" ? null : root || undefined;
 }
 
 // Reuse the existing generation view for every physical key, including

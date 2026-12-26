@@ -386,6 +386,42 @@ it.each([
   expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
 });
 
+it.each([
+  ["APP_API_KEY", "sk-" + "x".repeat(25)],
+  ["password=", "npm_" + "X".repeat(36)],
+  ["TEAM_TOKEN:", "ghp_" + "z".repeat(36)],
+  ["secret", "-----BEGIN PRIVATE KEY-----example-----END PRIVATE KEY-----"],
+  ["Basic ", "xoxb-example"],
+])("distinguishes a standalone secret from a clipped field at %s", async (cut, token) => {
+  const prefix = "long ".repeat(190) + "[REDACTED_SECRET] then ";
+  const { send, kv } = await clippedBeforeUpgrade(prefix + cut + "old example", prefix + cut);
+  const follow = scrubHookPrompt(prefix + token + " different");
+  expect(follow.prompt).toBe(prefix + "[REDACTED_SECRET] different");
+  expect(await send(follow.prompt, follow.maskKinds)).toMatchObject({ status: "accepted" });
+  expect(await send(follow.prompt, follow.maskKinds)).toMatchObject({ status: "duplicate" });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+});
+
+it.each(["[", "[REDACTED_SEC", "[REDACTED_SECRET]", "[REDACTED_SECRET] plus"])(
+  "preserves a legacy qualifier retained before a partial mask %s", async suffix => {
+    const intro = "long ".repeat(190) + "\n";
+    const original = intro + "APP_TOKEN=" + "x".repeat(32) + " plus more";
+    const { send, recover, kv } = await clippedBeforeUpgrade(original, intro + "APP_" + suffix);
+    const replay = scrubHookPrompt(original);
+    expect(await send(replay.prompt, replay.maskKinds)).toMatchObject({ status: "rejected", retryable: true });
+    await expect(recover()).rejects.toThrow("Codex capture refused");
+    expect(await kv.listKeys(KV.observations("s"))).toHaveLength(1);
+  },
+);
+
+it("still compares content after a partially masked qualified field", async () => {
+  const intro = "long ".repeat(190) + "\n";
+  const field = intro + "APP_TOKEN=" + "x".repeat(32);
+  const { send } = await clippedBeforeUpgrade(field + " first part", intro + "APP_[REDACTED_SECRET] first");
+  const next = scrubHookPrompt(field + " next part");
+  expect(await send(next.prompt, next.maskKinds)).toMatchObject({ status: "accepted" });
+});
+
 it("distinguishes a bare field ending at its delimiter from a new qualified one", async () => {
   const intro = "long ".repeat(190) + "\n";
   const { send, kv } = await clippedBeforeUpgrade(intro + "password=old and more", intro + "password=");

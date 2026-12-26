@@ -361,6 +361,9 @@ export function registerCaptureFunctions(
   // 64-character limit applies to the qualifier alone. API_KEY and
   // API-KEY contain a second separator that belongs to the field name.
   function clippedCredential(cut: string, kind: string | undefined) {
+    // The legacy worker already scrubbed this value before truncating it.
+    // Only a prefix of the mask itself can match, never a visible label.
+    if (kind === "s") return false;
     if (/^(?:Bearer|Basic)\s+\S*$/i.test(cut)) return kind !== "q";
     const label = /^([\w-]+)(?:[ \t]*[:=])?$/.exec(cut)?.[1]?.toLowerCase();
     if (!label) return false;
@@ -389,6 +392,15 @@ export function registerCaptureFunctions(
         if (!preview.startsWith(mask, i)) {
           const cut = preview.slice(i);
           const kind = typeof maskKinds === "string" && maskKinds.length <= 4096 ? maskKinds[ordinal] : undefined;
+          // The old scrubber could leave APP_ before a masked TOKEN value.
+          // Align the masks, then continue comparing the visible suffix.
+          if (kind !== "s" && kind !== "b") {
+            const qualifier = /^[\w-]{1,64}[_-](?=\[)/.exec(cut)?.[0];
+            if (qualifier) {
+              i += qualifier.length;
+              continue;
+            }
+          }
           return mask.startsWith(cut) || clippedCredential(cut, kind);
         }
         ordinal++;

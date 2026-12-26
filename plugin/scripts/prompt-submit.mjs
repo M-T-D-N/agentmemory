@@ -97,32 +97,33 @@ function scrubHookPrompt(text) {
 	const tagged = redactSecrets(redactPrivateBlocks(normalizeImportText(text)), true, true);
 	if (!tagged.includes("\0")) return { prompt: tagged };
 	let maskKinds = "";
-	for (const marker of tagged.matchAll(/\[REDACTED_SECRET(?:\0([qb]))?\]/g)) {
+	for (const marker of tagged.matchAll(/\[REDACTED_SECRET(?:\0([qbs]))?\]/g)) {
 		if (maskKinds.length === 4096) break;
 		maskKinds += marker[1] ?? "?";
 	}
 	return {
-		prompt: tagged.replace(/\0[qb]/g, ""),
+		prompt: tagged.replace(/\0[qbs]/g, ""),
 		maskKinds
 	};
 }
-function redactSecrets(input, importing, tagQualified = false) {
+function redactSecrets(input, importing, classify = false) {
 	let text = input;
 	for (let pass = 0; pass < 4; pass++) {
-		const clean = redactPass(text, importing, tagQualified);
+		const clean = redactPass(text, importing, classify);
 		if (clean === text) return clean;
 		text = clean;
 	}
 	return "[REDACTED_SECRET]";
 }
-function redactPass(input, importing, tagQualified) {
-	let result = input.replace(new RegExp(PRIVATE_KEY_BLOCK_RE.source, PRIVATE_KEY_BLOCK_RE.flags), "[REDACTED_SECRET]");
-	result = result.replace(new RegExp(URL_CREDENTIALS_RE.source, URL_CREDENTIALS_RE.flags), "[REDACTED_SECRET]@");
-	result = result.replace(JSON_CREDENTIAL_RE, "$1[REDACTED_SECRET]\"");
-	if (importing) result = result.replace(/\b([\w-]{1,64}[_-])?(?:password|passwd|api[_-]?key|token|secret|credential|auth(?:orization)?)[ \t]*[:=][ \t]*(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|(?:Bearer|Basic)\s+[^\s,;]+|[^\s,;]+)/gi, (_match, qualifier) => tagQualified ? qualifier ? "[REDACTED_SECRET\0q]" : "[REDACTED_SECRET\0b]" : "[REDACTED_SECRET]").replace(/\b(?:Bearer|Basic)\s+[a-z0-9._~+\/=-]{8,}/gi, tagQualified ? "[REDACTED_SECRET\0b]" : "[REDACTED_SECRET]");
+function redactPass(input, importing, classify) {
+	const standard = classify ? "[REDACTED_SECRET\0s]" : "[REDACTED_SECRET]";
+	let result = input.replace(new RegExp(PRIVATE_KEY_BLOCK_RE.source, PRIVATE_KEY_BLOCK_RE.flags), standard);
+	result = result.replace(new RegExp(URL_CREDENTIALS_RE.source, URL_CREDENTIALS_RE.flags), standard + "@");
+	result = result.replace(JSON_CREDENTIAL_RE, "$1" + standard + "\"");
+	if (importing) result = result.replace(/\b([\w-]{1,64}[_-])?(?:password|passwd|api[_-]?key|token|secret|credential|auth(?:orization)?)[ \t]*[:=][ \t]*(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|(?:Bearer|Basic)\s+[^\s,;]+|[^\s,;]+)/gi, (_match, qualifier) => classify ? qualifier ? "[REDACTED_SECRET\0q]" : "[REDACTED_SECRET\0b]" : "[REDACTED_SECRET]").replace(/\b(?:Bearer|Basic)\s+[a-z0-9._~+\/=-]{8,}/gi, classify ? "[REDACTED_SECRET\0b]" : "[REDACTED_SECRET]");
 	for (const source of SECRET_PATTERN_SOURCES) {
 		const pattern = new RegExp(source.source, source.flags);
-		result = result.replace(pattern, "[REDACTED_SECRET]");
+		result = result.replace(pattern, standard);
 	}
 	return result;
 }

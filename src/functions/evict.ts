@@ -1,4 +1,6 @@
 import type { IIIClient } from "iii-sdk";
+import { createHash } from "node:crypto";
+import { ensureGraphOwner, graphGrantPending } from "./graph-resume.js";
 import { markCaptureEventDeleted } from "../capture/event-record.js";
 import type {
   Session,
@@ -13,7 +15,7 @@ import { withKeyedLock } from "../state/keyed-mutex.js";
 import { deleteMemoryUnderLock } from "../state/memory-utils.js";
 import { removeSessionFromProjectIndex } from "../state/session-index.js";
 import { unindexObservationSession } from "../state/obs-index.js";
-import { isConsolidationEnabled } from "../config.js";
+import { isConsolidationEnabled, isGraphExtractionEnabled, isGraphYieldEnabled } from "../config.js";
 import { recordAudit } from "./audit.js";
 import { deleteAccessLog } from "./access-tracker.js";
 import { deleteFacetsForTargets } from "./facets.js";
@@ -44,6 +46,8 @@ interface EvictionStats {
   nonLatestMemories: number;
   dryRun: boolean;
 }
+
+type RecoveryReceipt = { revision: string; admitted: boolean };
 
 function isValidRecoveryResult(result: unknown): boolean {
   if (!result || typeof result !== "object") return false;
@@ -122,6 +126,7 @@ async function runRecoveredSessionConsolidation(sdk: IIIClient): Promise<void> {
 }
 
 export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
+  const cooperative = isGraphExtractionEnabled() && isGraphYieldEnabled();
   sdk.registerFunction("mem::evict", 
     async (data: { dryRun?: boolean }): Promise<EvictionStats> => {
       const dryRun = data?.dryRun ?? false;
@@ -134,6 +139,10 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
       ) => withKeyedLock(`obs:${sessionId}`, async () => {
         const current = await kv.get<CompressedObservation>(KV.observations(sessionId), selected.id);
         if (!current || !eligible(current)) return null;
+        if (cooperative) {
+          const session = await kv.get<Session>(KV.sessions, sessionId);
+          if (session && await graphGrantPending(kv, session)) return null;
+        }
         await markCaptureEventDeleted(kv, current);
         await kv.delete(KV.observations(sessionId), selected.id);
         getSearchIndex().remove(selected.id);
@@ -168,7 +177,22 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
         if (!session.startedAt) continue;
         const age = now - new Date(session.startedAt).getTime();
         const staleDays = cfg.staleSessionDays * MS_PER_DAY;
-        if (age > staleDays && !summaryIds.has(session.id)) {
+        if (age > staleDays) {
+          const summarized = summaryIds.has(session.id);
+          const key = cooperative ? "evict:" + createHash("sha256").update(session.id).digest("hex") : "";
+          // A successful stop may publish its summary well before extraction
+          // finishes. Only a receipt for this exact recovery can resume deletion.
+          let receipt: RecoveryReceipt | null = null;
+          if (cooperative && session.graphInstanceId) {
+            try {
+              receipt = await kv.get<RecoveryReceipt>(KV.graphControl, key);
+              if (dryRun && await graphGrantPending(kv, session)) continue;
+            } catch (error) {
+              logger.warn("Stale recovery read failed", { sessionId: session.id, error: String(error) });
+              continue;
+            }
+          }
+          if (summarized && !receipt) continue;
           if (dryRun) {
             stats.staleSessions++;
           } else {
@@ -186,16 +210,38 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
             if (!observations) continue;
 
             const revision = sessionRevision(session);
-            const instance = session.graphInstanceId;
+            let instance = session.graphInstanceId;
             const observationsRevision = JSON.stringify(observations);
+            const fingerprint = () => createHash("sha256").update(JSON.stringify([instance, revision]))
+              .update(observationsRevision).digest("hex");
+            if (receipt && receipt.revision !== fingerprint() && summarized) continue;
             let recovered = false;
             const hasCompressedObservations = observations.some(
               isCompressedObservation,
             );
             if (hasCompressedObservations) {
-              recovered = await recoverStaleSession(sdk, session.id);
-              if (!recovered) continue;
-              recoveredStaleSessions++;
+              if (summarized && receipt?.admitted) {
+                recovered = true;
+              } else {
+                if (cooperative) {
+                  // Prepare before summarizing. A failed admission can then be
+                  // retried even after a restart with a now-current summary.
+                  const prepared = await withKeyedLock(`obs:${session.id}`, async () => {
+                    const live = await kv.get<Session>(KV.sessions, session.id);
+                    if (!live || sessionRevision(live) !== revision || live.graphInstanceId !== instance) return false;
+                    instance = await ensureGraphOwner(kv, live);
+                    await kv.set(KV.graphControl, key, { revision: fingerprint(), admitted: false });
+                    return true;
+                  }).catch(error => {
+                    logger.warn("Stale recovery preparation failed", { sessionId: session.id, error: String(error) });
+                    return false;
+                  });
+                  if (!prepared) continue;
+                }
+                recovered = await recoverStaleSession(sdk, session.id);
+                if (!recovered) continue;
+                recoveredStaleSessions++;
+              }
             } else if (observations.length > 0) {
               logger.warn("Stale session has no compressed observations", {
                 sessionId: session.id,
@@ -210,9 +256,16 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
                 if (instance !== current.graphInstanceId && (!recovered || instance !== undefined)) return false;
                 const currentObservations = await kv.list(KV.observations(session.id));
                 if (JSON.stringify(currentObservations) !== observationsRevision) return false;
+                if (cooperative && await graphGrantPending(kv, current)) {
+                  if (recovered && (!summarized || !receipt?.admitted)) {
+                    await kv.set(KV.graphControl, key, { revision: fingerprint(), admitted: true });
+                  }
+                  return false;
+                }
                 await kv.delete(KV.summaryRepairs, session.id);
                 await kv.delete(KV.graphCoverage, session.id);
                 await kv.delete(KV.sessions, session.id);
+                if (cooperative && (recovered || receipt)) await kv.delete(KV.graphControl, key).catch(() => {});
                 return true;
               });
               if (!removed) continue;

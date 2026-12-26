@@ -7,6 +7,7 @@ import { createGraphIndexState } from "./helpers/graph-index-state.js";
 import { KV } from "../src/state/schema.js";
 import { initializeGraphIndex } from "../src/state/graph-retrieval-index.js";
 import { registerGraphFunction } from "../src/functions/graph.js";
+import { registerEvictFunction } from "../src/functions/evict.js";
 import { registerEventTriggers } from "../src/triggers/events.js";
 import { graphWork, GRAPH_LLM_RETRY_MS } from "../src/functions/graph-extraction.js";
 import * as providers from "../src/providers/index.js";
@@ -481,6 +482,101 @@ it("recognizes a structured HTTP refusal before retrying the transport", async (
   expect((await f.run("s")).deferred).toBe(true);
   expect(transport).toHaveBeenCalledOnce();
 });
+async function recoveryFixture() {
+  const compress = vi.fn().mockRejectedValueOnce(deferred).mockResolvedValue(answer);
+  const f = await setup(provider(compress));
+  const id = "stale";
+  await f.kv.set(KV.sessions, id, { id, project: "p", startedAt: "2020-01-01T00:00:00Z" });
+  await f.add(id, "a", "b");
+  registerEventTriggers(f.sdk as never, f.kv);
+  registerEvictFunction(f.sdk as never, f.kv);
+  const summarize = vi.fn(async () => {
+    await f.kv.set(KV.summaries, id, { sessionId: id, summary: "kept" });
+    return { success: true };
+  });
+  f.handlers.set("mem::summarize", summarize);
+  const evict = () => f.handlers.get("mem::evict")!({});
+  const live = () => f.kv.get(KV.sessions, id);
+  return { ...f, id, evict, live, summarize, compress };
+}
+
+it("holds stale recovery through deferral, restart and every queued graph batch", async () => {
+  const f = await recoveryFixture();
+  expect(await f.evict()).toMatchObject({ staleSessions: 0 });
+  expect(await f.live()).not.toBeNull();
+  expect(await f.kv.get(KV.summaries, f.id)).toMatchObject({ summary: "kept" });
+  await f.resume();
+  expect(await f.evict()).toMatchObject({ staleSessions: 0 });
+  stops.pop()!();
+  const restarted = await setup(provider(f.compress), f.state);
+  registerEvictFunction(restarted.sdk as never, f.kv);
+  const evict = () => restarted.handlers.get("mem::evict")!({});
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(await evict()).toMatchObject({ staleSessions: 0 });
+  await restarted.resume();
+  expect((await restarted.coverage(f.id))?.observations).toMatchObject({ a: { llm: true }, b: { llm: true } });
+  expect(await evict()).toMatchObject({ staleSessions: 1 });
+  expect(await f.live()).toBeNull();
+  expect(f.summarize).toHaveBeenCalledOnce();
+});
+
+it.each(["new observation", "new session", "activity"])("rechecks stale recovery after %s while waiting for graph work", async change => {
+  const f = await recoveryFixture();
+  expect(await f.evict()).toMatchObject({ staleSessions: 0 });
+  if (change === "new observation") await f.add(f.id, "c");
+  else await f.kv.update(KV.sessions, f.id, [
+    { type: "set", path: change === "new session" ? "graphInstanceId" : "updatedAt", value: "new" },
+  ]);
+  for (let i = 0; i < 5; i++) await f.resume();
+  expect(await f.evict()).toMatchObject({ staleSessions: 0 });
+  expect(await f.live()).not.toBeNull();
+});
+
+it("retries failed admission after a summary without losing the recovered graph inputs", async () => {
+  const f = await recoveryFixture();
+  const admit = f.handlers.get("mem::graph-extract")!;
+  f.handlers.set("mem::graph-extract", async () => { throw Error("admission failed"); });
+  expect(await f.evict()).toMatchObject({ staleSessions: 0 });
+  f.handlers.set("mem::graph-extract", admit);
+  expect(await f.evict()).toMatchObject({ staleSessions: 0 });
+  expect(await f.kv.get(KV.graphControl, "yield:legacy")).toMatchObject([{ sessionId: f.id }]);
+  for (let i = 0; i < 4; i++) await f.resume();
+  expect(await f.evict()).toMatchObject({ staleSessions: 1 });
+  expect(await f.live()).toBeNull();
+});
+
+it("protects queued recovery inputs from ordinary observation eviction", async () => {
+  const f = await recoveryFixture();
+  await f.kv.update(KV.observations(f.id), "a", [
+    { type: "set", path: "importance", value: 1 },
+    { type: "set", path: "timestamp", value: "2020-01-01T00:00:00Z" },
+  ]);
+  await f.kv.set(KV.config, "eviction", { maxObservationsPerProject: 1 });
+  expect(await f.evict()).toMatchObject({ staleSessions: 0, lowImportanceObs: 0, capEvictions: 0 });
+  expect(await f.kv.list(KV.observations(f.id))).toHaveLength(2);
+});
+
+it.each(["read", "prepare"])("isolates a recovery receipt %s failure to its session", async fail => {
+  const f = await recoveryFixture();
+  await f.grant(f.id);
+  await f.kv.set(KV.sessions, "idle", { id: "idle", project: "p", startedAt: "2020-01-01T00:00:00Z" });
+  const get = f.kv.get.bind(f.kv), set = f.kv.set.bind(f.kv);
+  if (fail === "read") {
+    vi.spyOn(f.kv, "get").mockImplementation(async (...args) => {
+      if (args[0] === KV.graphControl && args[1].startsWith("evict:")) throw Error("receipt unavailable");
+      return get(...args);
+    });
+  } else {
+    vi.spyOn(f.kv, "set").mockImplementation(async (...args) => {
+      if (args[0] === KV.graphControl && args[1].startsWith("evict:")) throw Error("receipt unavailable");
+      return set(...args);
+    });
+  }
+  expect(await f.evict()).toMatchObject({ staleSessions: 1 });
+  expect(await f.live()).not.toBeNull();
+  expect(await f.kv.get(KV.sessions, "idle")).toBeNull();
+});
+
 it("wakes deferred work even when a repeated session stop has an unchanged summary", async () => {
   const fn = vi.fn().mockRejectedValueOnce(deferred).mockResolvedValue(answer);
   const f = await setup(provider(fn));

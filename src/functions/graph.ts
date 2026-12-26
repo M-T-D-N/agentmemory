@@ -28,7 +28,7 @@ import {
 } from "./graph-extraction.js";
 import { getGraphBatchSize, isGraphExtractionEnabled, isGraphYieldEnabled } from "../config.js";
 import { foregroundDeferred, withGraphYield } from "../providers/graph-yield.js";
-import { graphResumeQueue } from "./graph-resume.js";
+import { ensureGraphOwner, graphResumeQueue } from "./graph-resume.js";
 import { recordAudit, safeAudit } from "./audit.js";
 import { logger } from "../logger.js";
 import { scrubRecord } from "./privacy.js";
@@ -982,11 +982,7 @@ export function registerGraphFunction(
   async function queueOwner(sessionId: string) {
     return withKeyedLock(`obs:${sessionId}`, async () => {
       const session = await state.get<Session>(KV.sessions, sessionId);
-      if (!session) return null;
-      if (session.graphInstanceId) return session.graphInstanceId;
-      const value = generateId("grant");
-      await state.update(KV.sessions, sessionId, [{ type: "set", path: "graphInstanceId", value }]);
-      return value;
+      return session ? ensureGraphOwner(state, session) : null;
     });
   }
 

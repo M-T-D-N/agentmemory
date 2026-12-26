@@ -1,4 +1,5 @@
-import { KV } from "../state/schema.js";
+import { generateId, KV } from "../state/schema.js";
+import type { Session } from "../types.js";
 import type { StateKV } from "../state/kv.js";
 import { getGraphGeneration, pinGraphState } from "../state/graph-generation.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
@@ -17,6 +18,22 @@ type Flight = {
   recheck?: boolean;
 };
 const RETRY_MS = 5000;
+const queueKey = async (kv: StateKV) => "yield:" + ((await getGraphGeneration(kv)) ?? "legacy");
+
+// Both operations run under obs:<session>. Do not take graph:yield here:
+// an active grant can itself be waiting on the observation lock.
+export async function ensureGraphOwner(kv: StateKV, session: Session) {
+  if (session.graphInstanceId) return session.graphInstanceId;
+  const value = generateId("grant");
+  await kv.update(KV.sessions, session.id, [{ type: "set", path: "graphInstanceId", value }]);
+  return value;
+}
+
+export async function graphGrantPending(kv: StateKV, session: Session) {
+  if (!session.graphInstanceId) return false;
+  const queue = await kv.get<Entry[]>(KV.graphControl, await queueKey(kv));
+  return queue?.some(entry => entry.sessionId === session.id && entry.owner === session.graphInstanceId) ?? false;
+}
 const empty = (): GraphExtractResult => ({
   success: true,
   nodesAdded: 0,
@@ -69,7 +86,7 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
 
   async function pinQueue() {
     const kv = await pinGraphState(state);
-    const key = "yield:" + ((await getGraphGeneration(kv)) ?? "legacy");
+    const key = await queueKey(kv);
     return { kv, key };
   }
 

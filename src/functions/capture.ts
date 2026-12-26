@@ -357,15 +357,22 @@ export function registerCaptureFunctions(
 
   const ambiguousPrompt = new Error("Cannot verify clipped legacy prompt");
 
-  // A bare word is not evidence for an arbitrary credential namespace.
-  // Only remove a qualifier if its separator is actually visible.
+  // Match every possible split at a visible qualifier separator. The
+  // 64-character limit applies to the qualifier alone. API_KEY and
+  // API-KEY contain a second separator that belongs to the field name.
   function clippedCredential(cut: string) {
     if (/^(?:Bearer|Basic)\s+\S*$/i.test(cut)) return true;
-    const label = cut.toLowerCase().replace(/[ \t]*[:=]$/, "");
+    const label = /^([\w-]+)(?:[ \t]*[:=])?$/.exec(cut)?.[1]?.toLowerCase();
+    if (!label) return false;
     const names = ["password", "passwd", "apikey", "api_key", "api-key", "token",
       "secret", "credential", "authorization", "bearer", "basic"];
-    const tail = label.replace(/^[\w-]{1,64}[_-]/, "");
-    return names.some(name => name.startsWith(label) || name.startsWith(tail));
+    if (names.some(name => name.startsWith(label))) return true;
+    for (let i = 1; i <= 64 && i < label.length; i++) {
+      if (label[i] !== "_" && label[i] !== "-") continue;
+      const tail = label.slice(i + 1);
+      if (names.some(name => name.startsWith(tail))) return true;
+    }
+    return false;
   }
 
   // In a pre-scrubbed hook replay, an old cut can end within the field

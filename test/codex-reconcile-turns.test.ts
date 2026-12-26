@@ -346,6 +346,24 @@ it("distinguishes a qualified credential cut from an ordinary word on long maske
   expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
 });
 
+it.each(["API_KEY", "api-key", "APIKEY", "authorization", "password", "token", "credential"])(
+  "defers a masked replay at every suffix cut of a qualified %s label", async label => {
+    const intro = "long ".repeat(190) + "\n";
+    for (const width of [59, 64]) {
+      const prefix = intro + "T".repeat(width) + "_";
+      const message = prefix + label + "=example after";
+      const hook = scrubHookPrompt(message);
+      expect(hook).toEqual({ prompt: intro + "[REDACTED_SECRET] after", qualifiedMasks: [0] });
+      for (let end = 0; end <= label.length + 1; end++) {
+        const { send, kv } = await clippedBeforeUpgrade(message, prefix + (label + "=").slice(0, end));
+        expect(await send(hook.prompt, hook.qualifiedMasks), `${width}+${end}`)
+          .toMatchObject({ status: "rejected", retryable: true });
+        expect(await kv.listKeys(KV.observations("s"))).toHaveLength(1);
+      }
+    }
+  },
+);
+
 it("accepts a change after a complete redaction marker in the visible prefix", async () => {
   const { kv, send } = await clippedBeforeUpgrade("password=canary\nfirst words", "password=canary\nfirst");
   expect(await send("[REDACTED_SECRET]\nsecond")).toMatchObject({ status: "accepted" });

@@ -132,19 +132,31 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
       const dryRun = data?.dryRun ?? false;
       const { releaseImageRef } = await import("./image-refs.js");
       let indexCleaned = false;
+      // A failed stop may have written the summary but not yet queued a
+      // grant. Keep its inputs intact for the receipt's next admission.
+      const protectedSessions = new Set<string>();
       const removeObservation = (
         sessionId: string,
         selected: CompressedObservation,
         eligible: (current: CompressedObservation) => boolean,
       ) => withKeyedLock(`obs:${sessionId}`, async () => {
         const current = await kv.get<CompressedObservation>(KV.observations(sessionId), selected.id);
-        if (!current || !eligible(current)) return null;
+        if (!current) return undefined;
+        if (!eligible(current)) return null;
         if (cooperative) {
           const session = await kv.get<Session>(KV.sessions, sessionId);
-          if (session && await graphGrantPending(kv, session)) return null;
+          if (session && await graphGrantPending(kv, session)) {
+            protectedSessions.add(sessionId);
+            return null;
+          }
         }
         await markCaptureEventDeleted(kv, current);
-        await kv.delete(KV.observations(sessionId), selected.id);
+        try {
+          await kv.delete(KV.observations(sessionId), selected.id);
+        } catch (error) {
+          // A lost acknowledgement must not spend this cap slot twice.
+          if (await kv.get(KV.observations(sessionId), selected.id) !== null) throw error;
+        }
         getSearchIndex().remove(selected.id);
         vectorIndexRemove(selected.id);
         indexCleaned = true;
@@ -186,14 +198,19 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
           if (cooperative && session.graphInstanceId) {
             try {
               receipt = await kv.get<RecoveryReceipt>(KV.graphControl, key);
-              if (dryRun && await graphGrantPending(kv, session)) continue;
+              if (dryRun && await graphGrantPending(kv, session)) {
+                protectedSessions.add(session.id);
+                continue;
+              }
             } catch (error) {
+              protectedSessions.add(session.id);
               logger.warn("Stale recovery read failed", { sessionId: session.id, error: String(error) });
               continue;
             }
           }
           if (summarized && !receipt) continue;
           if (dryRun) {
+            if (cooperative) protectedSessions.add(session.id);
             stats.staleSessions++;
           } else {
             const observations = await kv
@@ -207,7 +224,10 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
                 });
                 return null;
               });
-            if (!observations) continue;
+            if (!observations) {
+              if (cooperative) protectedSessions.add(session.id);
+              continue;
+            }
 
             const revision = sessionRevision(session);
             let instance = session.graphInstanceId;
@@ -220,6 +240,7 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
               isCompressedObservation,
             );
             if (hasCompressedObservations) {
+              if (cooperative) protectedSessions.add(session.id);
               if (summarized && receipt?.admitted) {
                 recovered = true;
               } else {
@@ -269,6 +290,7 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
                 return true;
               });
               if (!removed) continue;
+              protectedSessions.delete(session.id);
               stats.staleSessions++;
             } catch (err) {
               logger.warn("Eviction delete failed", {
@@ -307,8 +329,13 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
           .list<CompressedObservation>(KV.observations(session.id))
           .catch(() => []);
         const compressed = obs.filter((o) => o.title);
+        const discarded = new Set<string>();
+        if (dryRun && cooperative && session.graphInstanceId && !protectedSessions.has(session.id)) {
+          if (await graphGrantPending(kv, session).catch(() => true)) protectedSessions.add(session.id);
+        }
 
         for (const o of compressed) {
+          if (protectedSessions.has(session.id)) break;
           if (!o.timestamp) continue;
           const age = now - new Date(o.timestamp).getTime();
           const maxAge = cfg.lowImportanceMaxDays * MS_PER_DAY;
@@ -317,14 +344,16 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
             (o.importance ?? 5) < cfg.lowImportanceThreshold
           ) {
             if (dryRun) {
+              discarded.add(o.id);
               stats.lowImportanceObs++;
             } else {
-              let removed: CompressedObservation | null;
+              let removed: CompressedObservation | null | undefined;
               try {
                 removed = await removeObservation(session.id, o, (current) =>
                   Boolean(current.title) && now - new Date(current.timestamp).getTime() > maxAge &&
                   (current.importance ?? 5) < cfg.lowImportanceThreshold,
                 );
+                if (removed !== null) discarded.add(o.id);
                 if (!removed) continue;
                 stats.lowImportanceObs++;
               } catch (err) {
@@ -351,7 +380,7 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
 
         const project = session.project || "unknown";
         const existing = projectObs.get(project) || [];
-        existing.push(...compressed);
+        existing.push(...compressed.filter(o => !discarded.has(o.id)));
         projectObs.set(project, existing);
       }
 
@@ -360,19 +389,22 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
           const sorted = obs.sort(
             (a, b) => (a.importance ?? 5) - (b.importance ?? 5),
           );
-          const toEvict = sorted.slice(
-            0,
-            obs.length - cfg.maxObservationsPerProject,
-          );
+          // Protected rows count toward the cap, but must not occupy the
+          // shortlist of removable observations. Stop once the excess is gone.
+          const candidates = sorted.filter(o => !protectedSessions.has(o.sessionId));
+          let excess = obs.length - cfg.maxObservationsPerProject;
           if (dryRun) {
-            stats.capEvictions += toEvict.length;
+            stats.capEvictions += Math.min(excess, candidates.length);
           } else {
-            for (const o of toEvict) {
-              let removed: CompressedObservation | null;
+            for (const o of candidates) {
+              if (excess <= 0) break;
+              if (protectedSessions.has(o.sessionId)) continue;
+              let removed: CompressedObservation | null | undefined;
               try {
                 removed = await removeObservation(o.sessionId, o, (current) =>
                   JSON.stringify(current) === JSON.stringify(o),
                 );
+                if (removed !== null) excess--; // Already absent also satisfies the cap.
                 if (!removed) continue;
                 stats.capEvictions++;
               } catch (err) {
@@ -382,7 +414,8 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
                   sessionId: o.sessionId,
                   error: err instanceof Error ? err.message : String(err),
                 });
-                continue;
+                // Do not evict a higher-ranked row for an unconfirmed write.
+                break;
               }
               await unindexObservationSession(kv, o.id).catch(() => {});
               if (removed.imageData) await releaseImageRef(kv, sdk, o.id, removed.imageData);

@@ -545,6 +545,80 @@ it("retries failed admission after a summary without losing the recovered graph 
   expect(await f.live()).toBeNull();
 });
 
+it.each(["low", "cap"])("R7 keeps recovery inputs after failed admission under %s pressure", async reason => {
+  const f = await recoveryFixture();
+  if (reason === "cap") await f.kv.set(KV.config, "eviction", { maxObservationsPerProject: 1 });
+  else await f.kv.update(KV.observations(f.id), "a", [
+    { type: "set", path: "importance", value: 1 },
+    { type: "set", path: "timestamp", value: "2020-01-01T00:00:00Z" },
+  ]);
+  const admit = f.handlers.get("mem::graph-extract")!;
+  f.handlers.set("mem::graph-extract", async () => { throw Error("no queue"); });
+  expect(await f.evict()).toMatchObject({ staleSessions: 0, capEvictions: 0, lowImportanceObs: 0 });
+  expect(await f.kv.list(KV.observations(f.id))).toHaveLength(2);
+  expect(await f.kv.get(KV.summaries, f.id)).not.toBeNull();
+  expect(await f.handlers.get("mem::evict")!({ dryRun: true })).toMatchObject({ capEvictions: 0, lowImportanceObs: 0 });
+  f.handlers.set("mem::graph-extract", admit);
+  expect(await f.evict()).toMatchObject({ staleSessions: 0 });
+  expect(await f.kv.get(KV.graphControl, "yield:legacy")).toMatchObject([{ sessionId: f.id }]);
+  for (let i = 0; i < 4; i++) await f.resume();
+  expect(await f.evict()).toMatchObject({ staleSessions: 1 });
+});
+
+it.each(["queued", "admission failed"])("R7 enforces the cap past protected observations (%s)", async mode => {
+  const f = await recoveryFixture();
+  if (mode !== "queued") f.handlers.set("mem::graph-extract", async () => { throw Error("no queue"); });
+  await f.add("other", "c", "d");
+  await f.kv.update(KV.observations("other"), "c", [{ type: "set", path: "importance", value: 4 }]);
+  await f.kv.update(KV.observations("other"), "d", [{ type: "set", path: "importance", value: 5 }]);
+  await f.kv.set(KV.config, "eviction", { maxObservationsPerProject: 3 });
+  expect(await f.evict()).toMatchObject({ staleSessions: 0, capEvictions: 1 });
+  expect(await f.kv.list(KV.observations(f.id))).toHaveLength(2);
+  expect(await f.kv.list(KV.observations("other"))).toMatchObject([{ id: "d" }]);
+});
+
+it("R7 counts ordinary deletions only once before enforcing the cap", async () => {
+  const f = await recoveryFixture();
+  await f.add("other", "c", "d");
+  await f.kv.update(KV.observations("other"), "c", [
+    { type: "set", path: "importance", value: 1 },
+    { type: "set", path: "timestamp", value: "2020-01-01T00:00:00Z" },
+  ]);
+  await f.kv.set(KV.config, "eviction", { maxObservationsPerProject: 3 });
+  expect(await f.handlers.get("mem::evict")!({ dryRun: true })).toMatchObject({ lowImportanceObs: 1, capEvictions: 0 });
+  expect(await f.evict()).toMatchObject({ lowImportanceObs: 1, capEvictions: 0 });
+  expect(await f.kv.list(KV.observations("other"))).toMatchObject([{ id: "d" }]);
+});
+
+it("R7 skips an unrelated live grant without ignoring its contribution to the project cap", async () => {
+  const f = await setup(provider());
+  registerEvictFunction(f.sdk as never, f.kv);
+  await f.add("live", "a", "b");
+  await f.add("other", "c", "d");
+  await f.kv.set(KV.graphControl, "yield:legacy", [await f.grant("live")]);
+  await f.kv.set(KV.config, "eviction", { maxObservationsPerProject: 1 });
+  const evict = f.handlers.get("mem::evict")!;
+  expect(await evict({ dryRun: true })).toMatchObject({ capEvictions: 2 });
+  expect(await evict({})).toMatchObject({ capEvictions: 2 });
+  expect(await f.kv.list(KV.observations("live"))).toHaveLength(2);
+  expect(await f.kv.list(KV.observations("other"))).toHaveLength(0);
+});
+
+it("R7 does not delete an extra record after a lost cap deletion acknowledgement", async () => {
+  const f = await setup(provider());
+  registerEvictFunction(f.sdk as never, f.kv);
+  await f.add("live", "a", "b", "c");
+  await f.kv.set(KV.config, "eviction", { maxObservationsPerProject: 2 });
+  const del = f.kv.delete.bind(f.kv);
+  vi.spyOn(f.kv, "delete").mockImplementation(async (scope, key) => {
+    const value = await del(scope, key);
+    if (scope === KV.observations("live") && key === "a") throw Error("lost reply");
+    return value;
+  });
+  await f.handlers.get("mem::evict")!({});
+  expect(await f.kv.list(KV.observations("live"))).toHaveLength(2);
+});
+
 it("protects queued recovery inputs from ordinary observation eviction", async () => {
   const f = await recoveryFixture();
   await f.kv.update(KV.observations(f.id), "a", [

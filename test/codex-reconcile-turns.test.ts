@@ -1,0 +1,841 @@
+import { afterEach, beforeEach, it, expect, vi } from "vitest";
+import { mkdtempSync, writeFileSync, appendFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as zlib from "node:zlib";
+import { reconcileTurns, type TurnCheckpoint } from "../src/cli/import-conversations.js";
+import { runFileImport } from "../src/cli/import-files.js";
+import { registerCaptureFunctions, type CaptureResult, type InboxRecord } from "../src/functions/capture.js";
+import { captureKey, codexEvent } from "../src/capture/event-id.js";
+import { captureEventScope, guardedRecovery } from "../src/capture/event-record.js";
+import type { CompressedObservation, HookPayload } from "../src/types.js";
+import { registerObserveFunction } from "../src/functions/observe.js";
+import { scrubHookPrompt, scrubImportText, stripPrivateData } from "../src/functions/privacy.js";
+import { getSearchIndex } from "../src/functions/search.js";
+import { withKeyedLock } from "../src/state/keyed-mutex.js";
+import { KV } from "../src/state/schema.js";
+import { mockKV, mockSdk } from "./helpers/mocks.js";
+
+let dir: string;
+const time = "2026-10-01T00:00:00Z";
+const line = (type: string, payload: object) => JSON.stringify({ type, timestamp: time, payload }) + "\n";
+const user = (turn_id: string) => line("event_msg", { type: "user_message", turn_id, message: "same question" });
+const log = line("session_meta", { id: "s" }) + user("a") +
+  line("event_msg", { type: "agent_message", turn_id: "a", phase: "commentary", message: "waiting" }) +
+  line("event_msg", { type: "agent_message", turn_id: "a", phase: "final_answer", message: "done" });
+function options() {
+  return { path: join(dir, "rollout.jsonl"), session: "s", project: "p", from: time, to: "2026-10-02T00:00:00Z" };
+}
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "turn-fixture-"));
+  writeFileSync(options().path, log);
+  vi.stubEnv("AGENTMEMORY_CODEX_TURNS", "true");
+});
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+  vi.unstubAllEnvs();
+});
+
+it("R5 recovers distinct follow-ups in a single turn once, with the original live event addresses", async () => {
+  const follow = line("event_msg", { type: "user_message", turn_id: "a", message: "another question" });
+  writeFileSync(options().path, log + follow + follow);
+  const sdk = mockSdk({ looseTrigger: true });
+  const kv = mockKV();
+  registerObserveFunction(sdk as never, kv as never, undefined, 5000);
+  registerCaptureFunctions(sdk as never, kv as never, { durableAfterMs: 0 });
+  const live = await sdk.trigger("mem::capture", { payload: {
+    sessionId: "s", project: "p", hookType: "prompt_submit", timestamp: time,
+    data: { turn_id: "a", prompt: "another question" },
+  } });
+  const service = {
+    withExclusionGuard: async (_event: unknown, work: () => Promise<void>) => work(),
+    invoke: vi.fn(async (id: string, payload: unknown) => sdk.trigger(id, payload)),
+    save: vi.fn(async () => {}),
+  };
+  expect(live).toMatchObject({ state: "completed" });
+  expect(await reconcileTurns({ ...options(), dryRun: false }, service)).toMatchObject({ candidates: 3 });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(3);
+});
+
+it.each([false, true])("reuses verified single-prompt rows across the address change, retained=%s", async retained => {
+  vi.stubEnv("AGENTMEMORY_RETAIN_TURN_TEXT", String(retained));
+  const { writeTurnText } = await import("../src/functions/observation-source.js");
+  const { legacyEventId } = codexEvent("p", "s", "prompt_submit", { turn_id: "a", prompt: "same question" })!;
+  const key = captureKey("p", "s", legacyEventId!);
+  const id = "obs_turn_" + key.slice(4);
+  const row = { id, sessionId: "s", captureKey: key, title: "earlier", narrative: "question",
+    codexTurn: { turnId: "a", role: "user", event: "prompt_submit" },
+    source: { userPrompt: retained ? "preview" : "same question" } };
+  const sdk = mockSdk({ looseTrigger: true });
+  const kv = mockKV();
+  registerObserveFunction(sdk as never, kv as never, undefined, 5000);
+  registerCaptureFunctions(sdk as never, kv as never, { durableAfterMs: 0 });
+  if (retained) await writeTurnText(kv as never, row, "same question");
+  await kv.set(KV.observations("s"), id, row);
+  const replay = () => sdk.trigger("mem::capture", { payload: {
+    sessionId: "s", project: "p", hookType: "prompt_submit", timestamp: time,
+    data: { turn_id: "a", prompt: "same question" },
+  } });
+  expect(await replay()).toMatchObject({ status: "duplicate", observationId: id });
+  const service = {
+    withExclusionGuard: async (_address: unknown, work: () => Promise<void>) => work(),
+    invoke: vi.fn(async (name: string, input: unknown) => sdk.trigger(name, input)),
+    save: vi.fn(async (_cursor: TurnCheckpoint) => {}),
+  };
+  appendFileSync(options().path, line("event_msg", { type: "user_message", turn_id: "a", message: "follow up" }));
+  const o = { ...options(), dryRun: false };
+  expect(await reconcileTurns(o, service)).toMatchObject({ confirmed: 3 });
+  const oldCursor = { ...service.save.mock.calls[0][0], eventId: legacyEventId! };
+  expect(await reconcileTurns({ ...o, cursor: oldCursor }, service)).toMatchObject({ confirmed: 2 });
+  await expect(reconcileTurns({ ...o, cursor: { ...oldCursor, prefix: "changed" } }, service)).rejects.toThrow(/changed/);
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(3);
+  if (retained) {
+    const scope = KV.turnText("s", id);
+    await kv.delete(scope, (await kv.listKeys(scope))[0]!);
+    expect(await replay()).toMatchObject({ status: "rejected", retryable: true, error: "Incomplete turn text" });
+    expect(await kv.listKeys(KV.observations("s"))).toHaveLength(3);
+  }
+});
+
+function legacyPrompt(prompt: string, retained = false) {
+  vi.stubEnv("AGENTMEMORY_RETAIN_TURN_TEXT", String(retained));
+  const sdk = mockSdk({ looseTrigger: true });
+  const kv = mockKV();
+  registerObserveFunction(sdk as never, kv as never, undefined, 5000);
+  registerCaptureFunctions(sdk as never, kv as never, { durableAfterMs: 0 });
+  const payload: HookPayload = { sessionId: "s", project: "p", cwd: "/", hookType: "prompt_submit",
+    timestamp: time, data: { turn_id: "a", prompt } };
+  const binding = codexEvent("p", "s", "prompt_submit", { turn_id: "a", prompt })!;
+  const eventId = binding.legacyEventId!;
+  const key = captureKey("p", "s", eventId);
+  const observationId = "obs_turn_" + key.slice(4);
+  const header = { key, eventId, observationId, project: "p", sessionId: "s", acceptedAt: time, attempts: 1 };
+  const rec: InboxRecord = { ...header, codexTurn: true, payload: { ...payload, codexTurn: binding.turn },
+    hookType: "prompt_submit", updatedAt: time, eventSource: "client", status: "retrying" };
+  const publish = async () => {
+    await sdk.trigger("mem::observe", { ...rec.payload, eventId, captureKey: key, observationId });
+    await kv.set(captureEventScope(key), key, { ...header, completedAt: time });
+  };
+  const send = (text = prompt, hints?: string) => sdk.trigger("mem::capture", {
+    payload: { ...payload, data: { turn_id: "a", prompt: text, ...(hints && { maskKinds: hints }) } },
+  }) as Promise<CaptureResult>;
+  const recover = async () => {
+    writeFileSync(options().path, line("session_meta", { id: "s" }) +
+      line("event_msg", { type: "user_message", turn_id: "a", message: prompt }));
+    return reconcileTurns({ ...options(), dryRun: false }, {
+      withExclusionGuard: async (_, work) => work(), invoke: (name, input) => sdk.trigger(name, input), save: async () => {},
+    });
+  };
+  return { sdk, kv, rec, publish, send, recover, observationId };
+}
+
+it("a damaged legacy prompt blocks only its own replay", async () => {
+  const { kv, publish, send, observationId } = legacyPrompt("first message", true);
+  await publish();
+  const receipt = await send("already captured");
+  const scope = KV.turnText("s", observationId);
+  await kv.delete(scope, (await kv.listKeys(scope))[0]!);
+  expect(await send()).toMatchObject({ status: "rejected", retryable: true });
+  expect.soft(await send("already captured")).toMatchObject({ status: "duplicate", observationId: receipt.observationId });
+  expect.soft(await send("another follow-up")).toMatchObject({ status: "accepted", state: "completed" });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(3);
+});
+
+it("matches clipped legacy prompts without swallowing another prompt with the same long prefix", async () => {
+  const prefix = "한글🙂".repeat(2500);
+  const { kv, publish, send, observationId, recover } = legacyPrompt(prefix + "A");
+  await publish();
+  const row = await kv.get<CompressedObservation>(KV.observations("s"), observationId);
+  expect(row?.turnText).toBeUndefined();
+  expect(row?.source?.truncated).toBe(true);
+  expect(await send()).toMatchObject({ status: "duplicate", observationId });
+  expect(await recover()).toMatchObject({ confirmed: 1 });
+  expect(await send(prefix + "B")).toMatchObject({ status: "accepted", state: "completed" });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+});
+
+it("recognizes a clipped replay after its receipt and live ledger expire", async () => {
+  const text = "same sentence. ".repeat(2000) + "end";
+  const { kv, publish, send, observationId, rec } = legacyPrompt(text);
+  await publish();
+  await kv.delete(captureEventScope(rec.key), rec.key);
+  for (const key of await kv.listKeys(KV.capturePrompts)) await kv.delete(KV.capturePrompts, key);
+  expect(await send()).toMatchObject({ status: "duplicate", observationId });
+  expect(await send(text + " more")).toMatchObject({ status: "accepted" });
+});
+
+it("keeps equal-length changes beyond the saved preview after the ledger expires", async () => {
+  const prefix = "word ".repeat(6000);
+  const { kv, publish, send, observationId, rec } = legacyPrompt(prefix + "one");
+  await publish();
+  await kv.delete(captureEventScope(rec.key), rec.key);
+  for (const key of await kv.listKeys(KV.capturePrompts)) await kv.delete(KV.capturePrompts, key);
+  expect(await send(prefix + "two")).toMatchObject({ status: "accepted", state: "completed" });
+  expect(await send()).toMatchObject({ status: "duplicate", observationId });
+  expect(await send(prefix + "two")).toMatchObject({ status: "duplicate" });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+});
+
+it.each(["\t", "  "])("preserves indentation changes beyond a clipped prompt, indentation=%j", async indent => {
+  const prefix = "text ".repeat(6000);
+  const { kv, publish, send, observationId } = legacyPrompt(prefix + "\n code()");
+  await publish();
+  expect(await send(prefix + "\n" + indent + "code()")).toMatchObject({ status: "accepted" });
+  expect(await send(prefix + "\r\n code()")).toMatchObject({ status: "duplicate", observationId });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+});
+
+it.each([true, false])("keeps canonical replays retryable when retained pages are damaged, upgraded=%s", async upgraded => {
+  const { kv, publish, send, observationId } = legacyPrompt("café\r\n    next", true);
+  await publish();
+  if (!upgraded) {
+    const row = (await kv.get<CompressedObservation>(KV.observations("s"), observationId))!;
+    await kv.set(KV.observations("s"), observationId, {
+      ...row, codexTurn: { turnId: "a", role: "user", event: "prompt_submit" },
+    });
+  }
+  const scope = KV.turnText("s", observationId);
+  await kv.delete(scope, (await kv.listKeys(scope))[0]!);
+  expect(await send("cafe\u0301\n    next")).toMatchObject({ status: "rejected", retryable: true });
+  expect(await send("unrelated")).toMatchObject({ status: "accepted" });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+});
+
+it("does not guess the identity of an old clipped prompt from its prefix, size or whitespace ledger", async () => {
+  const prefix = "word ".repeat(6000);
+  const { kv, publish, send, observationId } = legacyPrompt(prefix + " x");
+  await publish();
+  const row = (await kv.get<CompressedObservation>(KV.observations("s"), observationId))!;
+  expect(row.source?.truncated).toBe(true);
+  await kv.set(KV.observations("s"), observationId, {
+    ...row, codexTurn: { turnId: "a", role: "user", event: "prompt_submit" },
+  });
+  expect(await send(prefix + "\tx")).toMatchObject({
+    status: "rejected", retryable: true, error: "Cannot verify clipped legacy prompt",
+  });
+  for (const key of await kv.listKeys(KV.capturePrompts)) await kv.delete(KV.capturePrompts, key);
+  expect(await send(prefix + " y")).toMatchObject({ status: "rejected", retryable: true });
+  expect(await send("unrelated")).toMatchObject({ status: "accepted" });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+});
+
+async function clippedBeforeUpgrade(message: string, visible: string) {
+  const fixture = legacyPrompt(message);
+  const { kv, publish, observationId } = fixture;
+  await publish();
+  const row = (await kv.get<CompressedObservation>(KV.observations("s"), observationId))!;
+  const { normalizeObservationSource } = await import("../src/functions/observation-source.js");
+  const size = Buffer.byteLength(JSON.stringify({ ...row.source, userPrompt: visible, truncated: true }));
+  const source = normalizeObservationSource(row.source, size);
+  expect(source).toMatchObject({ truncated: true, userPrompt: visible });
+  await kv.set(KV.observations("s"), observationId, {
+    ...row, source, codexTurn: { turnId: "a", role: "user", event: "prompt_submit" },
+  });
+  return fixture;
+}
+
+it.each(["pass", "password=", "[REDACT"])("defers a legacy replay clipped during redaction at %s", async cut => {
+  const prefix = "please check\r\n";
+  const secret = cut.startsWith("[") ? "<private>test</private>" : "password=canary";
+  const { kv, send, recover } = await clippedBeforeUpgrade(prefix + secret + "\nmore", prefix + cut);
+  expect(await send()).toMatchObject({ status: "rejected", retryable: true });
+  await expect(recover()).rejects.toThrow("Codex capture refused");
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(1);
+});
+
+it.each([
+  ["cafe\u0301 and more", "cafe", "café and more"],
+  ["\u1112\u1161\u11ab글", "\u1112\u1161", "한글"],
+])("defers a normalized replay cut within a combining character in %s", async (message, visible, replay) => {
+  const { kv, send } = await clippedBeforeUpgrade(message, visible);
+  expect(await send(replay)).toMatchObject({ status: "rejected", retryable: true });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(1);
+});
+
+it.each(["sk-" + "x".repeat(20), "password=canary"])("keeps a stable prompt identity across adjacent fields %s", async tail => {
+  const text = "inspect AKIA" + "1".repeat(16) + tail;
+  const clean = scrubImportText(text);
+  expect(clean).toBe("inspect [REDACTED_SECRET][REDACTED_SECRET]");
+  expect(scrubImportText(clean)).toBe(clean);
+  expect(scrubImportText(stripPrivateData(text))).toBe(clean);
+  const { send, recover, kv } = legacyPrompt(text);
+  const original = await send();
+  expect(await send(clean)).toMatchObject({ status: "duplicate", observationId: original.observationId });
+  expect(await recover()).toMatchObject({ confirmed: 1 });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(1);
+});
+
+it.each(["legacy", "retained", "current", "marked"])("does not revive a forgotten %s observation while waiting to repair its index", async path => {
+  const { kv, publish, send, rec } = legacyPrompt("racing deletion", path === "retained");
+  if (path !== "current") await publish();
+  const id = path === "current" ? (await send()).observationId! : rec.observationId;
+  const scope = KV.observations("s");
+  const { captureKey: key } = (await kv.get<CompressedObservation>(scope, id))!;
+  const get = kv.get;
+  let observed!: () => void;
+  const ready = new Promise<void>(resolve => { observed = resolve; });
+  kv.get = async <T>(s: string, k: string) => {
+    const value = await get<T>(s, k);
+    if (s === scope && k === id) observed();
+    return value;
+  };
+  let replay!: Promise<CaptureResult>;
+  await withKeyedLock("obs:s", async () => {
+    replay = send();
+    await ready;
+    await kv.set(captureEventScope(key!), key!, { state: "deleted", observationId: id, sessionId: "s" });
+    if (path !== "marked") await kv.delete(scope, id);
+    getSearchIndex().remove(id);
+  });
+  expect(await replay).toMatchObject({ status: "duplicate", observationId: id });
+  expect(getSearchIndex().has(id)).toBe(false);
+});
+
+it.each([
+  ["password=canary words", "pass"],
+  ["DEMO_PASSWORD=canary", "DEMO_PASSWORD="],
+  ["Bearer abcdefghi", "Bearer abc"],
+  ["password=" + "x".repeat(25) + "!tail next", "[REDACTED_SECRET]!tail n"],
+  ["password=" + "x".repeat(30) + "!tail next, auth: q", "[REDACTED_SECRET]!tail next, aut"],
+  ["password=" + "x".repeat(30) + "!tail next, token=" + "y".repeat(30), "[REDACTED_SECRET]!tail next, [RED"],
+])("defers pre-scrubbed hook replays at a clipped %s field", async (field, cut) => {
+  const input = "check\r\n" + field + " end";
+  const { send, kv } = await clippedBeforeUpgrade(input, "check\r\n" + cut);
+  expect(await send(scrubImportText(input))).toMatchObject({ status: "rejected", retryable: true });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(1);
+  expect(await send("other [REDACTED_SECRET]")).toMatchObject({ status: "accepted" });
+});
+
+it.each(["actual", "unrelated", "README", "notes.txt", "authored", "next-step"])(
+  "accepts a pre-scrubbed follow-up that replaces the ordinary last word %s", async word => {
+    const prefix = "look here ";
+    const { send, kv } = await clippedBeforeUpgrade(prefix + word + " after", prefix + word);
+    const next = scrubImportText(prefix + "password=canary now");
+    expect(await send(next)).toMatchObject({ status: "accepted" });
+    expect(await send(next)).toMatchObject({ status: "duplicate" });
+    expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+  },
+);
+
+it.each(["demo", "HOST-", "host_pw", "demo_pass", "API-KE", "secret", "Basi", "autho"])(
+  "defers an exact masked replay with a clipped credential label %s", async cut => {
+    const labels: Record<string, string> = {
+      demo: "demo_password=value", "HOST-": "HOST-token=value", host_pw: "host_pw_credential=example",
+      demo_pass: "demo_passwd=example", "API-KE": "API-KEY=example", secret: "secret=example",
+      Basi: "Basic xxxxxxxx", autho: "authorization: token",
+    };
+    const text = "look " + labels[cut] + " now";
+    const { send, recover, kv } = await clippedBeforeUpgrade(text, "look " + cut);
+    expect(await send(scrubImportText(text))).toMatchObject({ status: "rejected", retryable: true });
+    await expect(recover()).rejects.toThrow("Codex capture refused");
+    expect(await kv.listKeys(KV.observations("s"))).toHaveLength(1);
+  },
+);
+
+it("distinguishes a qualified credential cut from an ordinary word on long masked hook replays", async () => {
+  const intro = "long ".repeat(190) + "\n";
+  const raw = intro + "team_password=example after";
+  const { send, kv } = await clippedBeforeUpgrade(raw, intro + "tea");
+  const replay = scrubHookPrompt(raw);
+  expect(replay).toEqual({ prompt: scrubImportText(raw), maskKinds: "q" });
+  expect(JSON.stringify(replay)).not.toMatch(/team|example|\\u0000/);
+  expect(await send(replay.prompt, replay.maskKinds)).toMatchObject({ status: "rejected", retryable: true });
+  const other = scrubHookPrompt(intro + "password=canary after team_token=other");
+  expect(other.maskKinds).toBe("bq");
+  expect(await send(other.prompt, other.maskKinds)).toMatchObject({ status: "accepted" });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+});
+
+it.each(["API_KEY", "api-key", "APIKEY", "authorization", "password", "token", "credential"])(
+  "defers a masked replay at every suffix cut of a qualified %s label", async label => {
+    const intro = "long ".repeat(190) + "\n";
+    for (const width of [59, 64]) {
+      const prefix = intro + "T".repeat(width) + "_";
+      const message = prefix + label + "=example after";
+      const hook = scrubHookPrompt(message);
+      expect(hook).toEqual({ prompt: intro + "[REDACTED_SECRET] after", maskKinds: "q" });
+      for (let end = 0; end <= label.length + 1; end++) {
+        const { send, kv } = await clippedBeforeUpgrade(message, prefix + (label + "=").slice(0, end));
+        expect(await send(hook.prompt, hook.maskKinds), `${width}+${end}`)
+          .toMatchObject({ status: "rejected", retryable: true });
+        expect(await kv.listKeys(KV.observations("s"))).toHaveLength(1);
+      }
+    }
+  },
+);
+
+it.each([
+  ["", "APP_API_KEY", "password=canary"],
+  ["[REDACTED_SECRET] and ", "APP_API_KEY", "password=canary"],
+  ["", "APP_API_KEY", "password=canary then [REDACTED_SECRET]"],
+  ["", "APP_API_KEY", "Bearer abcdefghi then [REDACTED_SECRET]"],
+  ["", "APP_API_KEY", "password=[REDACTED_SECRET]"],
+  ["", "APP_API_KEY=", "password=canary then TEAM_SECRET=other"],
+  ["token=one then ", "DEMO_PASSWORD", "auth=canary"],
+  ["ORG_TOKEN=one then ", "DEMO_TOKEN", "API_KEY=canary"],
+  ["", "TEAM_AUTHORIZATION", "Bearer abcdefghi"],
+] as const)("accepts an unqualified mask after an unrelated clipped label %s%s", async (lead, cut, next) => {
+  const intro = "long ".repeat(190) + "\n" + lead;
+  const before = intro + cut.replace(/=$/, "") + "=previous and more";
+  const { kv, send } = await clippedBeforeUpgrade(before, intro + cut);
+  const replay = scrubHookPrompt(before);
+  expect(await send(replay.prompt, replay.maskKinds)).toMatchObject({ status: "rejected", retryable: true });
+  const follow = scrubHookPrompt(intro + next + " different");
+  expect(await send(follow.prompt, follow.maskKinds)).toMatchObject({ status: "accepted" });
+  expect(await send(follow.prompt, follow.maskKinds)).toMatchObject({ status: "duplicate" });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+});
+
+it.each([
+  ["APP_API_KEY", "sk-" + "x".repeat(25)],
+  ["password=", "npm_" + "X".repeat(36)],
+  ["TEAM_TOKEN:", "ghp_" + "z".repeat(36)],
+  ["secret", "-----BEGIN PRIVATE KEY-----example-----END PRIVATE KEY-----"],
+  ["Basic ", "xoxb-example"],
+])("distinguishes a standalone secret from a clipped field at %s", async (cut, token) => {
+  const prefix = "long ".repeat(190) + "[REDACTED_SECRET] then ";
+  const { send, kv } = await clippedBeforeUpgrade(prefix + cut + "old example", prefix + cut);
+  const follow = scrubHookPrompt(prefix + token + " different");
+  expect(follow.prompt).toBe(prefix + "[REDACTED_SECRET] different");
+  expect(await send(follow.prompt, follow.maskKinds)).toMatchObject({ status: "accepted" });
+  expect(await send(follow.prompt, follow.maskKinds)).toMatchObject({ status: "duplicate" });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+});
+
+it.each(["[", "[REDACTED_SEC", "[REDACTED_SECRET]", "[REDACTED_SECRET] plus"])(
+  "preserves a legacy qualifier retained before a partial mask %s", async suffix => {
+    const intro = "long ".repeat(190) + "\n";
+    const original = intro + "APP_TOKEN=" + "x".repeat(32) + " plus more";
+    const { send, recover, kv } = await clippedBeforeUpgrade(original, intro + "APP_" + suffix);
+    const replay = scrubHookPrompt(original);
+    expect(await send(replay.prompt, replay.maskKinds)).toMatchObject({ status: "rejected", retryable: true });
+    await expect(recover()).rejects.toThrow("Codex capture refused");
+    expect(await kv.listKeys(KV.observations("s"))).toHaveLength(1);
+  },
+);
+
+it.each(["APP_[", "APP_[REDACTED_SECRET] same", "token=", "[REDACTED_SECRET]!"])(
+  "keeps literal placeholders distinct from clipped legacy text %s", async cut => {
+    const intro = "long ".repeat(190) + "\n";
+    const { send, kv } = await clippedBeforeUpgrade(intro + cut + " original", intro + cut);
+    const next = scrubHookPrompt(intro + "[REDACTED_SECRET] same context");
+    expect(await send(next.prompt, next.maskKinds)).toMatchObject({ status: "accepted" });
+    expect(await send(next.prompt, next.maskKinds)).toMatchObject({ status: "duplicate" });
+    expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+  },
+);
+
+it("reconciles a literal placeholder after a clipped legacy qualifier", async () => {
+  const intro = "long ".repeat(190) + "\n";
+  const { sdk, kv } = await clippedBeforeUpgrade(intro + "APP_TOKEN=" + "x".repeat(32) + " first part",
+    intro + "APP_[REDACTED_SECRET] first");
+  writeFileSync(options().path, line("session_meta", { id: "s" }) +
+    line("event_msg", { type: "user_message", turn_id: "a", message: intro + "[REDACTED_SECRET] first part" }));
+  const invoke = vi.fn(async (name: string, payload: unknown) => sdk.trigger(name, payload));
+  const result = await reconcileTurns({ ...options(), dryRun: false }, {
+    withExclusionGuard: async (_, work) => work(), invoke, save: async () => {},
+  });
+  expect(result.confirmed).toBe(1);
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+});
+
+it("still compares content after a partially masked qualified field", async () => {
+  const intro = "long ".repeat(190) + "\n";
+  const field = intro + "APP_TOKEN=" + "x".repeat(32);
+  const { send } = await clippedBeforeUpgrade(field + " first part", intro + "APP_[REDACTED_SECRET] first");
+  const next = scrubHookPrompt(field + " next part");
+  expect(await send(next.prompt, next.maskKinds)).toMatchObject({ status: "accepted" });
+});
+
+it("distinguishes a bare field ending at its delimiter from a new qualified one", async () => {
+  const intro = "long ".repeat(190) + "\n";
+  const { send, kv } = await clippedBeforeUpgrade(intro + "password=old and more", intro + "password=");
+  const next = scrubHookPrompt(intro + "APP_API_KEY=canary different");
+  expect(await send(next.prompt, next.maskKinds)).toMatchObject({ status: "accepted" });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+});
+
+it("keeps the positions of qualified fields after a literal mask", async () => {
+  const intro = "long ".repeat(190) + "[REDACTED_SECRET] then ";
+  const raw = intro + "team_token=example";
+  const { send, kv } = await clippedBeforeUpgrade(raw, intro + "tea");
+  const replay = scrubHookPrompt(raw);
+  expect(replay.maskKinds).toBe("?q");
+  expect(await send(replay.prompt, replay.maskKinds)).toMatchObject({ status: "rejected", retryable: true });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(1);
+});
+
+it("reconciles a different unqualified field after a clipped qualified label", async () => {
+  const intro = "long ".repeat(190) + "\n";
+  const { sdk, kv } = await clippedBeforeUpgrade(intro + "APP_API_KEY=old and more", intro + "APP_API_KEY");
+  writeFileSync(options().path, line("session_meta", { id: "s" }) +
+    line("event_msg", { type: "user_message", turn_id: "a", message: intro + "password=canary different" }));
+  const invoke = vi.fn(async (name: string, payload: unknown) => sdk.trigger(name, payload));
+  const save = vi.fn(async (_cursor: TurnCheckpoint) => {});
+  const result = await reconcileTurns({ ...options(), dryRun: false }, {
+    withExclusionGuard: async (_, work) => work(), invoke, save,
+  });
+  expect(result.confirmed).toBe(1);
+  expect(save).toHaveBeenCalledOnce();
+  expect(JSON.stringify(invoke.mock.calls)).not.toMatch(/canary|APP_API_KEY|password/);
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+});
+
+it("accepts a change after a complete redaction marker in the visible prefix", async () => {
+  const { kv, send } = await clippedBeforeUpgrade("password=canary\nfirst words", "password=canary\nfirst");
+  expect(await send("[REDACTED_SECRET]\nsecond")).toMatchObject({ status: "accepted" });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+});
+
+it.each(["[REDACTED] next", "[REDACTED_SECRET] next", "password=canary next", "prefix password=canary next"])(
+  "accepts an unrelated follow-up even when it contains a marker, %s", async prompt => {
+    const { kv, send } = await clippedBeforeUpgrade("prefix actual words here", "prefix actual");
+    expect(await send(prompt)).toMatchObject({ status: "accepted" });
+    expect(await send(prompt)).toMatchObject({ status: "duplicate" });
+    expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+  },
+);
+
+it("does not treat a later combining mark reordered across the clipping point as a new prompt", async () => {
+  const { kv, recover, send } = await clippedBeforeUpgrade("literal … e\u0301\u0323 more", "literal … e\u0301");
+  await expect(recover()).rejects.toThrow("Codex capture refused");
+  expect(await send("literal … e\u0300 more")).toMatchObject({ status: "accepted" });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+});
+
+it("defers a recovery whose importer removed the remainder of a partially masked value", async () => {
+  const input = "intro\npassword=" + "x".repeat(24) + "!tail more";
+  const { kv, send, recover } = await clippedBeforeUpgrade(input, "intro\n[REDACTED_SECRET]!");
+  await expect(recover()).rejects.toThrow("Codex capture refused");
+  expect(await send(input)).toMatchObject({ status: "rejected", retryable: true });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(1);
+});
+
+it("only compares a live preview within the matching recovery guard", async () => {
+  let resume!: () => void;
+  const ready = new Promise<void>(done => { resume = done; });
+  const check = vi.fn(() => true);
+  let after!: Promise<void>;
+  await guardedRecovery.run("first", async () => {
+    expect(guardedRecovery.matchesPreview("second", "preview")).toBe(false);
+    expect(guardedRecovery.matchesPreview("first", "preview")).toBe(true);
+    expect(guardedRecovery.maskPositions("second")).toBeUndefined();
+    expect(guardedRecovery.maskPositions("first")).toBe("bq");
+    after = ready.then(() => {
+      expect(guardedRecovery.matchesPreview("first", "preview")).toBe(false);
+      expect(guardedRecovery.maskPositions("first")).toBeUndefined();
+      expect(guardedRecovery.getStore()).toBeUndefined();
+    });
+  }, check, () => "bq");
+  resume();
+  await after;
+  expect(check).toHaveBeenCalledTimes(1);
+});
+
+it.each(["D", "DEMO", "DEMO_", "DEMO_PA", "DEMO_PASSWORD="])(
+  "checks the live preview before import filtering at %s without sending the earlier value", async cut => {
+    const message = "intro\nDEMO_PASSWORD=canary words";
+    const { sdk, kv, send } = await clippedBeforeUpgrade(message, "intro\n" + cut);
+    writeFileSync(options().path, line("session_meta", { id: "s" }) +
+      line("event_msg", { type: "user_message", turn_id: "a", message }));
+    const invoke = vi.fn(async (name: string, payload: unknown) => sdk.trigger(name, payload));
+    const save = vi.fn(async (_cursor: TurnCheckpoint) => {});
+    await expect(reconcileTurns({ ...options(), dryRun: false }, {
+      withExclusionGuard: async (_, work) => work(), invoke, save,
+    })).rejects.toThrow("Codex capture refused");
+    expect(save).not.toHaveBeenCalled();
+    expect(JSON.stringify(invoke.mock.calls)).not.toContain("canary");
+    expect(await send()).toMatchObject({ status: "rejected", retryable: true });
+    expect(await kv.listKeys(KV.observations("s"))).toHaveLength(1);
+  },
+);
+
+it.each(["short", "short…", "short\n"])("accepts a shorter follow-up before the end of a clipped legacy preview %j", async prompt => {
+  const { kv, send, sdk } = await clippedBeforeUpgrade(prompt + " more text", prompt + " more");
+  writeFileSync(options().path, line("session_meta", { id: "s" }) +
+    line("event_msg", { type: "user_message", turn_id: "a", message: prompt }));
+  const save = vi.fn(async (_cursor: TurnCheckpoint) => {});
+  const result = await reconcileTurns({ ...options(), dryRun: false }, {
+    withExclusionGuard: async (_, work) => work(), invoke: (name, input) => sdk.trigger(name, input), save,
+  });
+  expect(result.confirmed).toBe(1);
+  expect(save).toHaveBeenCalledOnce();
+  expect(await send(prompt)).toMatchObject({ status: "duplicate" });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+});
+
+it("persists the address of a clipped legacy inbox retry before the prompt ledger is pruned", async () => {
+  const prefix = "word ".repeat(6000);
+  const { sdk, kv, rec, send, observationId } = legacyPrompt(prefix + "one");
+  await kv.set(KV.captureCodexInbox, rec.key, rec);
+  await sdk.trigger("mem::capture-retry", { key: rec.key });
+  const row = await kv.get<CompressedObservation>(KV.observations("s"), observationId);
+  expect(row?.source?.truncated).toBe(true);
+  expect(await kv.get(KV.captureCodexInbox, rec.key)).toBeNull();
+  for (const key of await kv.listKeys(KV.capturePrompts)) await kv.delete(KV.capturePrompts, key);
+  expect(await send()).toMatchObject({ status: "duplicate", observationId });
+  expect(await send(prefix + "two")).toMatchObject({ status: "accepted" });
+});
+
+it("uses the original ledger when the session budget clips the legacy source further", async () => {
+  const text = "same sentence. ".repeat(2000) + "end";
+  const { kv, publish, send, observationId } = legacyPrompt(text);
+  await publish();
+  const row = (await kv.get<CompressedObservation>(KV.observations("s"), observationId))!;
+  const { normalizeObservationSource } = await import("../src/functions/observation-source.js");
+  await kv.set(KV.observations("s"), observationId, { ...row, source: normalizeObservationSource(row.source, 512) });
+  expect(await send()).toMatchObject({ status: "duplicate", observationId });
+});
+
+it("serializes a legacy retry with an arriving spool replay", async () => {
+  const { kv, sdk, send, rec, observationId } = legacyPrompt("same question");
+  await kv.set(KV.captureCodexInbox, rec.key, rec);
+  const [replay] = await Promise.all([send(), sdk.trigger("mem::capture-retry", { key: rec.key })]);
+  expect(replay).toMatchObject({ status: "duplicate", observationId });
+  expect(await kv.listKeys(KV.observations("s"))).toEqual([observationId]);
+  expect(await kv.listKeys(KV.captureCodexInbox)).toEqual([]);
+});
+
+it.each([false, true])("discards only the excluded legacy recovery payload, matching=%s", async match => {
+  const { sdk, kv, rec } = legacyPrompt(match ? "same question" : "other");
+  await kv.set(KV.captureRecoveryInbox, rec.key, { ...rec, recovery: true });
+  writeFileSync(options().path, line("session_meta", { id: "s" }) + user("a"));
+  await reconcileTurns({ ...options(), dryRun: false }, {
+    withExclusionGuard: async () => "excluded", invoke: (name, input) => sdk.trigger(name, input), save: async () => {},
+  });
+  expect(await kv.listKeys(KV.captureRecoveryInbox)).toEqual(match ? [] : [rec.key]);
+  expect(await kv.listKeys(KV.observations("s"))).toEqual([]);
+});
+
+it.each([false, true])("replays a legacy inbox prompt at one address, guarded=%s", async recovery => {
+  const { sdk, kv, rec, send, observationId, recover } = legacyPrompt("same question");
+  const scope = recovery ? KV.captureRecoveryInbox : KV.captureCodexInbox;
+  await kv.set(scope, rec.key, { ...rec, ...(recovery ? { recovery: true } : {}) });
+  expect(await send()).toMatchObject({ status: "duplicate", state: "retrying", observationId });
+  expect(await send("independent")).toMatchObject({ status: "accepted", state: "completed" });
+  if (recovery) {
+    await guardedRecovery.run("cap_" + "0".repeat(40), () => sdk.trigger("mem::capture-retry", { key: rec.key }));
+    expect(await kv.get(scope, rec.key)).toBeTruthy();
+  }
+  expect(await recover()).toMatchObject({ confirmed: 1 });
+  expect(await kv.get(scope, rec.key)).toBeNull();
+  expect(await send()).toMatchObject({ status: "duplicate", observationId });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+});
+
+it.each([
+  ["explain\n```xml\n<environment_context>demo</environment_context>\n```", 1],
+  ["explain\n~~~\n<system-reminder>quoted</system-reminder>\n~~~", 1],
+  ["> <environment_context>example</environment_context>", 1],
+  ["explain\n```\nexample\n```\n<environment_context>real</environment_context>", 0],
+  ["explain\n<environment_context>real</environment_context>", 0],
+  ["explain\n```xml\n<environment_context>incomplete", 0],
+] as const)("R5 separates quoted context from host text in %s", async (message, count) => {
+  writeFileSync(options().path, line("session_meta", { id: "s" }) +
+    line("event_msg", { type: "user_message", turn_id: "a", message }));
+  expect(await reconcileTurns(options())).toMatchObject({ candidates: count });
+});
+
+it("previews through the CLI and refuses unguarded writes, missing range, session mismatch and incomplete input", async () => {
+  const o = options();
+  const report = vi.fn();
+  const request = vi.fn();
+  expect(await runFileImport({ base: "", source: "codex", args: [o.path, "--reconcile-turns", "--session", o.session,
+    "--project", o.project, "--from", o.from, "--to", o.to], log: report, request })).toBe(0);
+  expect(JSON.parse(report.mock.calls[0][0])).toMatchObject({ dryRun: true, candidates: 2 });
+  expect(request).not.toHaveBeenCalled();
+  await expect(reconcileTurns({ ...o, dryRun: false })).rejects.toThrow(/exclusion/);
+  for (const patch of [{ from: "" }, { session: "other" }, { path: "" }]) {
+    await expect(reconcileTurns({ ...o, ...patch })).rejects.toThrow();
+  }
+  appendFileSync(o.path, '{"type":"event_msg"');
+  await expect(reconcileTurns(o)).rejects.toThrow();
+});
+
+it("only checkpoints confirmed events, validates append history and resumes without duplicate writes", async () => {
+  const o = { ...options(), dryRun: false };
+  const sdk = mockSdk({ looseTrigger: true });
+  const kv = mockKV();
+  registerObserveFunction(sdk as never, kv as never, undefined, 5000);
+  registerCaptureFunctions(sdk as never, kv as never, { durableAfterMs: 0 });
+  let cursor: TurnCheckpoint | undefined;
+  const service = {
+    withExclusionGuard: async (_event: unknown, work: () => Promise<void>) => work(),
+    invoke: vi.fn(async (id: string, payload: unknown) => sdk.trigger(id, payload)),
+    save: vi.fn(async (c: TurnCheckpoint) => { cursor = c; }),
+  };
+  const invoke = service.invoke.getMockImplementation()!;
+  service.invoke.mockImplementationOnce(invoke).mockImplementationOnce(invoke).mockRejectedValueOnce(new Error("interrupted"));
+  await expect(reconcileTurns(o, service)).rejects.toThrow("interrupted");
+  expect(cursor?.index).toBe(1);
+  const saved = cursor;
+  await expect(reconcileTurns({ ...o, cursor, path: join(dir, "unreadable") }, service)).rejects.toThrow();
+  expect(cursor).toEqual(saved);
+  expect(service.save).toHaveBeenCalledTimes(1);
+  await reconcileTurns({ ...o, cursor }, service);
+  expect((await kv.list(KV.observations("s"))).length).toBe(2);
+  appendFileSync(o.path, user("b"));
+  await reconcileTurns({ ...o, cursor }, service);
+  expect((await kv.list(KV.observations("s"))).length).toBe(3);
+  const calls = service.invoke.mock.calls.length;
+  await reconcileTurns({ ...o, cursor }, service);
+  expect(service.invoke).toHaveBeenCalledTimes(calls);
+  writeFileSync(o.path, log.replace("same question", "changed") + user("b"));
+  await expect(reconcileTurns({ ...o, cursor }, service)).rejects.toThrow(/changed/);
+  expect(service.save).toHaveBeenCalledTimes(3);
+});
+
+it.skipIf(!zlib.zstdCompressSync)("reads complete concatenated frames and rejects truncation", async () => {
+  const o = { ...options(), path: options().path + ".zst" };
+  const input = Buffer.concat([zlib.zstdCompressSync(log), zlib.zstdCompressSync(user("b"))]);
+  writeFileSync(o.path, input);
+  expect((await reconcileTurns(o)).candidates).toBe(3);
+  writeFileSync(o.path, input.subarray(0, -1));
+  await expect(reconcileTurns(o)).rejects.toThrow();
+});
+it("drains only the selected pending event and leaves unrelated events queued", async () => {
+  const o = { ...options(), dryRun: false };
+  writeFileSync(o.path, line("session_meta", { id: "s" }) + user("a"));
+  const sdk = mockSdk({ looseTrigger: true });
+  const kv = mockKV();
+  registerObserveFunction(sdk as never, kv as never, undefined, 5000);
+  registerCaptureFunctions(sdk as never, kv as never, { durableAfterMs: 0 });
+  const observe = sdk.fns.get("mem::observe")!;
+  sdk.fns.set("mem::observe", vi.fn(observe).mockRejectedValueOnce(new Error("temporary")));
+  await kv.set(KV.captureInbox, "other", { key: "other", status: "retrying" });
+  const service = {
+    withExclusionGuard: async (_address: unknown, work: () => Promise<void>) => work(),
+    invoke: vi.fn(async (id: string, payload: unknown) => sdk.trigger(id, payload)),
+    save: vi.fn(async () => {}),
+  };
+  await expect(reconcileTurns(o, { ...service, withExclusionGuard: async () => {} })).rejects.toThrow(/blocked/);
+  expect(service.invoke).not.toHaveBeenCalled();
+  expect((await reconcileTurns(o, service)).confirmed).toBe(1);
+  expect(service.invoke.mock.calls.map(([id]) => id)).toEqual(["mem::capture", "mem::capture-retry", "mem::capture-drain"]);
+  expect(await kv.list(KV.captureInbox)).toEqual([{ key: "other", status: "retrying" }]);
+  expect(service.save).toHaveBeenCalledTimes(1);
+});
+
+it("uses only explicit context and excludes metadata, discarded turns and non-final messages", async () => {
+  const o = options();
+  writeFileSync(o.path, line("session_meta", { id: "s" }) +
+    line("event_msg", { type: "user_message", message: "no context" }) +
+    line("event_msg", { type: "user_message", message: "# AGENTS.md instructions", turn_id: "ignored" }) +
+    user("a") + line("event_msg", { type: "turn_aborted", turn_id: "a" }) +
+    line("turn_context", { turn_id: "b" }) +
+    line("event_msg", { type: "user_message", message: "bound question" }) +
+    line("event_msg", { type: "agent_message", message: "progress" }) +
+    line("event_msg", { type: "task_complete", last_agent_message: "bound answer" }) +
+    line("event_msg", { type: "user_message", message: "removed", deleted: true, turn_id: "c" }));
+  expect((await reconcileTurns(o)).candidates).toBe(2);
+  expect((await reconcileTurns({ ...o, from: "2026-10-01T00:10:00Z" })).candidates).toBe(0);
+});
+
+it.each([false, true])("does not let an unguarded retry finish a historical write after interruption, excluded=%s", async excluded => {
+  const o = { ...options(), dryRun: false };
+  writeFileSync(o.path, line("session_meta", { id: "s" }) + user("a"));
+  const sdk = mockSdk({ looseTrigger: true });
+  const kv = mockKV();
+  registerObserveFunction(sdk as never, kv as never, undefined, 5000);
+  const controller = registerCaptureFunctions(sdk as never, kv as never, { durableAfterMs: 0 });
+  const observe = sdk.fns.get("mem::observe")!;
+  sdk.fns.set("mem::observe", vi.fn(observe).mockRejectedValueOnce(new Error("paused")));
+  const service = {
+    withExclusionGuard: async (_address: unknown, work: () => Promise<void>) => work(),
+    invoke: async (id: string, payload: unknown) => sdk.trigger(id, payload),
+    save: vi.fn(async () => {}),
+  };
+  await expect(reconcileTurns(o, { ...service, invoke: async (id, payload) => {
+    if (id === "mem::capture-retry") throw new Error("interrupted");
+    return sdk.trigger(id, payload);
+  } })).rejects.toThrow("interrupted");
+  expect(await kv.list(KV.captureInbox)).toHaveLength(0);
+  const [queued] = await kv.list<import("../src/functions/capture.js").InboxRecord>(KV.captureRecoveryInbox);
+  queued.nextAttemptAt = new Date(0).toISOString();
+  await controller.sweep();
+  await sdk.trigger("mem::capture-retry", { all: true });
+  expect(await kv.list(KV.observations("s"))).toHaveLength(0);
+  expect(service.save).not.toHaveBeenCalled();
+  if (excluded) {
+    expect((await reconcileTurns(o, { ...service, withExclusionGuard: async () => "excluded" as const })).excluded).toBe(1);
+    expect(await kv.list(KV.captureRecoveryInbox)).toHaveLength(0);
+    expect(service.save).toHaveBeenCalledWith(expect.objectContaining({ index: 1 }));
+  } else {
+    expect((await reconcileTurns(o, service)).confirmed).toBe(1);
+    expect(await kv.list(KV.observations("s"))).toHaveLength(1);
+  }
+});
+
+it("R1-2 advances through explicit exclusions and keeps the checkpoint on undecided input", async () => {
+  const o = { ...options(), dryRun:false };
+  writeFileSync(o.path,line("session_meta",{id:"s"})+user("a")+user("b"));
+  const kv=mockKV(), sdk=mockSdk({looseTrigger:true});
+  registerObserveFunction(sdk as never, kv as never, undefined, 5000);
+  registerCaptureFunctions(sdk as never,kv as never,{durableAfterMs:0});
+  const service = {
+    invoke:async (id:string, input:unknown)=>sdk.trigger(id,input),
+    save:vi.fn(async (_c:TurnCheckpoint)=>{}),
+    withExclusionGuard:async ({turn}:{turn:string},work:()=>Promise<void>)=>turn==="a" ? "excluded" as const : work(),
+  };
+  await expect(reconcileTurns(o,{...service,withExclusionGuard:async()=>{}})).rejects.toThrow();
+  expect(service.save).not.toHaveBeenCalled();
+  expect(await reconcileTurns(o,service)).toMatchObject({confirmed:1,excluded:1});
+  expect(service.save.mock.calls.map(([c])=>c.index)).toEqual([1,2]);
+  expect(await kv.list(KV.observations("s"))).toHaveLength(1);
+});
+
+it("R1-3 accepts whitespace variations but rejects distinct finals", async () => {
+  const o=options();
+  appendFileSync(o.path,line("event_msg",{type:"task_complete",turn_id:"a",last_agent_message:"done  \n"}));
+  expect((await reconcileTurns(o)).candidates).toBe(2);
+  appendFileSync(o.path,line("event_msg",{type:"task_complete",turn_id:"a",last_agent_message:"different"}));
+  await expect(reconcileTurns(o)).rejects.toThrow(/Conflicting/);
+});
+
+it("detects conflicting finals before redaction without exposing either value", async () => {
+  const answer = (message: string) => line("event_msg", { type: "task_complete", turn_id: "a", last_agent_message: message });
+  writeFileSync(options().path, line("session_meta", { id: "s" }) +
+    line("event_msg", { type: "agent_message", turn_id: "a", phase: "final_answer", message: "Use password=canary" }) +
+    answer("Use password=canary  \n"));
+  expect((await reconcileTurns(options())).candidates).toBe(1);
+  appendFileSync(options().path, answer("Use password=finch"));
+  await expect(reconcileTurns(options())).rejects.toThrow(/^Conflicting Codex turn records$/);
+});
+
+it.skipIf(!zlib.zstdCompressSync)("counts skippable and data frames together", async () => {
+  const o = { ...options(), path: options().path + ".zst" };
+  const skip = Buffer.from([80, 42, 77, 24, 0, 0, 0, 0]);
+  const frames = [zlib.zstdCompressSync(log), ...Array<Buffer>(49).fill(zlib.zstdCompressSync("\n"))];
+  writeFileSync(o.path, Buffer.concat(frames));
+  expect((await reconcileTurns(o)).candidates).toBe(2);
+  writeFileSync(o.path, Buffer.concat([...frames, ...Array<Buffer>(9951).fill(skip)]));
+  await expect(reconcileTurns(o)).rejects.toThrow(/Too many Zstandard frames/);
+});
+
+it.skipIf(!zlib.zstdCompressSync)("rejects trailing junk after a valid frame", async () => {
+  const o = { ...options(), path: options().path + ".zst" };
+  writeFileSync(o.path, Buffer.concat([zlib.zstdCompressSync(log), Buffer.from("junk")]));
+  await expect(reconcileTurns(o)).rejects.toThrow(/Invalid Zstandard frame/);
+});
+
+it.skipIf(!zlib.zstdCompressSync)("bounds decoded bytes across valid frames", async () => {
+  const o = { ...options(), path: options().path + ".zst" };
+  writeFileSync(o.path, Buffer.concat([zlib.zstdCompressSync(log), zlib.zstdCompressSync("\n".repeat(32 * 1024 * 1024))]));
+  await expect(reconcileTurns(o)).rejects.toThrow(/Cannot create a Buffer larger|exceeds 32 MiB|ERR_BUFFER_TOO_LARGE/);
+});
+
+it("uses only filtered text in guarded recovery", async () => {
+  writeFileSync(options().path, log.replace("same question", "Use password=canary"));
+  const sdk = mockSdk({ looseTrigger: true });
+  const kv = mockKV();
+  registerObserveFunction(sdk as never, kv as never, undefined, 5000);
+  registerCaptureFunctions(sdk as never, kv as never, { durableAfterMs: 0 });
+  const seen: unknown[] = [];
+  await reconcileTurns({ ...options(), dryRun: false }, {
+    withExclusionGuard: async (_, work) => work(),
+    save: async () => { },
+    invoke: async (id, payload) => { seen.push(payload); return sdk.trigger(id, payload); },
+  });
+  expect(JSON.stringify(seen)).toContain("Use [REDACTED_SECRET]");
+  expect(JSON.stringify(seen)).not.toContain("canary");
+});

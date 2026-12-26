@@ -1,4 +1,6 @@
+import { stableStringify } from "../capture/event-id.js";
 import type { IIIClient } from 'iii-sdk'
+import { readTurnText } from "./observation-source.js";
 import type { GraphObservationAuthorization } from "./graph-retrieval.js";
 import type { HybridSearchRequest } from "../state/hybrid-search.js";
 import type { IndexPersistenceStatus } from "../state/index-persistence.js";
@@ -430,6 +432,56 @@ function getRebuildEmbedBatchSize(): number {
   return Number.isFinite(n) && n > 0 ? n : DEFAULT_REBUILD_EMBED_BATCH
 }
 
+class RetainedOwnershipUnavailable extends Error {}
+
+async function indexRetained(
+  idx: SearchIndex, kv: StateKV, obs: CompressedObservation, owner?: SearchIndexRevision,
+): Promise<SearchIndexRevision | false> {
+  const lease = idx.watchRevision(obs.id)
+  const stillOwned = async () => {
+    // An import already holds a revision from the commit under the observation
+    // lock. Its generation was verified during staging.
+    if (owner) return owner.isCurrent()
+    const read = () => kv.get<CompressedObservation>(KV.observations(obs.sessionId), obs.id)
+    const live = await read().catch(read).catch(cause => {
+      throw new RetainedOwnershipUnavailable("Cannot verify retained observation", { cause })
+    })
+    return !!live?.turnText && stableStringify(live) === stableStringify(obs)
+  }
+  try {
+    let text: string
+    try {
+      text = await readTurnText(kv, obs)
+    } catch (error) {
+      if (!lease.isCurrent() || !await stillOwned()) return false
+      throw error
+    }
+    if (!await stillOwned() || !lease.isCurrent()) return false
+    idx.add(obs, "observation", undefined, text)
+    return idx.watchRevision(obs.id)
+  } finally {
+    lease.release()
+  }
+}
+
+// A compression may run between publication and the awaiting caller's
+// continuation. Check before assigning a vector job to the current entry.
+function stillIndexed(revision: SearchIndexRevision | false): boolean {
+  if (!revision) return false
+  const current = revision.isCurrent()
+  revision.release()
+  return current
+}
+
+export function deferRetainedIndex(kv: StateKV, obs: CompressedObservation) {
+  const rows = keywordRetry.repairs.get(obs.sessionId)?.rows ?? new Map<string, boolean>()
+  rows.set(obs.id, Boolean(vectorIndex && currentEmbeddingProvider))
+  keywordRetry.repairs.set(obs.sessionId, { rows })
+  keywordRetry.sessions.add(obs.sessionId)
+  bm25RebuildIncomplete = true
+  scheduleKeywordRetry(kv)
+}
+
 // Shared BM25 + batched-vector indexing for a set of records. The full
 // rebuild and every import path (export-import, jsonl replay) funnel
 // through this so they index identically and none can silently skip the
@@ -440,12 +492,15 @@ function getRebuildEmbedBatchSize(): number {
 export async function indexRecords(
   observations: CompressedObservation[],
   memories: Memory[],
+  kv?: StateKV,
+  owners?: ReadonlyMap<CompressedObservation, SearchIndexRevision>,
 ): Promise<number> {
   const idx = getSearchIndex()
   const vectorEnabled = Boolean(vectorIndex && currentEmbeddingProvider)
   const batchSize = getRebuildEmbedBatchSize()
   const revisions = new Map<Memory | CompressedObservation, SearchIndexRevision>()
   let count = 0
+  let retainedFailure: { error: unknown } | undefined
   for (const memory of memories) {
     if (memory.isLatest === false || !memory.title || !memory.content) continue
     idx.add(memoryToObservation(memory), "memory", memory.project)
@@ -454,7 +509,21 @@ export async function indexRecords(
   }
   for (const obs of observations) {
     if (!obs.title || !obs.narrative) continue
-    idx.add(obs)
+    const owner = owners?.get(obs)
+    if (owner && !owner.isCurrent()) continue
+    if (obs.turnText && !kv) continue
+    if (obs.turnText && kv) {
+      try {
+        if (!stillIndexed(await indexRetained(idx, kv, obs, owner))) continue
+      } catch (error) {
+        // Hand off only this row. Jobs already leased for the batch still
+        // need to flush, and the remaining sessions may be healthy.
+        deferRetainedIndex(kv, obs)
+        if (!(error instanceof RetainedOwnershipUnavailable)) retainedFailure ??= { error }
+        logger.warn("retained indexing deferred", { observationId: obs.id })
+        continue
+      }
+    } else idx.add(obs)
     if (vectorEnabled) revisions.set(obs, idx.watchRevision(obs.id))
     count++
   }
@@ -494,6 +563,7 @@ export async function indexRecords(
   } finally {
     for (const revision of revisions.values()) revision.release()
   }
+  if (retainedFailure) throw retainedFailure.error
   return count
 }
 
@@ -521,7 +591,7 @@ export async function reconcileIndex(kv: StateKV): Promise<number> {
   const { missing } = await findUnindexedObservations(kv)
   const stillMissing = missing.filter((obs) => !idx.has(obs.id))
   if (stillMissing.length === 0) return 0
-  return indexRecords(stillMissing, [])
+  return indexRecords(stillMissing, [], kv)
 }
 
 export async function rebuildIndex(kv: StateKV): Promise<number> {
@@ -551,7 +621,7 @@ export async function rebuildIndex(kv: StateKV): Promise<number> {
   }
 
   const sessions = await kv.list<Session>(KV.sessions)
-  const failedSessions: string[] = []
+  const failedSessions = new Set<string>()
   // Index each session chunk as it loads instead of accumulating every
   // observation first, so peak memory stays bounded to one chunk.
   let indexed = 0
@@ -562,18 +632,18 @@ export async function rebuildIndex(kv: StateKV): Promise<number> {
         try {
           return await kv.list<CompressedObservation>(KV.observations(s.id))
         } catch {
-          failedSessions.push(s.id)
+          failedSessions.add(s.id)
           return [] as CompressedObservation[]
         }
       })
     )
     const chunkObs = results.flat()
     if (chunkObs.length > 0) {
-      indexed += await indexRecords(chunkObs, [])
+      indexed += await indexRecords(chunkObs, [], kv)
     }
   }
-  if (failedSessions.length > 0) {
-    logger.warn('rebuildIndex: failed to load observations for sessions', { failedSessions })
+  if (failedSessions.size > 0) {
+    logger.warn('rebuildIndex: failed to load observations for sessions', { failedSessions: [...failedSessions] })
   }
 
   indexed += await indexRecords([], memories)
@@ -738,7 +808,7 @@ async function runKeywordRebuild(
     scheduleKeywordRetry(kv)
     return { documents, vectorJobs, fullBackfillPending, historicalVectorGaps }
   }
-  const failedSessions: string[] = []
+  const failedSessions = new Set<string>()
   for (let batch = 0; batch < sessions.length; batch += 10) {
     const chunk = sessions.slice(batch, batch + 10)
     const results = await Promise.all(
@@ -746,23 +816,32 @@ async function runKeywordRebuild(
         try {
           return await kv.list<CompressedObservation>(KV.observations(s.id))
         } catch {
-          failedSessions.push(s.id)
+          failedSessions.add(s.id)
           return [] as CompressedObservation[]
         }
       })
     )
     for (const obs of results.flat()) {
-      if (!obs.title || !obs.narrative) continue
-      idx.add(obs)
+      if (!obs.title || !obs.narrative || idx.has(obs.id)) continue
+      if (obs.turnText) {
+        try {
+          if (!stillIndexed(await indexRetained(idx, kv, obs))) continue
+        } catch {
+          failedSessions.add(obs.sessionId)
+          continue
+        }
+      } else {
+        idx.add(obs)
+      }
       if (backfillEligible && vi?.captureVectors?.restore(vi, obs, currentEmbeddingProvider)) scheduleIndexSave()
       consider(obs.id, obs.sessionId, observationEmbedText(obs), obs.timestamp, "observation")
       documents++
     }
   }
-  if (failedSessions.length > 0) {
+  if (failedSessions.size > 0) {
     bm25RebuildIncomplete = true
     for (const id of failedSessions) keywordRetry.sessions.add(id)
-    logger.warn('rebuildKeywordIndex: failed to load observations for sessions', { failedSessions })
+    logger.warn('rebuildKeywordIndex: failed to load observations for sessions', { failedSessions: [...failedSessions] })
   }
   if (memoriesLoaded) memoryIndexReady = true
   scheduleKeywordRetry(kv)
@@ -776,6 +855,9 @@ const KEYWORD_RETRY_MIN_PAGE_SIZE = 25
 const KEYWORD_RETRY_CONCURRENCY = 4
 
 type KeywordRetryState = {
+  // Replacements can already have a stale keyword entry. Store only IDs
+  // and whether the original batch also requested vector indexing.
+  repairs: Map<string, { rows: Map<string, boolean> }>
   memories: boolean
   sessionList: boolean
   sessions: Set<string>
@@ -788,6 +870,7 @@ type KeywordRetryState = {
 }
 
 const keywordRetry: KeywordRetryState = {
+  repairs: new Map(),
   memories: false,
   sessionList: false,
   sessions: new Set(),
@@ -835,6 +918,7 @@ function clearKeywordRetryTimer(): void {
 
 function resetKeywordRetry(): void {
   clearKeywordRetryTimer()
+  keywordRetry.repairs.clear()
   keywordRetry.generation++
   keywordRetry.memories = false
   keywordRetry.sessionList = false
@@ -904,18 +988,41 @@ async function retryKeywordRebuild(kv: StateKV, generation: number): Promise<voi
     const pending = [...keywordRetry.sessions]
     for (let batch = 0; batch < pending.length; batch += KEYWORD_RETRY_CONCURRENCY) {
       const chunk = pending.slice(batch, batch + KEYWORD_RETRY_CONCURRENCY)
+      const repairs = chunk.map(id => keywordRetry.repairs.get(id))
       const results = await Promise.all(chunk.map((id) =>
         listSessionObservations(kv, KV.observations(id), pageSize).catch(() => null)))
       if (!current()) return
       for (let i = 0; i < chunk.length; i++) {
         const observations = results[i]
         if (!observations) continue
+        let failed = false
         for (const obs of observations) {
-          if (!obs.title || !obs.narrative || idx.has(obs.id)) continue
-          idx.add(obs)
+          // A manifest-free successor no longer owes this retained repair.
+          const vectorRepair = obs.turnText ? repairs[i]?.rows.get(obs.id) : undefined
+          if (!obs.title || !obs.narrative || (idx.has(obs.id) && vectorRepair === undefined)) continue
+          if (obs.turnText) {
+            try {
+              const indexed = stillIndexed(await indexRetained(idx, kv, obs))
+              if (!current()) return
+              if (!indexed) continue
+              if (vectorRepair) {
+                await vectorIndexAddGuarded(obs.id, obs.sessionId, observationEmbedText(obs), { kind: "observation", logId: obs.id })
+                if (!current()) return
+              }
+            } catch {
+              if (!current()) return
+              failed = true
+              continue
+            }
+          } else idx.add(obs)
           added++
         }
-        keywordRetry.sessions.delete(chunk[i])
+        if (!current()) return
+        // A subsequent batch can queue another repair during list or embed.
+        if (!failed && repairs[i] === keywordRetry.repairs.get(chunk[i])) {
+          keywordRetry.repairs.delete(chunk[i])
+          keywordRetry.sessions.delete(chunk[i])
+        }
       }
     }
   } catch (err) {

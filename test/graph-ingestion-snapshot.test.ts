@@ -100,6 +100,44 @@ afterEach(() => {
 });
 
 describe("Git snapshot ingestion", () => {
+  it.each(["merge", "replace"])("preserves CRLF turn bytes under Git text attributes on %s", async mode => {
+    const r = await setup();
+    r.archive({});
+    writeFileSync(join(r.dir, ".gitattributes"), "* text=auto eol=lf\n*.txt text ident\n");
+    r.git("add", "--", ".gitattributes");
+    r.git("commit", "-m", "Normalize text files");
+    const info = join(r.dir, ".git", "info", "attributes");
+    writeFileSync(info, mode === "replace" ? "*.txt text eol=lf\n" : "# existing rules\n");
+    const { writeTurnText, readTurnText } = await import("../src/functions/observation-source.js");
+    await r.kv.set(KV.sessions, "s", { id: "s", project: "p", startedAt: "2026-01-01" });
+    const row = { id: "obs_turn_blob", sessionId: "s", title: "Blob", narrative: "Test", concepts: [], facts: [], files: [], timestamp: "2026-01-01" };
+    const text = "  one\r\ntwo $Id: captured content $\n  ";
+    await writeTurnText(r.kv, row, text);
+    await r.kv.set(KV.observations("s"), row.id, row);
+    const first = await r.call("mem::snapshot-create");
+    expect(first.success).toBe(true);
+    const hash = first.snapshot.commitHash;
+    const state = JSON.parse(r.git("show", hash + ":state.json"));
+    expect(state.turnTextStorage).toBe("blobs");
+    expect(state.turnTextData).toBeUndefined();
+    const file = "turn-text/" + state.observations.s[0].turnText.sha256 + ".txt";
+    expect(r.git("ls-tree", "-r", "--name-only", hash)).toContain(file);
+    const stored = execFileSync("git", ["show", hash + ":" + file, "--"], { cwd: r.dir });
+    expect(stored).toEqual(Buffer.from(text));
+    expect(r.git("show", hash + ":turn-text/.gitattributes", "--")).toContain("*.txt -text -filter -diff");
+    expect(readFileSync(info, "utf8")).toContain("turn-text/*.txt -text -filter -diff");
+    expect(readFileSync(info, "utf8")).toContain(mode === "replace" ? "*.txt text eol=lf" : "# existing rules");
+    await r.kv.delete(KV.observations("s"), row.id);
+    const next = await r.call("mem::snapshot-create");
+    expect(next.success, next.error).toBe(true);
+    expect(r.git("ls-tree", "-r", "--name-only", next.snapshot.commitHash).split("\n")).toEqual([
+      ".gitattributes", "state.json", "turn-text/.gitattributes",
+    ]);
+    const result = await r.call("mem::snapshot-restore", { commitHash: hash, mode, force: true });
+    expect(result.success, result.error).toBe(true);
+    const restored = await r.kv.get<typeof row>(KV.observations("s"), row.id);
+    expect(await readTurnText(r.kv, restored!)).toBe(text);
+  });
   it("commits only state.json and preserves unrelated staged changes beside capture receipts", async () => {
     const r = await setup();
     r.archive({});
@@ -423,6 +461,36 @@ describe("Git snapshot ingestion", () => {
       expect(await r.call("mem::routine-status", { runId: after.run.id })).toMatchObject({ success: true });
       expect(await history()).toEqual(["old"]);
       expect((await images()).sort()).toEqual(["obs-new", "obs-old"]);
+    });
+
+    it.each([false, true])("releases only unpublished image claims after page staging fails, partial=%s", async partial => {
+      const r = await setup();
+      const scope = KV.observations("s");
+      await r.kv.set(KV.sessions, "s", { id: "s", project: "p", startedAt: timestamp });
+      const first = { ...observation("first", "first"), sessionId: "s" };
+      const { writeTurnText } = await import("../src/functions/observation-source.js");
+      await writeTurnText(r.kv, first, "paged");
+      const { filePath } = await saveImageToDisk(Buffer.from("archived").toString("base64"));
+      await incrementImageRef(r.kv, filePath);
+      if (partial) {
+        await incrementImageRef(r.kv, filePath);
+        await r.kv.set(scope, "a", { ...observation("a", "a"), sessionId: "s", imageRef: filePath });
+      }
+      await r.kv.set(scope, "first", first);
+      await r.kv.set(scope, "other", { ...observation("other", "other"), sessionId: "s", imageRef: filePath });
+      const { snapshot } = await r.call("mem::snapshot-create");
+      if (partial) await r.kv.delete(scope, "a");
+      await r.kv.delete(scope, "first");
+      await r.kv.delete(scope, "other");
+      await r.kv.delete(KV.imageRefs, filePath);
+      r.intercept(async (id, p) => {
+        if (id === "state::set" && p.scope === KV.turnText("s", "first")) throw Error("stage interrupted");
+      });
+      const result = await r.call("mem::snapshot-restore", { commitHash: snapshot.commitHash, mode: "replace" });
+      expect(result).toMatchObject({ success: false, error: expect.stringContaining("stage interrupted") });
+      expect(await r.kv.get(scope, "other")).toBeNull();
+      if (partial) expect(await r.kv.get(scope, "a")).toMatchObject({ imageRef: filePath });
+      expect(await r.kv.get(KV.imageRefs, filePath)).toBe(partial ? 1 : null);
     });
 
     it("makes images searchable again when the undo commit is merged instead", async () => {

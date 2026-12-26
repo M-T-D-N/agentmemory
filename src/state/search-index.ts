@@ -4,7 +4,12 @@ import { stem } from "./stemmer.js";
 import { getSynonyms } from "./synonyms.js";
 import { segmentCjk, hasCjk } from "./cjk-segmenter.js";
 
+import { KV } from "./schema.js";
+import type { StateKV } from "./kv.js";
+import { origin, acceptsOrigin, restricted, type RecallOptions, type Origin } from "./recall-filter.js";
+
 interface IndexEntry {
+  origin?: Origin;
   obsId: string;
   sessionId: string;
   termCount: number;
@@ -179,6 +184,7 @@ export class SearchIndex {
     }
 
     this.entries.set(obs.id, {
+      origin: origin(obs),
       obsId: obs.id,
       sessionId: obs.sessionId,
       termCount,
@@ -250,17 +256,43 @@ export class SearchIndex {
     return this.entries.get(id)?.sessionId;
   }
 
-  scopeFilter(project?: string, agentId?: string): ((id: string) => boolean) | undefined {
-    if (!project && !agentId) return undefined;
+  scopeFilter(project?: string, agentId?: string, options?: RecallOptions): ((id: string) => boolean) | undefined {
+    if (!project && !agentId && !restricted(options)) return undefined;
     return (id) => {
       const entry = this.entries.get(id);
       // Missing metadata on older indexes and vector-only rows must fall through
       // to the authoritative record checks. A null owner is known to be untagged.
       if (!entry) return true;
+      if (restricted(options) && (!entry.origin || !acceptsOrigin(entry.origin, options))) return false;
       if (agentId && entry.agentId !== undefined && entry.agentId !== agentId) return false;
       return !project || entry.project === undefined || entry.project === project;
     };
   }
+
+  // Index snapshots written before source filters lack authorship. Resolve
+  // those entries once, in small batches, without changing the stored records.
+  private legacyOrigins = new Set<string>();
+
+  async prepareOrigins(kv: StateKV, options?: RecallOptions) {
+    if (!restricted(options)) return;
+    let batch: Promise<void>[] = [];
+    for (const id of this.legacyOrigins) {
+      const entry = this.entries.get(id);
+      if (!entry) { this.legacyOrigins.delete(id); continue; }
+      batch.push((async () => {
+        const row = entry.layer === "observation"
+          ? await kv.get<CompressedObservation>(KV.observations(entry.sessionId), id) : null;
+        if (entry !== this.entries.get(id)) return;
+        this.legacyOrigins.delete(id);
+        if (entry.layer === "observation" && (row?.id !== id || row.sessionId !== entry.sessionId)) return;
+        entry.origin = row ? origin(row) : "derived";
+      })());
+      if (batch.length === 16) { await Promise.all(batch); batch = []; }
+    }
+    await Promise.all(batch);
+  }
+
+  hasOrigin(id: string) { return this.entries.get(id)?.origin !== undefined; }
 
   layerOf(id: string): SearchResultLayer | undefined {
     return this.entries.get(id)?.layer;
@@ -322,6 +354,7 @@ export class SearchIndex {
     }
 
     this.totalDocLength = Math.max(0, this.totalDocLength - entry.termCount);
+    this.legacyOrigins.delete(id);
     this.entries.delete(id);
   }
 
@@ -449,6 +482,7 @@ export class SearchIndex {
   clear(): void {
     this.revisionGeneration = {};
     this.absentRevisions.clear();
+    this.legacyOrigins.clear();
     this.entries.clear();
     this.invertedIndex.clear();
     this.pathsByName.clear();
@@ -461,6 +495,7 @@ export class SearchIndex {
   restoreFrom(other: SearchIndex): void {
     this.revisionGeneration = {};
     this.absentRevisions.clear();
+    this.legacyOrigins = new Set(other.legacyOrigins);
     this.entries = new Map(
       Array.from(other.entries.entries()).map(([k, v]) => [k, { ...v }]),
     );
@@ -509,6 +544,7 @@ export class SearchIndex {
       // Older snapshots split hyphens and stemmed file extensions (.ts became .t).
       idx.legacyFileStems = (data.v ?? 0) < 4;
       for (const [key, val] of data.entries) {
+        if (!val.origin) idx.legacyOrigins.add(key);
         idx.entries.set(key, {
           ...val,
           layer: isSearchResultLayer(val.layer) ? val.layer : getSearchResultLayer(key, val.sessionId),

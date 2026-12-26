@@ -1,4 +1,6 @@
 import { blocked } from "../functions/lifecycle.js";
+import { recallError, recallOptions } from "../state/recall-filter.js";
+import { validPromptIdentity } from "../functions/prompt-context.js";
 import { InvocationError, TriggerAction, type IIIClient } from "iii-sdk";
 import { workspaceRequest } from "../functions/workspace.js";
 import type { CreateRoutineInput } from "../functions/routines.js";
@@ -1035,6 +1037,12 @@ export function registerApiTriggers(
       }>,
     ): Promise<Response> => {
       const body = (req.body ?? {}) as Record<string, unknown>;
+      const optionError = recallError(body);
+      if (optionError) return { status_code: 400, body: { error: optionError } };
+      if (body.promptRecall !== undefined && (!validPromptIdentity(body.promptRecall) ||
+          typeof body.project !== "string" || !body.project.trim() || body.trackAccess !== false)) {
+        return { status_code: 400, body: { error: "Invalid scoped prompt recall" } };
+      }
       if (body.targetLayer !== undefined && !isSearchLayer(body.targetLayer)) {
         return { status_code: 400, body: { error: "targetLayer must be one of: all, memory, observation" } };
       }
@@ -1097,6 +1105,8 @@ export function registerApiTriggers(
         token_budget: body.token_budget as number | undefined,
         agentId: bodyAgentId ?? queryAgentId,
         callerAgentId: typeof body.callerAgentId === "string" ? body.callerAgentId : undefined,
+        ...recallOptions(body),
+        ...(body.promptRecall !== undefined ? { promptRecall: body.promptRecall } : {}),
         targetLayer: body.targetLayer ?? "all",
       };
       const result = await sdk.trigger({ function_id: "mem::search", payload: payload });
@@ -2118,6 +2128,8 @@ export function registerApiTriggers(
     ): Promise<Response> => {
       const authErr = checkAuth(req, secret);
       if (authErr) return authErr;
+      const optionError = recallError(req.body);
+      if (optionError) return { status_code: 400, body: { error: optionError } };
       if (req.body?.targetLayer !== undefined && !isSearchLayer(req.body.targetLayer)) {
         return { status_code: 400, body: { error: "targetLayer must be one of: all, memory, observation" } };
       }
@@ -2164,6 +2176,7 @@ export function registerApiTriggers(
         limit: req.body?.limit,
         project: req.body?.project,
         includeLessons: req.body?.includeLessons,
+        ...recallOptions(body),
         targetLayer: req.body?.targetLayer ?? "all",
         agentId: contextAgentFilter(body.agentId, body.contextScope),
         callerAgentId: req.body?.callerAgentId,
@@ -2220,6 +2233,8 @@ export function registerApiTriggers(
     ): Promise<Response> => {
       const authErr = checkAuth(req, secret);
       if (authErr) return authErr;
+      const optionError = recallError(req.body);
+      if (optionError) return { status_code: 400, body: { error: optionError } };
       if (!req.body?.anchor) {
         return { status_code: 400, body: { error: "anchor is required" } };
       }

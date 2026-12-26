@@ -1,3 +1,4 @@
+import { authors, sourceKinds } from "../src/state/recall-filter.js";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import ts from "typescript";
@@ -871,13 +872,38 @@ export function buildOpenApi({ srcDir, readme, version }: OpenApiSource): Record
         content: { "application/json": { schema: z.toJSONSchema(workspaceInput, { io: "input" }) } },
       };
     } else if (hasBody && (analysis.body.size > 0 || analysis.forwardsBody || analysis.readsBody)) {
+      const properties = sortedObject([...analysis.body].map(([name, field]): [string, unknown] => [name, fieldSchema(field)]));
+      if (["api::search", "api::smart-search", "api::timeline"].includes(route.functionId)) {
+        Object.assign(properties, {
+          trackAccess: { type: "boolean", default: true },
+          sourceKind: { type: "string", enum: sourceKinds, default: "all" },
+          author: { type: "string", enum: authors, default: "any" },
+        });
+      }
+      const promptRecall = route.functionId === "api::search";
+      if (promptRecall) {
+        const token = { type: "string", pattern: "\\S", maxLength: 512 };
+        properties.promptRecall = {
+          type: "object", required: ["sessionId", "turnId"], additionalProperties: false,
+          properties: {
+            sessionId: { ...token, not: { const: "unknown" } },
+            turnId: token, eventId: { type: "string", minLength: 1, maxLength: 128 },
+          },
+        };
+      }
       operation.requestBody = {
         required: required.length > 0 || choices.length > 0,
         content: {
           "application/json": {
             schema: {
               type: "object",
-              properties: sortedObject([...analysis.body].map(([name, field]): [string, unknown] => [name, fieldSchema(field)])),
+              properties,
+              ...(promptRecall && {
+                if: { required: ["promptRecall"] },
+                then: { required: ["project", "trackAccess"], properties: {
+                  trackAccess: { const: false }, project: { type: "string", pattern: "\\S" },
+                } },
+              }),
               ...(required.length > 0 ? { required } : {}),
               ...choiceSchema(choices),
               additionalProperties: true,

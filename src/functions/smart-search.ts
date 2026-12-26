@@ -79,13 +79,15 @@ export function resetFollowupStatsForTests(): void {
 const LESSON_CONTENT_PREVIEW_CHARS = 240;
 const SCOPED_RETRY_CANDIDATES = 1000;
 
+import { recallVisibility } from "./recall-visibility.js";
+import { acceptsOrigin, matchesRecall, recallOptions, restricted, type RecallOptions } from "../state/recall-filter.js";
 export function registerSmartSearchFunction(
   sdk: IIIClient,
   kv: StateKV,
   searchFn: (query: string, limit: number, targetLayer?: SearchLayer, authorizeGraph?: GraphObservationAuthorization, request?: HybridSearchRequest) => Promise<HybridSearchResult[]>,
 ): void {
   sdk.registerFunction("mem::smart-search",
-    async (data: {
+    async (data: RecallOptions & {
       query?: string;
       expandIds?: Array<string | { obsId: string; sessionId: string }>;
       limit?: number;
@@ -101,6 +103,8 @@ export function registerSmartSearchFunction(
       source?: string;
     }) => {
 
+      const options = recallOptions(data);
+      const visible = await recallVisibility(kv);
       if (data.targetLayer !== undefined && !isSearchLayer(data.targetLayer)) {
         throw new Error("mem::smart-search: targetLayer must be one of 'all', 'memory', or 'observation'");
       }
@@ -164,6 +168,7 @@ export function registerSmartSearchFunction(
           for (const result of results) {
             if (!result) continue;
             const { observation, layer } = result;
+            if (!matchesRecall(observation, options) || (visible && !await visible(observation, observation.sessionId, layer))) continue;
             if (!matchesSearchLayer(observation.id, observation.sessionId, targetLayer, layer)) continue;
             if (filterAgentId && observation.agentId !== filterAgentId) continue;
             if (matchesProject && !await matchesProject(observation.id, observation.sessionId)) continue;
@@ -177,7 +182,7 @@ export function registerSmartSearchFunction(
         }
         const scoped = expanded.slice(0, 20);
 
-        void recordAccessBatch(
+        if (data.trackAccess !== false) void recordAccessBatch(
           kv,
           scoped.map((e) => e.observation.id),
         );
@@ -200,18 +205,20 @@ export function registerSmartSearchFunction(
       // Lesson recall stays capped: lessons are denser than raw
       // observations so 10 covers most recall flows.
       const lessonLimit = Math.min(limit, 10);
-      const includeLessons = targetLayer === "all" && data.includeLessons !== false;
-      const overFetchLimit = filterAgentId || project
+      const includeLessons = targetLayer === "all" && data.includeLessons !== false && acceptsOrigin("derived", options);
+      const overFetchLimit = filterAgentId || project || restricted(options) || visible
         ? Math.max(Math.min(limit * 10, 300), 100)
         : limit;
 
       const authorizeGraph: GraphObservationAuthorization = async (record, sessionId, read) => {
+        if (!matchesRecall(record, options)) return false;
         if (filterAgentId !== undefined && record.agentId !== filterAgentId) return false;
         if (!project) return true;
         if ("content" in record && record.project !== undefined) return record.project === project;
         return (await read<{ project?: string }>(KV.sessions, sessionId))?.project === project;
       };
-      const hybridRequest: HybridSearchRequest = { accepts: getSearchIndex().scopeFilter(project, filterAgentId) };
+      await getSearchIndex().prepareOrigins(kv, options);
+      const hybridRequest: HybridSearchRequest = { ...options, accepts: getSearchIndex().scopeFilter(project, filterAgentId, options) };
       const [hybridResults, lessons] = await Promise.all([
         searchFn(data.query, overFetchLimit, targetLayer, authorizeGraph, hybridRequest),
         includeLessons
@@ -220,12 +227,16 @@ export function registerSmartSearchFunction(
       ]);
 
       const scopeResults = async (results: HybridSearchResult[]) => {
-        const layerResults = results.filter((result) => matchesSearchLayer(
+        let layerResults = results.filter((result) => matchesRecall(result.observation, options) && matchesSearchLayer(
           result.observation.id,
           result.sessionId,
           targetLayer,
           result.layer ?? getSearchIndex().layerOf(result.observation.id),
         ));
+        if (visible) {
+          const allowed = await Promise.all(layerResults.map(r => visible(r.observation, r.sessionId, r.layer)));
+          layerResults = layerResults.filter((_, index) => allowed[index]);
+        }
         const projectResults = matchesProject
           ? await filterProjectResults(layerResults, (result) => matchesProject(result.observation.id, result.sessionId))
           : layerResults;
@@ -285,13 +296,13 @@ export function registerSmartSearchFunction(
         };
       }));
 
-      void recordAccessBatch(
+      if (data.trackAccess !== false) void recordAccessBatch(
         kv,
         compact.map((r) => r.obsId),
       );
 
       if (
-        data.sessionId &&
+        data.trackAccess !== false && data.sessionId &&
         typeof data.sessionId === "string" &&
         data.source !== "viewer" &&
         compact.length > 0

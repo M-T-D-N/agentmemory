@@ -33,7 +33,10 @@ export function graphBudgetMs(): number {
 }
 const MIN_FUSION_POOL = 40;
 
-export interface HybridSearchRequest {
+import { matchesRecall, restricted, type RecallOptions } from "./recall-filter.js";
+
+export interface HybridSearchRequest extends RecallOptions {
+  strictReads?: boolean;
   embedding?: { query: string; value: Promise<Float32Array> };
   literalFallback?: boolean | "bm25";
   accepts?: (obsId: string) => boolean;
@@ -61,6 +64,32 @@ export class HybridSearch {
   }
 
   async search(query: string, limit = 20, targetLayer: SearchLayer = "all", authorizeGraph?: GraphObservationAuthorization, request?: HybridSearchRequest): Promise<HybridSearchResult[]> {
+    if (request && restricted(request)) {
+      await this.bm25.prepareOrigins(this.kv, request);
+      const accepts = request.accepts;
+      const scoped = this.bm25.scopeFilter(undefined, undefined, request)!;
+      // Restored vectors can predate keyword metadata. Check those owners before
+      // taking the vector top K, in bounded batches, without guessing authorship.
+      const missing = new Set<string>();
+      let batch: Promise<void>[] = [];
+      if (this.vector && this.embeddingProvider) {
+        for (const [id, entry] of this.vector.entries()) {
+          if (this.bm25.hasOrigin(id) || (accepts && !accepts(id))) continue;
+          batch.push((async () => {
+            const row = await this.kv.get<CompressedObservation>(KV.observations(entry.sessionId), id)
+              ?? await this.kv.get<Memory>(KV.memories, id);
+            if (!row || row.id !== id || !matchesRecall(row, request) ||
+                ("content" in row ? row.isLatest === false : row.sessionId !== entry.sessionId)) missing.add(id);
+          })());
+          if (batch.length === 16) { await Promise.all(batch); batch = []; }
+        }
+        await Promise.all(batch);
+      }
+      return this.tripleStreamSearch(
+        query, limit, targetLayer, this.graphRetrieval.createQuery(authorizeGraph, request), undefined, true, request,
+        id => !missing.has(id) && scoped(id) && (!accepts || accepts(id)),
+      );
+    }
     return this.tripleStreamSearch(query, limit, targetLayer, this.graphRetrieval.createQuery(authorizeGraph), undefined, true, request);
   }
 
@@ -115,19 +144,20 @@ export class HybridSearch {
     entityHints?: string[],
     applyReranking = true,
     request?: HybridSearchRequest,
+    accepts = request?.accepts,
   ): Promise<HybridSearchResult[]> {
     const retrievalLimit = this.rerankEnabled ? Math.max(limit, 20) : limit;
     const poolLimit = Math.max(retrievalLimit * 2, MIN_FUSION_POOL);
     if (request?.literalFallback === "bm25") {
-      const hits = this.bm25.searchLiteralFallback(query, limit, targetLayer, request.accepts);
+      const hits = this.bm25.searchLiteralFallback(query, limit, targetLayer, accepts);
       request.candidateCount = hits.length;
       return this.enrichResults(hits.map(({ obsId, sessionId, score }) => ({
         obsId, sessionId, bm25Score: score, vectorScore: 0, graphScore: 0, combinedScore: score,
-      })), limit);
+      })), limit, request.strictReads);
     }
     const bm25Results = request?.literalFallback
-      ? this.bm25.searchLiteralFallback(query, poolLimit, targetLayer, request.accepts)
-      : this.bm25.search(query, poolLimit, targetLayer, request?.accepts);
+      ? this.bm25.searchLiteralFallback(query, poolLimit, targetLayer, accepts)
+      : this.bm25.search(query, poolLimit, targetLayer, accepts);
 
     let vectorResults: Array<{
       obsId: string;
@@ -153,7 +183,7 @@ export class HybridSearch {
           queryEmbedding = await this.embeddingProvider.embed(query);
         }
         vectorResults = this.vector.search(
-          queryEmbedding, poolLimit, targetLayer, (id) => this.bm25.layerOf(id), request?.accepts,
+          queryEmbedding, poolLimit, targetLayer, (id) => this.bm25.layerOf(id), accepts,
         );
       } catch {
         // fall through to BM25-only
@@ -282,7 +312,7 @@ export class HybridSearch {
     if (request) request.candidateCount = combined.length;
     const retrievalDepth = Math.max(limit, 20);
     const diversified = this.diversifyBySession(combined, combined.length);
-    const enriched = await this.enrichResults(diversified, retrievalDepth);
+    const enriched = await this.enrichResults(diversified, retrievalDepth, request?.strictReads);
 
     // Linked recall can inspect the already enriched tail without widening graph search or fusion.
     const outputLimit = Math.max(limit, request?.candidateWindow ?? 0);
@@ -401,13 +431,14 @@ export class HybridSearch {
       graphContext?: string;
     }>,
     limit: number,
+    strictReads = false,
   ): Promise<HybridSearchResult[]> {
     const enriched: HybridSearchResult[] = [];
     let next = 0;
     while (next < results.length && enriched.length < limit) {
       const batch = results.slice(next, next + limit);
       next += batch.length;
-      enriched.push(...(await this.enrichBatch(batch)));
+      enriched.push(...(await this.enrichBatch(batch, strictReads)));
     }
     return enriched.slice(0, limit);
   }
@@ -422,12 +453,13 @@ export class HybridSearch {
       combinedScore: number;
       graphContext?: string;
     }>,
+    strictReads: boolean,
   ): Promise<HybridSearchResult[]> {
     const observations = await Promise.all(
       sliced.map(async (r) => {
         const obs = await this.kv
           .get<CompressedObservation>(KV.observations(r.sessionId), r.obsId)
-          .catch(() => null);
+          .catch(error => { if (strictReads) throw error; return null; });
         if (obs) return { observation: obs, layer: "observation" as const };
         // Fallback: indexed entry may originate from mem::remember, which
         // writes to KV.memories with a synthetic sessionId ("memory" or the
@@ -435,7 +467,7 @@ export class HybridSearch {
         // a CompressedObservation so search/recall surface saved memories.
         const mem = await this.kv
           .get<Memory>(KV.memories, r.obsId)
-          .catch(() => null);
+          .catch(error => { if (strictReads) throw error; return null; });
         return mem && mem.isLatest !== false ? { observation: memoryToObservation(mem), layer: "memory" as const } : null;
       }),
     );

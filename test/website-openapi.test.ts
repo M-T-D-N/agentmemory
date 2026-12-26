@@ -39,6 +39,23 @@ describe("website OpenAPI description", () => {
     expect(readFileSync(join(root, "website/public/openapi.json"), "utf8")).toBe(rendered);
   });
 
+  it.each(["search", "smart-search", "timeline"])("documents the %s recall filters", route => {
+    const spec = JSON.parse(rendered) as Spec;
+    const schema = spec.paths["/agentmemory/" + route].post.requestBody!.content["application/json"].schema;
+    expect(schema.properties).toMatchObject({
+      trackAccess: { type: "boolean", default: true },
+      sourceKind: { type: "string", enum: ["all", "question", "answer", "derived"] },
+      author: { type: "string", enum: ["any", "user", "assistant", "unknown"] },
+    });
+    if (route === "search") {
+      expect(schema.properties.promptRecall).toMatchObject({
+        type: "object", required: ["sessionId", "turnId"], additionalProperties: false,
+      });
+      expect(schema).toMatchObject({ if: { required: ["promptRecall"] },
+        then: { required: ["project", "trackAccess"], properties: { trackAccess: { const: false } } } });
+    }
+  });
+
   it("documents safe integer bounds for export observation paging", () => {
     const spec = JSON.parse(rendered) as Spec;
     const params = spec.paths["/agentmemory/export"].get.parameters!;

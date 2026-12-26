@@ -95,7 +95,10 @@ function scrubImportText(text) {
 }
 function scrubHookPrompt(text) {
 	const tagged = redactSecrets(redactPrivateBlocks(normalizeImportText(text)), true, true);
-	if (!tagged.includes("\0")) return { prompt: tagged };
+	if (!tagged.includes("\0")) return tagged.includes("[REDACTED_SECRET]") && !text.includes("[REDACTED_SECRET]") ? {
+		prompt: tagged,
+		qualifiedMasks: []
+	} : { prompt: tagged };
 	const qualifiedMasks = [];
 	let index = 0;
 	for (const marker of tagged.matchAll(/\[REDACTED_SECRET(\0?)\]/g)) {

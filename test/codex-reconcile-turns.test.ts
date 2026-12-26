@@ -364,6 +364,58 @@ it.each(["API_KEY", "api-key", "APIKEY", "authorization", "password", "token", "
   },
 );
 
+it.each([
+  ["", "APP_API_KEY", "password=canary"],
+  ["", "APP_API_KEY=", "password=canary then TEAM_SECRET=other"],
+  ["token=one then ", "DEMO_PASSWORD", "auth=canary"],
+  ["ORG_TOKEN=one then ", "DEMO_TOKEN", "API_KEY=canary"],
+  ["", "TEAM_AUTHORIZATION", "Bearer abcdefghi"],
+] as const)("accepts an unqualified mask after an unrelated clipped label %s%s", async (lead, cut, next) => {
+  const intro = "long ".repeat(190) + "\n" + lead;
+  const before = intro + cut.replace(/=$/, "") + "=previous and more";
+  const { kv, send } = await clippedBeforeUpgrade(before, intro + cut);
+  const replay = scrubHookPrompt(before);
+  expect(await send(replay.prompt, replay.qualifiedMasks)).toMatchObject({ status: "rejected", retryable: true });
+  const follow = scrubHookPrompt(intro + next + " different");
+  expect(await send(follow.prompt, follow.qualifiedMasks)).toMatchObject({ status: "accepted" });
+  expect(await send(follow.prompt, follow.qualifiedMasks)).toMatchObject({ status: "duplicate" });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+});
+
+it("distinguishes a bare field ending at its delimiter from a new qualified one", async () => {
+  const intro = "long ".repeat(190) + "\n";
+  const { send, kv } = await clippedBeforeUpgrade(intro + "password=old and more", intro + "password=");
+  const next = scrubHookPrompt(intro + "APP_API_KEY=canary different");
+  expect(await send(next.prompt, next.qualifiedMasks)).toMatchObject({ status: "accepted" });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+});
+
+it("keeps the positions of qualified fields after a literal mask", async () => {
+  const intro = "long ".repeat(190) + "[REDACTED_SECRET] then ";
+  const raw = intro + "team_token=example";
+  const { send, kv } = await clippedBeforeUpgrade(raw, intro + "tea");
+  const replay = scrubHookPrompt(raw);
+  expect(replay.qualifiedMasks).toEqual([1]);
+  expect(await send(replay.prompt, replay.qualifiedMasks)).toMatchObject({ status: "rejected", retryable: true });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(1);
+});
+
+it("reconciles a different unqualified field after a clipped qualified label", async () => {
+  const intro = "long ".repeat(190) + "\n";
+  const { sdk, kv } = await clippedBeforeUpgrade(intro + "APP_API_KEY=old and more", intro + "APP_API_KEY");
+  writeFileSync(options().path, line("session_meta", { id: "s" }) +
+    line("event_msg", { type: "user_message", turn_id: "a", message: intro + "password=canary different" }));
+  const invoke = vi.fn(async (name: string, payload: unknown) => sdk.trigger(name, payload));
+  const save = vi.fn(async (_cursor: TurnCheckpoint) => {});
+  const result = await reconcileTurns({ ...options(), dryRun: false }, {
+    withExclusionGuard: async (_, work) => work(), invoke, save,
+  });
+  expect(result.confirmed).toBe(1);
+  expect(save).toHaveBeenCalledOnce();
+  expect(JSON.stringify(invoke.mock.calls)).not.toMatch(/canary|APP_API_KEY|password/);
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+});
+
 it("accepts a change after a complete redaction marker in the visible prefix", async () => {
   const { kv, send } = await clippedBeforeUpgrade("password=canary\nfirst words", "password=canary\nfirst");
   expect(await send("[REDACTED_SECRET]\nsecond")).toMatchObject({ status: "accepted" });
@@ -402,11 +454,14 @@ it("only compares a live preview within the matching recovery guard", async () =
   await guardedRecovery.run("first", async () => {
     expect(guardedRecovery.matchesPreview("second", "preview")).toBe(false);
     expect(guardedRecovery.matchesPreview("first", "preview")).toBe(true);
+    expect(guardedRecovery.maskPositions("second")).toBeUndefined();
+    expect(guardedRecovery.maskPositions("first")).toEqual([1]);
     after = ready.then(() => {
       expect(guardedRecovery.matchesPreview("first", "preview")).toBe(false);
+      expect(guardedRecovery.maskPositions("first")).toBeUndefined();
       expect(guardedRecovery.getStore()).toBeUndefined();
     });
-  }, check);
+  }, check, () => [1]);
   resume();
   await after;
   expect(check).toHaveBeenCalledTimes(1);

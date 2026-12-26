@@ -7,7 +7,8 @@ import { withKeyedLock } from "../state/keyed-mutex.js";
 // Scope a historical write to its event inside the in-process exclusion guard.
 // No serialized API flag can recreate the authorization after an interruption.
 type CheckPreview = (preview: string) => boolean;
-type RecoveryScope = { key?: string; check?: CheckPreview };
+type MaskPositions = () => number[] | undefined;
+type RecoveryScope = { key?: string; check?: CheckPreview; positions?: MaskPositions };
 const recovery = new AsyncLocalStorage<RecoveryScope>();
 export const guardedRecovery = {
   getStore: () => recovery.getStore()?.key,
@@ -15,12 +16,16 @@ export const guardedRecovery = {
     const active = recovery.getStore();
     return active?.key === key && active.check?.(preview) === true;
   },
-  async run<T>(key: string, work: () => Promise<T>, check?: CheckPreview) {
-    const scope: RecoveryScope = { key, check };
+  maskPositions(key: string) {
+    const active = recovery.getStore();
+    return active?.key === key ? active.positions?.() : undefined;
+  },
+  async run<T>(key: string, work: () => Promise<T>, check?: CheckPreview, positions?: MaskPositions) {
+    const scope: RecoveryScope = { key, check, positions };
     try { return await recovery.run(scope, work); }
     finally {
       // Detached work must not retain the import or its authorization.
-      scope.key = scope.check = undefined;
+      scope.key = scope.check = scope.positions = undefined;
     }
   },
 };

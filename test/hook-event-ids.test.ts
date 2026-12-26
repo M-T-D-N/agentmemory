@@ -170,6 +170,9 @@ describe("hook event ids for distinct events under one prompt", () => {
       const replay = await send("prompt-submit.mjs", prompt(clean));
       expect(original.eventId).toBeTruthy();
       expect(replay.eventId).toBe(original.eventId);
+      expect(replay.data).not.toHaveProperty("qualifiedMasks");
+      const bare = await send("prompt-submit.mjs", prompt("inspect password=canary"));
+      expect(bare.data).toEqual({ turn_id: "codex", prompt: "inspect [REDACTED_SECRET]", qualifiedMasks: [] });
     } finally {
       delete env.AGENTMEMORY_CODEX_TURNS;
     }

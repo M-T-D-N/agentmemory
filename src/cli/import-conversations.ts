@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { codexTurnsEnabled } from "../config.js";
 import { dirname, resolve } from "node:path";
 import { guardedRecovery } from "../capture/event-record.js";
-import { stripPrivateData } from "../functions/privacy.js";
+import { scrubHookPrompt, stripPrivateData } from "../functions/privacy.js";
 import { captureKey, codexEvent } from "../capture/event-id.js";
 import type { HookPayload } from "../types.js";
 import { HARNESS_TEXT, outsideCodeFences } from "../capture/harness-text.js";
@@ -452,11 +452,15 @@ export async function reconcileTurns(o: TurnSelection, service?: RecoveryService
       const prior = legacyEventId && captureKey(o.project, o.session, legacyEventId);
       const address = { project: o.project, session: o.session, turn, eventId };
       // Compare a legacy preview with what live capture saw before the
-      // stricter import scrubber replaced the full field. Only a boolean
-      // crosses this in-process boundary, never the original or a hash.
+      // stricter import scrubber replaced the full field. Only the prefix
+      // comparison and mask positions cross this in-process boundary.
       const checkPreview = prior ? (preview: string) => {
         const message = (entries[sourceIndex]!.payload as Row).message;
         return typeof message === "string" && stripPrivateData(message).startsWith(preview);
+      } : undefined;
+      const maskPositions = prior ? () => {
+        const message = (entries[sourceIndex]!.payload as Row).message;
+        return typeof message === "string" ? scrubHookPrompt(message).qualifiedMasks : undefined;
       } : undefined;
       const decision = await service.withExclusionGuard(address, () => guardedRecovery.run(key, async () => {
         const result = await service.invoke("mem::capture", { payload, eventId, recovery: true });
@@ -472,7 +476,7 @@ export async function reconcileTurns(o: TurnSelection, service?: RecoveryService
         });
         if (!object(drained) || drained.observationId !== result.observationId) throw new Error("Capture pending");
         applied = true;
-      }, checkPreview));
+      }, checkPreview, maskPositions));
       if (decision === "excluded" && !applied) {
         await guardedRecovery.run(key, () => service.invoke("mem::capture-drain", {
           key, discard: true, ...(prior ? { discardLegacyKey: prior } : {}),

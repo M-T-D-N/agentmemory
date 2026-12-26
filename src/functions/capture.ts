@@ -360,13 +360,16 @@ export function registerCaptureFunctions(
   // Match every possible split at a visible qualifier separator. The
   // 64-character limit applies to the qualifier alone. API_KEY and
   // API-KEY contain a second separator that belongs to the field name.
-  function clippedCredential(cut: string) {
-    if (/^(?:Bearer|Basic)\s+\S*$/i.test(cut)) return true;
+  function clippedCredential(cut: string, qualified: boolean | undefined) {
+    if (/^(?:Bearer|Basic)\s+\S*$/i.test(cut)) return qualified !== true;
     const label = /^([\w-]+)(?:[ \t]*[:=])?$/.exec(cut)?.[1]?.toLowerCase();
     if (!label) return false;
     const names = ["password", "passwd", "apikey", "api_key", "api-key", "token",
       "secret", "credential", "authorization", "bearer", "basic"];
-    if (names.some(name => name.startsWith(label))) return true;
+    if (qualified !== true && names.some(name => name.startsWith(label))) return true;
+    // The incoming mask has no qualifier at this position. A qualifier
+    // on an earlier or later mask cannot explain the visible prefix.
+    if (qualified === false) return false;
     for (let i = 1; i <= 64 && i < label.length; i++) {
       if (label[i] !== "_" && label[i] !== "-") continue;
       const tail = label.slice(i + 1);
@@ -385,9 +388,10 @@ export function registerCaptureFunctions(
       if (prompt.startsWith(mask, j)) {
         if (!preview.startsWith(mask, i)) {
           const cut = preview.slice(i);
-          return mask.startsWith(cut) || clippedCredential(cut) ||
-            (Array.isArray(qualifiedMasks) && qualifiedMasks.length <= 4096 &&
-              qualifiedMasks.includes(ordinal) && /^[\w-]{1,64}$/.test(cut));
+          const qualified = Array.isArray(qualifiedMasks) && qualifiedMasks.length <= 4096 && ordinal < 4096
+            ? qualifiedMasks.includes(ordinal) : undefined;
+          return mask.startsWith(cut) || clippedCredential(cut, qualified) ||
+            (qualified === true && /^[\w-]{1,64}$/.test(cut));
         }
         ordinal++;
         i += mask.length;
@@ -462,7 +466,8 @@ export function registerCaptureFunctions(
     // Only retained previews splice their tail onto the first 2000 code
     // units. The split can drop a dangling surrogate at the join.
     const visible = row.turnText ? preview?.slice(0, 1999) : preview;
-    if (visible && !guardedRecovery.matchesPreview(key, visible) && !matchesPreview(input, visible, qualifiedMasks)) {
+    if (visible && !guardedRecovery.matchesPreview(key, visible) &&
+        !matchesPreview(input, visible, qualifiedMasks ?? guardedRecovery.maskPositions(key))) {
       // A session budget can cut the source before a custom key's
       // separator. A longer matching excerpt can rule out a safe insert,
       // but never authorizes acknowledging an unseen suffix.

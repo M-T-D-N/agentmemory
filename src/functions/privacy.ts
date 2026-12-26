@@ -75,7 +75,14 @@ export function scrubImportText(text: string): string {
 // NUL cannot survive normalization and is removed before serialization.
 export function scrubHookPrompt(text: string): { prompt: string; qualifiedMasks?: number[] } {
   const tagged = redactSecrets(redactPrivateBlocks(normalizeImportText(text)), true, true);
-  if (!tagged.includes("\0")) return { prompt: tagged };
+  // An explicit empty list distinguishes a bare field from older senders
+  // that supplied no position information at all. A pre-masked input
+  // cannot tell us whether its original field had a qualifier.
+  if (!tagged.includes("\0")) {
+    return tagged.includes("[REDACTED_SECRET]") && !text.includes("[REDACTED_SECRET]")
+      ? { prompt: tagged, qualifiedMasks: [] }
+      : { prompt: tagged };
+  }
   const qualifiedMasks: number[] = [];
   let index = 0;
   for (const marker of tagged.matchAll(/\[REDACTED_SECRET(\0?)\]/g)) {

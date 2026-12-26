@@ -27,10 +27,11 @@ export function buildGraphExtractionPrompt(
     files: string[];
     type: string;
   }>,
+  citable: (index: number) => boolean = () => true,
 ): string {
   const items = observations
-    .map(
-      (o, i) =>
+    .flatMap(
+      (o, i) => !citable(i) ? [] :
         `Source reference: ${i + 1}\nType: ${o.type}\nTitle: ${o.title}\nNarrative: ${o.narrative}\nConcepts: ${(o.concepts ?? []).join(", ")}\nFiles: ${(o.files ?? []).join(", ")}`,
     )
     .join("\n\n");

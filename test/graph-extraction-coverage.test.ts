@@ -28,7 +28,7 @@ const answer = (name: string, refs = "1") => `<entities><entity type="concept" n
 const bytes = (text: string) => Buffer.byteLength(text, "utf8");
 
 async function setup() {
-  const { kv, calls } = createGraphIndexState();
+  const { kv, calls, intercept, store } = createGraphIndexState();
   await initializeGraphIndex(kv, { status: "ready" });
   const handlers = new Map<string, (data?: unknown) => Promise<unknown>>();
   const triggered: Array<{ id: string; payload: unknown }> = [];
@@ -48,7 +48,7 @@ async function setup() {
     for (const row of rows) await kv.set(KV.observations(sessionId), row.id, { ...row, sessionId });
   };
   const prompts = () => compress.mock.calls.map(([, prompt]) => prompt);
-  return { kv, calls, sdk, handlers, triggered, compress, call, add, prompts };
+  return { kv, calls, sdk, handlers, triggered, compress, call, add, prompts, intercept, store };
 }
 
 beforeEach(() => vi.stubEnv("GRAPH_EXTRACTION_ENABLED", "true"));
@@ -103,6 +103,104 @@ describe("graph prompt batches", () => {
 });
 
 describe("mem::graph-extract", () => {
+  it.each(["node", "retire", "snapshot"])("recovers an interrupted name repair before a plain writer at %s", async step => {
+    const { kv, call, compress, intercept, store } = await setup();
+    const original: GraphNode = { id: "old", type: "concept", name: "A&amp;B", properties: {},
+      createdAt: "2026-09-01T00:00:00.000Z", sourceObservationIds: ["a"] };
+    await persistGraphRecords(kv, [original, { ...original, id: "next", name: "next" }], [{
+      id: "link", sourceNodeId: "old", targetNodeId: "next", createdAt: original.createdAt,
+      type: "uses", weight: 0.5, sourceObservationIds: ["a"],
+    }]);
+    const key = "concept|" + original.name;
+    let interrupted = false;
+    intercept(async (id, p) => {
+      if ((step === "node" && id === "state::set" && p.scope === KV.graphNodes && p.key === "old") ||
+          (step === "retire" && id === "state::delete" && p.scope === KV.graphNameIndex && p.key === key) ||
+          (step === "snapshot" && id === "state::set" && p.scope === KV.graphSnapshot && !p.value.pendingMutation)) {
+        interrupted = true;
+        throw new Error("interrupted rename");
+      }
+    });
+    compress.mockResolvedValueOnce(answer(original.name));
+    expect(await call("mem::graph-extract", { observations: [observation("a", { files: [] })] }))
+      .toMatchObject({ success: false });
+    expect(interrupted).toBe(true);
+    const restarted = createGraphIndexState(store).kv;
+    await persistGraphDelta(restarted, [{ ...original, name: "A&B", id: "plain" }], []);
+    expect(await restarted.get(KV.graphNameIndex, "concept|A&B")).toBe("old");
+    expect(await restarted.get(KV.graphNameIndex, key)).toBeNull();
+    expect(await restarted.get(KV.graphMembership, JSON.stringify([KV.graphNameIndex, key]))).toBeNull();
+    expect(await restarted.list(KV.graphNodes)).toHaveLength(2);
+    expect(await restarted.get(KV.graphEdges, "link")).toMatchObject({ sourceNodeId: "old" });
+    const snap = await restarted.get<GraphSnapshot>(KV.graphSnapshot, "current");
+    expect(snap?.pendingMutation).toBeUndefined();
+    expect(snap?.topNodes.find(n => n.id === "old")?.name).toBe("A&B");
+    expect(snap?.stats.totalNodes).toBe(2);
+  });
+
+  it.each([false, true])("honors an observation-local alias despite an exact match elsewhere (declared %s)", async declared => {
+    const { kv, call, compress } = await setup();
+    const entity = declared ? '<entity type="concept" name="jwt" source_refs="1"><property key="label">first</property></entity>' : "";
+    compress.mockResolvedValueOnce(`<entities><entity type="function" name="main" source_refs="1"/>${entity}</entities>
+      <relationships><relationship type="uses" source="main" target="jwt" source_refs="1"/></relationships>`);
+    await call("mem::graph-extract", { observations: [
+      observation("a", { files: [], concepts: ["JWT", "jwt"] }), observation("b", { files: [], concepts: ["jwt"] }),
+    ] });
+    const owner = await kv.get<string>(KV.graphNameIndex, "concept|JWT");
+    expect(await kv.list(KV.graphEdges)).toEqual([expect.objectContaining({ targetNodeId: owner, sourceObservationIds: ["a"] })]);
+    expect(await kv.get(KV.graphNodes, owner!)).toMatchObject({ properties: declared ? { label: "first" } : {} });
+    const other = await kv.get<string>(KV.graphNameIndex, "concept|jwt");
+    expect(await kv.get(KV.graphNodes, other!)).toMatchObject({ sourceObservationIds: ["b"], properties: {} });
+  });
+
+  it("reports partial model acceptance separately from heuristic fallback during build", async () => {
+    const { kv, call, compress, add } = await setup();
+    await add("s1", [observation("a")]);
+    compress.mockResolvedValueOnce(`<entities><entity type="function" name="kept" source_refs="1"/>
+      <entity type="function" name="discarded" source_refs="9"/></entities><relationships/>`);
+    expect(await call("mem::graph-build")).toMatchObject({ success: true, failedBatches: 1, partialModelBatches: 1 });
+    expect(await kv.get(KV.graphNameIndex, "function|kept")).toBeTruthy();
+    expect(await kv.get(KV.graphNameIndex, "function|discarded")).toBeNull();
+    compress.mockRejectedValueOnce(new Error("busy"));
+    const retry = await call("mem::graph-extract", { sessionId: "s1" });
+    expect(retry).toMatchObject({ failedBatches: 1 });
+    expect(retry).not.toHaveProperty("partialModelBatches");
+  });
+
+  it("unifies exact declarations without inferring an alias for a different observation", async () => {
+    const { kv, call, compress } = await setup();
+    compress.mockResolvedValueOnce(`<entities><entity type="function" name="main" source_refs="1,2"/>
+      <entity type="concept" name="jwt" source_refs="2"/></entities>
+      <relationships><relationship type="uses" source="main" target="jwt" source_refs="1,2"/></relationships>`);
+    await call("mem::graph-extract", { observations: [
+      observation("a", { files: [], concepts: ["jwt"] }), observation("b", { files: [] }),
+    ] });
+    expect(await kv.list(KV.graphEdges)).toEqual([expect.objectContaining({ sourceObservationIds: ["a", "b"] })]);
+  });
+
+  it("rejects a joint relationship across an alias and a different exact owner", async () => {
+    const { kv, call, compress } = await setup();
+    compress.mockResolvedValueOnce(`<entities><entity type="function" name="main" source_refs="1,2"/>
+      <entity type="concept" name="jwt" source_refs="2"/></entities>
+      <relationships><relationship type="uses" source="main" target="jwt" source_refs="1,2"/></relationships>`);
+    await call("mem::graph-extract", { observations: [
+      observation("a", { files: [], concepts: ["JWT", "jwt"] }), observation("b", { files: [], concepts: ["jwt"] }),
+    ] });
+    expect(await kv.list(KV.graphEdges)).toEqual([]);
+  });
+
+  it("omits every ambiguous input from the prompt without shifting the remaining citations", async () => {
+    const { compress, call, prompts } = await setup();
+    compress.mockResolvedValueOnce(answer("accepted", "2"));
+    const dup = observation("duplicate");
+    const result = await call("mem::graph-extract", { observations: [dup, observation("unique"), dup] });
+    expect(prompts()[0]).not.toContain("duplicate");
+    expect(prompts()[0]?.match(/Source reference: \d+/g)).toEqual(["Source reference: 2"]);
+    expect(result).toMatchObject({ llm: true, failedBatches: 0 });
+    expect(await call("mem::graph-extract", { observations: [dup, dup] })).toMatchObject({ llm: false });
+    expect(prompts()).toHaveLength(1);
+  });
+
   it("reuses a legacy escaped node and its edges when the same observation is extracted again", async () => {
     const { kv, call, compress } = await setup();
     const createdAt = "2026-10-02T00:00:00.000Z";
@@ -487,7 +585,7 @@ describe("mem::graph-extract", () => {
     const { kv, call, compress } = await setup();
     const rows = [observation("obs_1", { files: [], concepts: ["JWT", "jwt"] })];
     if (second) rows.push(observation("obs_2", { files: [], concepts: ["jwt"] }));
-    const refs = second ? "1,2" : "1";
+    const refs = second ? "2" : "1";
     const entity = second ? '<entity type="concept" name="jwt" source_refs="2"/>' : "";
     compress.mockResolvedValueOnce(`<entities><entity type="function" name="main" source_refs="${refs}"/>${entity}</entities>
       <relationships><relationship type="uses" source="main" target="jwt" source_refs="${refs}"/></relationships>`);
@@ -496,7 +594,7 @@ describe("mem::graph-extract", () => {
     expect(concepts.map(n => n.name).sort()).toEqual(second ? ["JWT", "jwt"] : ["JWT"]);
     const target = concepts.find(n => n.name === (second ? "jwt" : "JWT"))!;
     expect(await kv.list<GraphEdge>(KV.graphEdges)).toEqual([expect.objectContaining({
-      type: "uses", targetNodeId: target.id, sourceObservationIds: rows.map(row => row.id),
+      type: "uses", targetNodeId: target.id, sourceObservationIds: [second ? "obs_2" : "obs_1"],
     })]);
   });
 

@@ -1,4 +1,5 @@
 import { getGraphIndexStatus } from "../state/graph-retrieval-index.js";
+import { persistGraphRecords } from "../state/graph-ingestion.js";
 import { backfillPromotedEdges, queryGraphIndex, type IndexedGraphQuery } from "./graph-index-query.js";
 import { isLegacyGraphState, pinGraphState, resetGraphGeneration } from "../state/graph-generation.js";
 import type { IIIClient } from "iii-sdk";
@@ -320,12 +321,12 @@ const graphEdgeTypes = new Set<GraphEdge["type"]>([
   "avoids", "located_in", "succeeded_by",
 ]);
 
-// Sources persist without a session address. A repeated ID cannot identify either input.
+// Sources persist without a session address. A missing or repeated ID cannot identify an input.
 function repeatedIds(observations: readonly CompressedObservation[]): Set<string> {
   const seen = new Set<string>();
   const repeated = new Set<string>();
   for (const { id } of observations) {
-    if (seen.has(id)) repeated.add(id);
+    if (!id || typeof id !== "string" || seen.has(id)) repeated.add(id);
     seen.add(id);
   }
   return repeated;
@@ -456,10 +457,8 @@ function parseGraphXml(
   }
 
   type Candidate = { node: GraphNode; sources: Set<string> };
-  const exact = new Map<string, GraphNode>();
   const candidates = new Map<string, Map<string, Candidate>>();
   const canonical = new Map(heuristicNodes.map(node => [node.id, node]));
-  for (const node of heuristicNodes) exact.set(nameIndexKey(node.type, node.name), node);
   const addCandidate = (spelling: string, node: GraphNode, id: string) => {
     const byId = candidates.get(spelling) ?? new Map<string, Candidate>();
     const candidate = byId.get(node.id) ?? { node, sources: new Set<string>() };
@@ -470,26 +469,25 @@ function parseGraphXml(
   const localOwners = new Map<string, Map<string, GraphNode>>();
   for (const entry of observed) {
     const key = nameIndexKey(entry.type, entry.name);
-    const owner = exact.get(key) ?? canonical.get(entry.id) ?? entry;
+    // An exact spelling in another observation cannot take over this alias.
+    const owner = canonical.get(entry.id) ?? entry;
+    const owners = localOwners.get(key) ?? new Map<string, GraphNode>();
+    localOwners.set(key, owners);
     for (const id of entry.sourceObservationIds) {
       addCandidate(entry.name, owner, id);
-      if (!exact.has(key)) {
-        const owners = localOwners.get(key) ?? new Map<string, GraphNode>();
-        owners.set(id, owner);
-        localOwners.set(key, owners);
-      }
+      owners.set(id, owner);
     }
   }
 
   // A model declaration can cite several observations whose aliases
   // resolve differently. Never publish a local alias as a global spelling.
-  const declaredOwners = new Map<string, GraphNode>();
+  const declaredOwners = new Map(heuristicNodes.map(node => [nameIndexKey(node.type, node.name), node]));
   const resolved: GraphNode[] = [];
   for (const node of nodes) {
     const key = nameIndexKey(node.type, node.name);
     const groups = new Map<string, GraphNode>();
     for (const id of node.sourceObservationIds) {
-      const owner = exact.get(key) ?? localOwners.get(key)?.get(id) ?? declaredOwners.get(key) ?? node;
+      const owner = localOwners.get(key)?.get(id) ?? declaredOwners.get(key) ?? node;
       if (owner === node) declaredOwners.set(key, node);
       const group = groups.get(owner.id) ?? { ...node, id: owner.id, name: owner.name, sourceObservationIds: [] };
       group.sourceObservationIds.push(id);
@@ -683,7 +681,7 @@ async function persistExtractedGraph(
   const nodes = rawNodes.map((node) => scrubRecord(node));
   const edges = rawEdges.map((edge) => scrubRecord(edge));
   return withKeyedLock("graph:persist", async () => {
-    const snap = (await readSnapshotStrict(kv)) ?? emptySnapshot();
+    let snap = (await readSnapshotStrict(kv)) ?? emptySnapshot();
     const legacyResetAt = await isLegacyGraphState(kv) ? snap.resetAt : undefined;
     const capturedAt = new Date().toISOString();
     let newNodeCount = 0;
@@ -741,13 +739,22 @@ async function persistExtractedGraph(
         const merged = mergeNode(existing, node, capturedAt);
         if (node.literalName) merged.literalName = true;
         if (repair) {
-          // Install the new lookup before retiring the old spelling so a
-          // retry after an interrupted write can finish the same repair.
-          await kv.set(KV.graphNameIndex, indexKey, existing.id);
-          merged.name = node.name;
+          // The ingestion journal covers the row, both name memberships
+          // and the overview. Include earlier writes from this extraction
+          // before ingestion takes its own snapshot under graph:persist.
+          if (newNodeCount || snapMutated) {
+            snap.updatedAt = capturedAt;
+            await kv.set(KV.graphSnapshot, SNAPSHOT_KEY, snap);
+          }
+          await persistGraphRecords(kv, [{ ...merged, name: node.name }], []);
+          // Older workers could leave an extra key after writing the row.
+          if (existing.name === node.name && await kv.get(KV.graphNameIndex, repair) === existing.id) {
+            await kv.delete(KV.graphNameIndex, repair);
+          }
+          snap = (await readSnapshotStrict(kv)) ?? emptySnapshot();
+          continue;
         }
         await kv.set(KV.graphNodes, existing.id, merged);
-        if (repair) await kv.delete(KV.graphNameIndex, repair);
         // Update topNodes entry if present so a stale clone isn't
         // returned from the snapshot fast path.
         const topIdx = snap.topNodes.findIndex((n) => n.id === existing!.id);
@@ -996,6 +1003,7 @@ interface GraphBatchResult {
   newNodes: number;
   newEdges: number;
   outcome: GraphPassOutcome;
+  partialModel?: boolean;
   llmError?: string;
 }
 
@@ -1004,9 +1012,10 @@ export interface GraphExtractResult {
   error?: string;
   nodesAdded: number;
   edgesAdded: number;
-  // False when the counts come from file and concept links alone.
+  // A failed batch can still contribute individually validated model records.
   llm: boolean;
   llmFailed?: string;
+  partialModelBatches?: number;
   batches: number;
   failedBatches: number;
   remaining: number;
@@ -1021,6 +1030,7 @@ export interface GraphBuildResult {
   nodes?: number;
   edges?: number;
   failedBatches?: number;
+  partialModelBatches?: number;
   // Sessions that this build did not finish, including the busy ones.
   remainingSessions?: number;
   // Sessions skipped because their own extraction was already running.
@@ -1088,6 +1098,10 @@ export function registerGraphFunction(
 
     let outcome: GraphPassOutcome = "heuristic";
     let llmError: string | undefined;
+    let partialModel = false;
+    if (prompt !== undefined && !observations.length) {
+      return { nodes: 0, edges: 0, newNodes: 0, newEdges: 0, outcome: "failed", llmError: "No unambiguous observation IDs" };
+    }
     if (prompt !== undefined) {
       try {
         // Keep the numbered positions, even for IDs repeated across batch boundaries.
@@ -1097,6 +1111,7 @@ export function registerGraphFunction(
         nodes = nodes.concat(parsed.nodes);
         edges = edges.concat(parsed.edges);
         outcome = parsed.malformed ? "failed" : "llm";
+        partialModel = parsed.malformed && (parsed.nodes.length > 0 || parsed.edges.length > 0);
         if (parsed.malformed) llmError = "Invalid graph record or source reference";
       } catch (err) {
         llmError = (err instanceof Error ? err.message : String(err)) || "LLM graph extraction failed";
@@ -1116,7 +1131,7 @@ export function registerGraphFunction(
       nodesExtracted: counts.nodes,
       edgesExtracted: counts.edges,
     });
-    return { ...counts, newNodes: newNodeCount, newEdges: newEdgeCount, outcome, llmError };
+    return { ...counts, newNodes: newNodeCount, newEdges: newEdgeCount, outcome, llmError, partialModel };
   }
 
   // Each batch is stored before the next one starts, so a run that stops early
@@ -1130,7 +1145,7 @@ export function registerGraphFunction(
     const llmEnabled = llmPassEnabled();
     const repeated = repeatedIds(observations);
     const batches = llmEnabled
-      ? batchForGraphPrompt(observations, options.batchSize)
+      ? batchForGraphPrompt(observations, options.batchSize, repeated)
       : batchWithoutPrompt(observations, options.batchSize);
     const { deadline, mayStopFirst = false } = options;
     // A first batch that has to run gets the full grace even when reading the
@@ -1140,6 +1155,7 @@ export function registerGraphFunction(
     let done = 0;
     let handled = 0;
     let failedBatches = 0;
+    let partialModelBatches = 0;
     let llmFailed: string | undefined;
     let error: string | undefined;
     let refused = false;
@@ -1150,6 +1166,7 @@ export function registerGraphFunction(
         for (const key of ["nodes", "edges", "newNodes", "newEdges"] as const) total[key] += result[key];
         if (result.llmError) {
           failedBatches++;
+          if (result.partialModel) partialModelBatches++;
           llmFailed ??= result.llmError;
         }
         refused ||= result.outcome === "unavailable";
@@ -1170,6 +1187,7 @@ export function registerGraphFunction(
       ...(llmFailed ? { llmFailed } : {}),
       batches: done,
       failedBatches,
+      ...(partialModelBatches ? { partialModelBatches } : {}),
       // While the breaker refuses calls, asking again for tried observations would only
       // hold up the sessions that follow.
       remaining: Math.max(0, (refused ? options.fresh ?? observations.length : observations.length) - handled),
@@ -1229,6 +1247,7 @@ export function registerGraphFunction(
         const first = after === undefined ? 0 : sessions.filter((id) => id <= after).length;
         let next = first;
         const total = { batches: 0, nodes: 0, edges: 0, failedBatches: 0, busySessions: 0 };
+        let partialModelBatches = 0;
         let llmFailed: string | undefined;
         let error: string | undefined;
         for (; next < sessions.length; next++) {
@@ -1245,6 +1264,7 @@ export function registerGraphFunction(
           total.nodes += result.nodesAdded;
           total.edges += result.edgesAdded;
           total.failedBatches += result.failedBatches;
+          partialModelBatches += result.partialModelBatches ?? 0;
           llmFailed ??= result.llmFailed;
           // Anything but a provider failure means that the store is in trouble.
           if (!result.success && result.error !== result.llmFailed) error = result.error;
@@ -1254,6 +1274,7 @@ export function registerGraphFunction(
         const summary = {
           sessions: sessions.length,
           ...total,
+          ...(partialModelBatches ? { partialModelBatches } : {}),
           remainingSessions: sessions.length - next + total.busySessions,
           truncated,
           ...(truncated && next > 0 ? { cursor: sessions[next - 1] } : {}),

@@ -87,13 +87,17 @@ export function batchWithoutPrompt(
 export function batchForGraphPrompt(
   observations: CompressedObservation[],
   maxObservations = GRAPH_BATCH_MAX_OBSERVATIONS,
+  repeated?: ReadonlySet<string>,
 ): Array<GraphBatch & { prompt: string }> {
   const batches: Array<GraphBatch & { prompt: string }> = [];
   let members: CompressedObservation[] = [];
   let items: PromptObservation[] = [];
   let bytes = 0;
   const close = () => {
-    if (members.length) batches.push({ observations: members, prompt: buildGraphExtractionPrompt(items) });
+    if (members.length) batches.push({
+      observations: members,
+      prompt: buildGraphExtractionPrompt(items, i => !repeated?.has(members[i].id)),
+    });
     members = [];
     items = [];
     bytes = 0;

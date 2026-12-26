@@ -5,7 +5,10 @@ import { join } from "node:path";
 import * as zlib from "node:zlib";
 import { reconcileTurns, type TurnCheckpoint } from "../src/cli/import-conversations.js";
 import { runFileImport } from "../src/cli/import-files.js";
-import { registerCaptureFunctions } from "../src/functions/capture.js";
+import { registerCaptureFunctions, type CaptureResult, type InboxRecord } from "../src/functions/capture.js";
+import { captureKey, codexEvent } from "../src/capture/event-id.js";
+import { captureEventScope, guardedRecovery } from "../src/capture/event-record.js";
+import type { CompressedObservation, HookPayload } from "../src/types.js";
 import { registerObserveFunction } from "../src/functions/observe.js";
 import { KV } from "../src/state/schema.js";
 import { mockKV, mockSdk } from "./helpers/mocks.js";
@@ -53,7 +56,6 @@ it("R5 recovers distinct follow-ups in a single turn once, with the original liv
 
 it.each([false, true])("reuses verified single-prompt rows across the address change, retained=%s", async retained => {
   vi.stubEnv("AGENTMEMORY_RETAIN_TURN_TEXT", String(retained));
-  const { captureKey, codexEvent } = await import("../src/capture/event-id.js");
   const { writeTurnText } = await import("../src/functions/observation-source.js");
   const { legacyEventId } = codexEvent("p", "s", "prompt_submit", { turn_id: "a", prompt: "same question" })!;
   const key = captureKey("p", "s", legacyEventId!);
@@ -90,6 +92,119 @@ it.each([false, true])("reuses verified single-prompt rows across the address ch
     expect(await replay()).toMatchObject({ status: "rejected", retryable: true, error: "Incomplete turn text" });
     expect(await kv.listKeys(KV.observations("s"))).toHaveLength(3);
   }
+});
+
+function legacyPrompt(prompt: string, retained = false) {
+  vi.stubEnv("AGENTMEMORY_RETAIN_TURN_TEXT", String(retained));
+  const sdk = mockSdk({ looseTrigger: true });
+  const kv = mockKV();
+  registerObserveFunction(sdk as never, kv as never, undefined, 5000);
+  registerCaptureFunctions(sdk as never, kv as never, { durableAfterMs: 0 });
+  const payload: HookPayload = { sessionId: "s", project: "p", cwd: "/", hookType: "prompt_submit",
+    timestamp: time, data: { turn_id: "a", prompt } };
+  const binding = codexEvent("p", "s", "prompt_submit", { turn_id: "a", prompt })!;
+  const eventId = binding.legacyEventId!;
+  const key = captureKey("p", "s", eventId);
+  const observationId = "obs_turn_" + key.slice(4);
+  const header = { key, eventId, observationId, project: "p", sessionId: "s", acceptedAt: time, attempts: 1 };
+  const rec: InboxRecord = { ...header, codexTurn: true, payload: { ...payload, codexTurn: binding.turn },
+    hookType: "prompt_submit", updatedAt: time, eventSource: "client", status: "retrying" };
+  const publish = async () => {
+    await sdk.trigger("mem::observe", { ...rec.payload, eventId, captureKey: key, observationId });
+    await kv.set(captureEventScope(key), key, { ...header, completedAt: time });
+  };
+  const send = (text = prompt) => sdk.trigger("mem::capture", {
+    payload: { ...payload, data: { turn_id: "a", prompt: text } },
+  }) as Promise<CaptureResult>;
+  const recover = async () => {
+    writeFileSync(options().path, line("session_meta", { id: "s" }) +
+      line("event_msg", { type: "user_message", turn_id: "a", message: prompt }));
+    return reconcileTurns({ ...options(), dryRun: false }, {
+      withExclusionGuard: async (_, work) => work(), invoke: (name, input) => sdk.trigger(name, input), save: async () => {},
+    });
+  };
+  return { sdk, kv, rec, publish, send, recover, observationId };
+}
+
+it("a damaged legacy prompt blocks only its own replay", async () => {
+  const { kv, publish, send, observationId } = legacyPrompt("first message", true);
+  await publish();
+  const receipt = await send("already captured");
+  const scope = KV.turnText("s", observationId);
+  await kv.delete(scope, (await kv.listKeys(scope))[0]!);
+  expect(await send()).toMatchObject({ status: "rejected", retryable: true });
+  expect.soft(await send("already captured")).toMatchObject({ status: "duplicate", observationId: receipt.observationId });
+  expect.soft(await send("another follow-up")).toMatchObject({ status: "accepted", state: "completed" });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(3);
+});
+
+it("matches clipped legacy prompts without swallowing another prompt with the same long prefix", async () => {
+  const prefix = "한글🙂".repeat(2500);
+  const { kv, publish, send, observationId, recover } = legacyPrompt(prefix + "A");
+  await publish();
+  const row = await kv.get<CompressedObservation>(KV.observations("s"), observationId);
+  expect(row?.turnText).toBeUndefined();
+  expect(row?.source?.truncated).toBe(true);
+  expect(await send()).toMatchObject({ status: "duplicate", observationId });
+  expect(await recover()).toMatchObject({ confirmed: 1 });
+  expect(await send(prefix + "B")).toMatchObject({ status: "accepted", state: "completed" });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+});
+
+it("recognizes a clipped replay after its receipt and live ledger expire", async () => {
+  const text = "same sentence. ".repeat(2000) + "end";
+  const { kv, publish, send, observationId, rec } = legacyPrompt(text);
+  await publish();
+  await kv.delete(captureEventScope(rec.key), rec.key);
+  for (const key of await kv.listKeys(KV.capturePrompts)) await kv.delete(KV.capturePrompts, key);
+  expect(await send()).toMatchObject({ status: "duplicate", observationId });
+  expect(await send(text + " more")).toMatchObject({ status: "accepted" });
+});
+
+it("uses the original ledger when the session budget clips the legacy source further", async () => {
+  const text = "same sentence. ".repeat(2000) + "end";
+  const { kv, publish, send, observationId } = legacyPrompt(text);
+  await publish();
+  const row = (await kv.get<CompressedObservation>(KV.observations("s"), observationId))!;
+  const { normalizeObservationSource } = await import("../src/functions/observation-source.js");
+  await kv.set(KV.observations("s"), observationId, { ...row, source: normalizeObservationSource(row.source, 512) });
+  expect(await send()).toMatchObject({ status: "duplicate", observationId });
+});
+
+it("serializes a legacy retry with an arriving spool replay", async () => {
+  const { kv, sdk, send, rec, observationId } = legacyPrompt("same question");
+  await kv.set(KV.captureCodexInbox, rec.key, rec);
+  const [replay] = await Promise.all([send(), sdk.trigger("mem::capture-retry", { key: rec.key })]);
+  expect(replay).toMatchObject({ status: "duplicate", observationId });
+  expect(await kv.listKeys(KV.observations("s"))).toEqual([observationId]);
+  expect(await kv.listKeys(KV.captureCodexInbox)).toEqual([]);
+});
+
+it.each([false, true])("discards only the excluded legacy recovery payload, matching=%s", async match => {
+  const { sdk, kv, rec } = legacyPrompt(match ? "same question" : "other");
+  await kv.set(KV.captureRecoveryInbox, rec.key, { ...rec, recovery: true });
+  writeFileSync(options().path, line("session_meta", { id: "s" }) + user("a"));
+  await reconcileTurns({ ...options(), dryRun: false }, {
+    withExclusionGuard: async () => "excluded", invoke: (name, input) => sdk.trigger(name, input), save: async () => {},
+  });
+  expect(await kv.listKeys(KV.captureRecoveryInbox)).toEqual(match ? [] : [rec.key]);
+  expect(await kv.listKeys(KV.observations("s"))).toEqual([]);
+});
+
+it.each([false, true])("replays a legacy inbox prompt at one address, guarded=%s", async recovery => {
+  const { sdk, kv, rec, send, observationId, recover } = legacyPrompt("same question");
+  const scope = recovery ? KV.captureRecoveryInbox : KV.captureCodexInbox;
+  await kv.set(scope, rec.key, { ...rec, ...(recovery ? { recovery: true } : {}) });
+  expect(await send()).toMatchObject({ status: "duplicate", state: "retrying", observationId });
+  expect(await send("independent")).toMatchObject({ status: "accepted", state: "completed" });
+  if (recovery) {
+    await guardedRecovery.run("cap_" + "0".repeat(40), () => sdk.trigger("mem::capture-retry", { key: rec.key }));
+    expect(await kv.get(scope, rec.key)).toBeTruthy();
+  }
+  expect(await recover()).toMatchObject({ confirmed: 1 });
+  expect(await kv.get(scope, rec.key)).toBeNull();
+  expect(await send()).toMatchObject({ status: "duplicate", observationId });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
 });
 
 it.each([

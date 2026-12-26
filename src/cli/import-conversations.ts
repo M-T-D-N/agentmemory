@@ -448,6 +448,7 @@ export async function reconcileTurns(o: TurnSelection, service?: RecoveryService
     for (const [eventId, { payload, turn, prefix, legacyEventId }] of selected.slice(offset)) {
       let applied = false;
       const key = captureKey(o.project, o.session, eventId);
+      const prior = legacyEventId && captureKey(o.project, o.session, legacyEventId);
       const address = { project: o.project, session: o.session, turn, eventId };
       const decision = await service.withExclusionGuard(address, () => guardedRecovery.run(key, async () => {
         const result = await service.invoke("mem::capture", { payload, eventId, recovery: true });
@@ -455,17 +456,19 @@ export async function reconcileTurns(o: TurnSelection, service?: RecoveryService
             typeof result.observationId !== "string" || !result.observationId.startsWith("obs_turn_")) {
           throw new Error("Codex capture refused");
         }
-        if (result.state !== "completed") await service.invoke("mem::capture-retry", { key });
-        const prior = legacyEventId && captureKey(o.project, o.session, legacyEventId);
+        const legacy = prior && result.observationId === "obs_turn_" + prior.slice(4);
+        if (result.state !== "completed") await service.invoke("mem::capture-retry", { key: legacy ? prior : key });
         const drained = await service.invoke("mem::capture-drain", {
-          key, ...(prior && result.observationId === "obs_turn_" + prior.slice(4)
-            ? { priorPrompt: { project: o.project, sessionId: o.session, key: prior } } : {}),
+          key, ...(legacy ? { priorPrompt: { project: o.project, sessionId: o.session,
+            key: prior, prompt: (payload.data as Row).prompt } } : {}),
         });
         if (!object(drained) || drained.observationId !== result.observationId) throw new Error("Capture pending");
         applied = true;
       }));
       if (decision === "excluded" && !applied) {
-        await guardedRecovery.run(key, () => service.invoke("mem::capture-drain", { key, discard: true }));
+        await guardedRecovery.run(key, () => service.invoke("mem::capture-drain", {
+          key, discard: true, ...(prior ? { discardLegacyKey: prior } : {}),
+        }));
         excluded++;
       } else if (applied && (decision === undefined || decision === "allowed")) confirmed++;
       else throw new Error("Turn blocked by exclusion policy");

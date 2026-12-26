@@ -29,6 +29,8 @@ describe("deployment entrypoint", () => {
         PATH: process.env.PATH, AGENTMEMORY_DATA_DIR: root,
         AGENTMEMORY_STATE_SAVE_INTERVAL_MS: interval,
         AGENTMEMORY_EVIDENCE_TOKENIZER_DIR: tokenizer,
+        AGENTMEMORY_GRAPH_PROVENANCE: tokenizer ? "all" : "",
+        AGENTMEMORY_GRAPH_SCOPE: tokenizer ? "project" : "",
         REST_ALLOWED_ORIGINS: "https://viewer.example,https://other.example",
         AGENTMEMORY_STATE_BACKEND: backend, AGENTMEMORY_REDIS_URL: "redis://127.0.0.1:6379/2",
       } });
@@ -41,6 +43,10 @@ describe("deployment entrypoint", () => {
       expect(compose.containers.http.config_override.cors.allowed_origins).toEqual(["https://viewer.example", "https://other.example"]);
       expect(compose.containers.state.version).toBe("${STATE_VERSION}");
       const worker = compose.containers.agentmemory.environment;
+      for (const key of ["AGENTMEMORY_GRAPH_PROVENANCE", "AGENTMEMORY_GRAPH_SCOPE"]) {
+        if (tokenizer) expect(worker[key]).toBe("${" + key + ":-}");
+        else expect(worker).not.toHaveProperty(key);
+      }
       if (tokenizer) expect(worker.AGENTMEMORY_EVIDENCE_TOKENIZER_DIR).toBe("${AGENTMEMORY_EVIDENCE_TOKENIZER_DIR:-}");
       else expect(worker).not.toHaveProperty("AGENTMEMORY_EVIDENCE_TOKENIZER_DIR");
     }

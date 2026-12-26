@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createVitest } from "vitest/node";
 import { collectRestEndpointsInDirectory } from "./skills/rest-endpoints.js";
 import { ESSENTIAL_TOOLS, getAllTools, V010_SLOTS_TOOLS } from "../src/mcp/tools-registry.js";
 import { renderReadmeDiagrams, type DiagramFacts } from "./readme-diagrams.js";
@@ -19,7 +20,7 @@ type State = { version: string; engineVersion?: string; facts: Record<string, st
 interface Fact {
   key: string;
   label: string;
-  value: () => string | null;
+  value: () => string | null | Promise<string | null>;
   nouns: string[];
   before?: string;
   badge?: string;
@@ -103,16 +104,20 @@ function sourceFiles(): string[] {
   return trackedFiles().filter((f) => f.startsWith("src/") && f.endsWith(".ts"));
 }
 
-function countTests(): number | null {
+async function countTests(): Promise<number | null> {
+  // The CLI's JSON list omits platform-skipped suites. Count the same
+  // collected cases as the root test command, including skipped cases.
+  const ctx = await createVitest("test", {
+    root: ROOT, run: true, watch: false, cliExclude: ["test/integration.test.ts"],
+  });
   try {
-    const out = execFileSync(
-      process.execPath,
-      [join(ROOT, "node_modules/vitest/vitest.mjs"), "list", "--json", "--exclude", "test/integration.test.ts"],
-      { cwd: ROOT, encoding: "utf-8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] },
-    );
-    return (JSON.parse(out) as unknown[]).length;
-  } catch {
-    return null;
+    const { testModules, unhandledErrors } = await ctx.collect();
+    if (!testModules.length || unhandledErrors.length || testModules.some(m =>
+      m.errors().length || Array.from(m.children.allSuites()).some(s => s.errors().length)
+    )) return null;
+    return testModules.reduce((count, m) => count + Array.from(m.children.allTests()).length, 0);
+  } finally {
+    await ctx.close();
   }
 }
 
@@ -192,8 +197,8 @@ const FACTS: Fact[] = [
     key: "tests",
     label: "tests",
     legacyValues: ["3000+", "3400+"],
-    value: () => {
-      const n = countTests();
+    value: async () => {
+      const n = await countTests();
       return n === null ? null : `${floorTo(n, 100)}+`;
     },
     nouns: [
@@ -348,7 +353,18 @@ function localizedMcpTable({ facts }: State): string {
   ].join("\n");
 }
 
-function main(): void {
+// Vitest discovery measures suite size. It includes skipped tests.
+const testBadgeNouns: Record<string, string> = {
+  "ar-SA": "اختبار", "bn-BD": "টেস্ট", "cs-CZ": "testů", "da-DK": "tests", "de-DE": "Tests",
+  "el-GR": "δοκιμές", "es-ES": "pruebas", "fi-FI": "testiä", "fr-FR": "tests", "he-IL": "בדיקות",
+  "hi-IN": "परीक्षण", "hu-HU": "teszt", "id-ID": "pengujian", "it-IT": "test", "ja-JP": "件のテスト",
+  "ko-KR": "개 테스트", "nb-NO": "tester", "nl-NL": "tests", "pl-PL": "testów", "pt-BR": "testes",
+  "pt-PT": "testes", "ro-RO": "teste", "ru-RU": "тестов", "sv-SE": "tester", "th-TH": "รายการทดสอบ",
+  "tl-PH": "pagsubok", "tr-TR": "test", "uk-UA": "тестів", "ur-PK": "ٹیسٹس", "vi-VN": "bài kiểm thử",
+  "zh-CN": "项测试", "zh-TW": "項測試",
+};
+
+async function main(): Promise<void> {
   const state = JSON.parse(read(STATE_PATH)) as State;
   const paths = trackedFiles().filter((f) => (TEXT_FILE.test(f) || f === ".env.example" || /Dockerfile$/.test(f) || /stat-[a-z]+\.svg$/.test(f)) && !EXCLUDED.some((r) => r.test(f)));
   const files = new Map(paths.map((p) => [p, read(p)] as const));
@@ -395,7 +411,7 @@ function main(): void {
   }
 
   for (const fact of FACTS) {
-    const next = fact.value();
+    const next = await fact.value();
     if (next === null) {
       report.push(`${fact.label}: skipped (could not compute)`);
       failed.push(fact.label);
@@ -414,8 +430,16 @@ function main(): void {
 
   const visibility = localizedMcpTable(nextState);
   for (const [path, text] of files) {
-    if (!path.startsWith("READMEs/README.")) continue;
-    files.set(path, text.replace(/<!-- mcp-visibility -->[\s\S]*?<!-- \/mcp-visibility -->/, visibility));
+    if (path.endsWith("/stat-tests.svg")) {
+      files.set(path, text.replaceAll("TESTS PASSING", "TESTS"));
+      continue;
+    }
+    const locale = /^READMEs\/README\.(.+)\.md$/.exec(path)?.[1];
+    if (!locale && path !== "README.md") continue;
+    const count = formatLike("1,000", nextState.facts.tests[0]);
+    const label = count + "+ " + (testBadgeNouns[locale ?? ""] ?? "tests");
+    const updated = text.replace(/(stat-tests\.svg" alt=")[^"]*"/g, `$1${label}"`);
+    files.set(path, locale ? updated.replace(/<!-- mcp-visibility -->[\s\S]*?<!-- \/mcp-visibility -->/, visibility) : updated);
   }
 
   // The checked-in site snapshot is also used without a networked website build.
@@ -496,4 +520,4 @@ function main(): void {
   console.log(`docs-sync: ${changed.length} file(s) updated.`);
 }
 
-main();
+await main();

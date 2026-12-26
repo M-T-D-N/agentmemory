@@ -21,6 +21,18 @@ With `SNAPSHOT_ENABLED=true`, `POST /agentmemory/snapshot/create` commits the st
 
 To undo a replacement, send `previousCommit` as the next `commitHash` with `"mode": "replace"` on the same server version. Do this before downgrading. AgentMemory 0.9.39 and earlier only merge snapshots, so they cannot undo a replacement.
 
+### Graph backups and recovery
+
+Before enabling `AGENTMEMORY_GRAPH_PROVENANCE=all`, save and verify a backup on the current worker. Older workers cannot read the paged source references. Keep the upgraded store with a compatible worker. To downgrade, restore the pre-upgrade backup into a separate store. Schema 3 prevents older workers from importing full-provenance or partitioned snapshots.
+
+Pause graph writers while making a project snapshot. If a new edge or history entry refers to a node missing from the capture, retry after writes stop. Replacement verifies project history in an unpublished graph before deleting records. It still has to save the current state for undo. If a current source page is unreadable, `force` cannot bypass that check. Preserve the damaged store and restore a verified snapshot on a clean, compatible worker. JSON export pagination can split collections, but each expanded row must fit within `SAFE_PAYLOAD_BYTES`.
+
+In project mode, read the superseded memory with `GET /agentmemory/memories/{id}`. Check its project and version and retain the returned `cascadeRevision`. Send that value as `expectedRevision` with `supersededMemoryId` to `POST /agentmemory/cascade-update`. If the revision changed, the retry skips invalidation. A deferred retry for the same superseded revision starts again from the first source after graph replacement.
+
+Treat the Mesh bearer as access to all registered graph partitions and their exported evidence. A project filter limits what a sync requests. It does not restrict what a bearer holder can request. Share it only with peers trusted for that data.
+
+When a transfer requires `graphSync=v2` for revisions, bounds or closures, an incompatible peer stops the transfer before the sync checkpoint advances. Upgrade the peer and retry. To keep other collections moving during an upgrade, omit graph collections temporarily. This worker saves the prior cutoff for each omitted graph collection and direction. Re-enable the graph scopes after the upgrade to catch up without replaying unrelated memories. If an older worker already advanced its shared checkpoint while omitting the graph, backfill the graph from a backup or export that covers the gap before resuming incremental sync.
+
 ### Workspace recovery
 
 File-backed [workspaces](../workspaces.md) also keep one private recovery file per written record or job in `state_store.db/.workspace-recovery/`. New records, instruction changes, replacement checkpoints and final states use an atomic file replacement. An initial claim, renewal or first checkpoint can append a checksummed copy to an existing file. In both cases the file sync finishes before the state worker receives the update. A short final write leaves the last complete copy available. A complete copy that fails validation produces HTTP 503. An authorized read or claim repairs the state worker if its last snapshot is missing a write. A forget replaces the recovery content with a tombstone. Completion and cancellation remove the instruction and checkpoint from the recovery file. Include the hidden directory in backups and restore it together with its matching store.

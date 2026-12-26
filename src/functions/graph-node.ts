@@ -1,3 +1,4 @@
+import { projectGraph, projectScoped } from "../state/graph-project.js";
 import type { StateKV } from "../state/kv.js";
 import { createGraphIndexReader, getGraphIndexStatus } from "../state/graph-retrieval-index.js";
 import { lookupObservationSession } from "../state/obs-index.js";
@@ -51,27 +52,40 @@ function matchesName(values: string[] | undefined, name: string): boolean {
 export async function describeGraphNode(
   kv: StateKV,
   nodeId: string,
-  options: { cursor?: string; limit?: number } = {},
+  options: { cursor?: string; limit?: number; project?: string } = {},
 ): Promise<GraphNodeDetail | GraphNodeUnavailable | null> {
+  const project = projectScoped() ? options.project : undefined;
+  kv = await projectGraph(kv, project);
   const reader = await createGraphIndexReader(kv);
   if (!reader) return { graphIndex: (await getGraphIndexStatus(kv)) ?? { status: "needs-migration" }, error: "Graph index is unavailable; run agentmemory graph-index status." };
   const node = await reader.getNode(nodeId);
   if (!node || node.stale) return null;
   const limit = Math.max(1, Math.min(MAX_RELATIONS, options.limit ?? MAX_RELATIONS));
-  const page = await reader.posting("adjacency", nodeId, { cursor: options.cursor, limit });
-  const edges: GraphEdge[] = [];
+  let page = await reader.posting("adjacency", nodeId, { cursor: options.cursor, limit });
+  const edges: { edge: GraphEdge; neighbor: GraphNode }[] = [];
+  let consumed = 0;
   for (const id of page.ids) {
     const edge = await reader.getEdge(id);
-    if (!edge || edge.stale || edge.isLatest === false || edge.sourceNodeId === edge.targetNodeId) continue;
-    if (edge.sourceNodeId === nodeId || edge.targetNodeId === nodeId) edges.push(edge);
+    if (reader.exhausted) break;
+    if (edge && !edge.stale && edge.isLatest !== false && edge.sourceNodeId !== edge.targetNodeId &&
+        (edge.sourceNodeId === nodeId || edge.targetNodeId === nodeId)) {
+      const neighbor = await reader.getNode(edge.sourceNodeId === nodeId ? edge.targetNodeId : edge.sourceNodeId);
+      if (reader.exhausted) break;
+      if (neighbor && !neighbor.stale) edges.push({ edge, neighbor });
+    }
+    consumed++;
   }
-  edges.sort((a, b) => b.weight - a.weight || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  if (reader.exhausted) {
+    if (!consumed) return { graphIndex: { status: "partial" }, error: "Cannot read this relation page within the graph budget." };
+    // Reuse cached postings to resume at the first unread ID. Sort only
+    // the fully inspected prefix so a heavy neighbor cannot create gaps.
+    page = await reader.posting("adjacency", nodeId, { cursor: options.cursor, limit: consumed });
+  }
+  edges.sort(({ edge: a }, { edge: b }) => b.weight - a.weight || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const relations: GraphNodeRelation[] = [];
   const sourceIds = new Set(node.sourceObservationIds ?? []);
-  for (const edge of edges) {
+  for (const { edge, neighbor } of edges) {
     const out = edge.sourceNodeId === nodeId;
-    const neighbor = await reader.getNode(out ? edge.targetNodeId : edge.sourceNodeId);
-    if (!neighbor || neighbor.stale) continue;
     for (const id of edge.sourceObservationIds ?? []) {
       if (sourceIds.size >= MAX_OBSERVATIONS) break;
       sourceIds.add(id);
@@ -93,6 +107,7 @@ export async function describeGraphNode(
     if (layer !== "memory") {
       const sessionId = index.sessionOf(id) ?? await lookupObservationSession({ get: read } as StateKV, id);
       if (sessionId) {
+        if (project && (await read<Session>(KV.sessions, sessionId))?.project !== project) continue;
         const obs = await read<CompressedObservation>(KV.observations(sessionId), id);
         if (obs?.id === id && obs.sessionId === sessionId) {
           observationIds.push(id);
@@ -104,7 +119,7 @@ export async function describeGraphNode(
       }
     }
     const memory = await read<Memory>(KV.memories, id);
-    if (memory?.isLatest !== false && memory?.id === id) {
+    if (memory?.isLatest !== false && memory?.id === id && (!project || memory.project === project)) {
       observationIds.push(id);
       memories.push({ id, title: memory.title, type: memory.type, project: memory.project, via: "observation" });
     }
@@ -123,20 +138,25 @@ export async function describeGraphNode(
   const projects = [...new Set(sessions.map((session) => session.project).filter((project): project is string => !!project))].sort();
   const sourceSet = new Set(observationIds);
   const basename = node.name.split(/[\/\\]/).filter(Boolean).at(-1) ?? node.name;
-  for (const hit of index.search(`${node.name} ${basename.replace(/\.[^.]+$/, "")}`, MAX_MEMORIES, "memory")) {
+  // Older indexes lack project metadata. Verify those candidates against
+  // canonical rows within the existing read budget before limiting results.
+  const candidates = project ? reader.remainingReads : MAX_MEMORIES;
+  for (const hit of index.search(`${node.name} ${basename.replace(/\.[^.]+$/, "")}`, candidates, "memory", index.scopeFilter(project))) {
+    if (memories.length >= MAX_MEMORIES || reader.exhausted) break;
     if (memories.some((memory) => memory.id === hit.obsId)) continue;
     const memory = await reader.read<Memory>(KV.memories, hit.obsId);
-    if (!memory || memory.isLatest === false) continue;
+    if (!memory || memory.isLatest === false || (project && memory.project !== project)) continue;
     const viaObservation = (memory.sourceObservationIds ?? []).some((id) => sourceSet.has(id));
     if (!viaObservation && !matchesName(memory.concepts, node.name) && !matchesName(memory.files, node.name)) continue;
     memories.push({ id: memory.id, title: memory.title, type: memory.type, project: memory.project, via: viaObservation ? "observation" : "name" });
-    if (memories.length >= MAX_MEMORIES) break;
   }
   const props = node.properties ?? {};
   const structural = typeof props.source === "string"
     ? { source: props.source, ...(typeof props.sourceFile === "string" ? { sourceFile: props.sourceFile } : {}) } : null;
+  // Optional provenance can exhaust bytes without changing the graph.
+  // Still verify the generation and index revision before returning any page.
+  if (!await reader.finish({ allowPartial: true })) return { graphIndex: { status: "changed" }, error: "Graph changed during retrieval; retry the request." };
   const truncated = Boolean(page.cursor || options.cursor || reader.exhausted || node.indexIncomplete);
-  if (!await reader.finish()) return { graphIndex: { status: "changed" }, error: "Graph changed during retrieval; retry the request." };
   const degree = truncated ? page.total : relations.length;
   return {
     node: { ...node, sourceObservationIds: observationIds.filter((id) => node.sourceObservationIds.includes(id)) },

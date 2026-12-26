@@ -630,6 +630,7 @@ export interface GraphRetrievalIndexRecord {
 export interface GraphCascadeProgress {
   schema: 1;
   generation: string | null;
+  resetGeneration?: string;
   sourceFingerprint: string;
   expectedRevision?: string;
   offset: number;

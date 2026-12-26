@@ -3,7 +3,7 @@ import { pinProjectGraph, projectScoped, recoverProjectGraph, sameGraphPartition
 import { createHash } from "node:crypto";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { withReentrantKeyedLock } from "../state/keyed-mutex.js";
-import { generationMatches, getGraphGeneration, pinGraphState } from "../state/graph-generation.js";
+import { cascadeReset, generationMatches, getGraphGeneration, graphReplacementPending, pinGraphState } from "../state/graph-generation.js";
 import type { IIIClient } from "iii-sdk";
 import type { StateKV } from "../state/kv.js";
 import { collectAll } from "../state/kv.js";
@@ -60,6 +60,7 @@ export function registerCascadeFunction(sdk: IIIClient, state: StateKV): void {
         return { success: false, graphDeferred: true, retryable: false, graphReason: "Graph project is required" };
       }
       const partitioned = projectScoped();
+      const root = kv;
       if (partitioned) kv = await pinProjectGraph(kv, superseded.project);
       let flaggedNodes = 0;
       let flaggedEdges = 0;
@@ -73,13 +74,20 @@ export function registerCascadeFunction(sdk: IIIClient, state: StateKV): void {
       let progressSaved = true;
       const progressKey = cascadeProgressKey(data.supersededMemoryId);
       const generation = await getGraphGeneration(kv);
+      let resetGeneration: string | undefined;
+      try {
+        resetGeneration = await cascadeReset(root);
+      } catch {
+        return { success: false, graphDeferred: true, retryable: true, progressSaved: false,
+          graphReason: "Cannot verify the graph reset boundary. Retry after storage recovery." };
+      }
       const sourceFingerprint = createHash("sha256").update(JSON.stringify(sourceIds)).digest("hex");
       const matchesCheckpoint = (cp: GraphCascadeProgress | null) => {
         if (cp?.schema !== 1 || cp.sourceFingerprint !== sourceFingerprint) return false;
         if (cp.generation === generation) return cp.expectedRevision === undefined || cp.expectedRevision === revision;
         // A replacement may preserve the supersession but not the old index
         // positions. Only a revision-bound obligation can cross generations.
-        return superseded.isLatest === false && cp.expectedRevision === revision &&
+        return cp.resetGeneration === resetGeneration && superseded.isLatest === false && cp.expectedRevision === revision &&
           cp.supersededMemoryId === superseded.id && sameGraphPartition(cp.generation, superseded.project);
       };
       const expired = {
@@ -96,9 +104,17 @@ export function registerCascadeFunction(sdk: IIIClient, state: StateKV): void {
       // and mutation with graph reset and snapshot generation replacement.
       const mutateProgress = async (offset: number, reason?: string) => {
         if (!await isCurrentGeneration() || !await ownsRevision()) return false;
+        if (reason === undefined && sourceIds.length && superseded.isLatest === false && graphReplacementPending(root)) {
+          // The staged copy may predate these stale flags. Recheck the same
+          // revision from the beginning after publication or rollback.
+          offset = 0;
+          graphDeferred = true;
+          reason = graphReason = "Graph replacement in progress. Retry on the published graph.";
+        }
         if (reason === undefined) await kv.delete(KV.graphControl, progressKey);
         else await kv.set<GraphCascadeProgress>(KV.graphControl, progressKey, {
           schema: 1, generation, sourceFingerprint, expectedRevision: revision, offset, reason,
+          ...(resetGeneration && { resetGeneration }),
           updatedAt: new Date().toISOString(), supersededMemoryId: data.supersededMemoryId,
         });
         return true;

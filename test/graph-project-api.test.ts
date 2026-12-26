@@ -2,8 +2,9 @@ import { afterEach, expect, it, vi } from "vitest";
 import { registerMeshFunction } from "../src/functions/mesh.js";
 import { registerCascadeFunction } from "../src/functions/cascade.js";
 import { getGraphIndexMigrationStatus } from "../src/state/graph-index-migration.js";
+import { prepareGraphGeneration } from "../src/state/graph-generation.js";
 import { initializeGraphIndex } from "../src/state/graph-retrieval-index.js";
-import { persistGraphDelta } from "../src/functions/graph.js";
+import { persistGraphDelta, registerGraphFunction } from "../src/functions/graph.js";
 import { registerExportImportFunction } from "../src/functions/export-import.js";
 import { registerApiTriggers } from "../src/triggers/api.js";
 import { registerMcpEndpoints } from "../src/mcp/server.js";
@@ -34,7 +35,7 @@ function fixture(secret?: string) {
   registerMeshFunction(sdk as never, kv, secret);
   registerMcpEndpoints(sdk as never, kv);
   registerExportImportFunction(sdk as never, kv);
-  return { kv, call, intercept, trigger: sdk.trigger };
+  return { kv, call, intercept, trigger: sdk.trigger, sdk };
 }
 
 it("archives global and scoped rows with equal ids and restores them separately", async () => {
@@ -480,6 +481,91 @@ it.each(["global", "project"])("restarts only the same superseded revision at of
   expect(await run(true)).toMatchObject({ graphDeferred: false, flagged: { nodes: 1 } });
   expect(await kv.get(KV.graphControl, key)).toBeNull();
   expect(await run(true)).toMatchObject({ retryable: false });
+});
+
+it.each(["publish", "discard"])("retains deferred invalidation during project staging until %s", async finish => {
+  const { kv, call } = fixture();
+  vi.stubEnv("AGENTMEMORY_GRAPH_SCOPE", "project");
+  const run = (replay = true) => call("mem::cascade-update", { supersededMemoryId: "m", replay });
+  const memory = { id: "m", project: "p", version: 1, isLatest: false, sourceObservationIds: ["obs"] };
+  const row = { ...node("p"), sourceObservationIds: ["obs"] };
+  await kv.set(KV.memories, "m", memory);
+  expect(await run(false)).toMatchObject({ graphDeferred: true, progressSaved: true });
+  await persistGraphRecords(kv, [row], []);
+  const live = await projectGraph(kv, "p");
+  const staged = await prepareGraphGeneration(kv, fresh =>
+    persistGraphRecords(fresh, [row], [], { graphScope: "project" }));
+  try {
+    expect(await run()).toMatchObject({ flagged: { nodes: 1 }, graphDeferred: true, progressSaved: true });
+    expect(await live.get(KV.graphNodes, row.id)).toMatchObject({ stale: true });
+    if (finish === "publish") expect(await staged.publish()).toBe(true);
+  } finally {
+    await staged.discard();
+  }
+  const current = await projectGraph(kv, "p");
+  if (finish === "publish") expect(await current.get(KV.graphNodes, row.id)).not.toMatchObject({ stale: true });
+  expect(await run()).toMatchObject({ graphDeferred: false, flagged: { nodes: finish === "publish" ? 1 : 0 } });
+  expect(await current.get(KV.graphNodes, row.id)).toMatchObject({ stale: true });
+  expect((await kv.listKeys(KV.graphControl)).filter(key => key.startsWith("cascade:"))).toEqual([]);
+});
+
+it.each([0, 2])("expires a pre-reset global cascade even after %i graph replacements", async replacements => {
+  const { kv, call, sdk } = fixture();
+  registerGraphFunction(sdk as never, kv, { name: "noop" } as never);
+  const run = (replay: boolean) => call("mem::cascade-update", { supersededMemoryId: "m", replay });
+  await kv.set(KV.memories, "m", { id: "m", version: 1, isLatest: false, sourceObservationIds: ["obs"] });
+  expect(await run(false)).toMatchObject({ graphDeferred: true, progressSaved: true });
+  expect(await call("mem::graph-reset", {})).toMatchObject({ success: true });
+  const row = { ...node(), sourceObservationIds: ["obs"] };
+  await persistGraphRecords(kv, [row], []);
+  for (let i = 0; i < replacements; i++) await persistGraphRecords(kv, [row], [], { replace: true });
+  expect(await run(true)).toMatchObject({ retryable: false, graphDeferred: true });
+  expect(await kv.get(KV.graphNodes, row.id)).not.toMatchObject({ stale: true });
+  expect(await run(false)).toMatchObject({ flagged: { nodes: 1 } });
+});
+
+it.each(["global", "project"])("keeps post-reset %s work across consecutive replacements", async scope => {
+  const { kv, call, sdk, intercept } = fixture();
+  registerGraphFunction(sdk as never, kv, { name: "noop" } as never);
+  expect(await call("mem::graph-reset", {})).toMatchObject({ success: true });
+  vi.stubEnv("AGENTMEMORY_GRAPH_SCOPE", scope);
+  const row = { ...node("p"), sourceObservationIds: ["obs"] };
+  await kv.set(KV.memories, "m", { id: "m", project: "p", version: 1, isLatest: false, sourceObservationIds: ["obs"] });
+  await persistGraphRecords(kv, [row], []);
+  intercept(async (fn, p) => {
+    if (fn === "state::get" && p.scope.startsWith(KV.graphRetrievalControl + ":generation:")) throw Error("offline");
+  });
+  expect(await call("mem::cascade-update", { supersededMemoryId: "m" })).toMatchObject({
+    graphDeferred: true, progressSaved: true,
+  });
+  intercept();
+  for (let i = 0; i < 2; i++) await persistGraphRecords(kv, [row], [], {
+    replace: true, ...(scope === "project" ? { graphScope: "project" } : {}),
+  });
+  expect(await call("mem::cascade-update", { supersededMemoryId: "m", replay: true }))
+    .toMatchObject({ flagged: { nodes: 1 }, graphDeferred: false });
+});
+
+it("preserves the checkpoint on reset-control read failures and discards unpublished reset markers", async () => {
+  const { kv, call, sdk, intercept } = fixture();
+  registerGraphFunction(sdk as never, kv, { name: "noop" } as never);
+  await kv.set(KV.memories, "m", { id: "m", version: 1, isLatest: false, sourceObservationIds: ["obs"] });
+  const run = (replay: boolean) => call("mem::cascade-update", { supersededMemoryId: "m", replay });
+  expect(await run(false)).toMatchObject({ graphDeferred: true });
+  const key = (await kv.listKeys(KV.graphControl)).find(k => k.startsWith("cascade:"))!;
+  const cp = await kv.get(KV.graphControl, key);
+  expect(await call("mem::graph-reset", {})).toMatchObject({ success: true });
+  const before = (await kv.listKeys(KV.graphControl)).sort();
+  await expect(prepareGraphGeneration(kv, async () => { throw Error("abort stage"); })).rejects.toThrow("abort stage");
+  expect((await kv.listKeys(KV.graphControl)).sort()).toEqual(before);
+  intercept(async (fn, p) => {
+    if (fn === "state::get" && p.scope === KV.graphControl && p.key.startsWith("cascade-reset:")) throw Error("offline");
+  });
+  expect(await run(true)).toMatchObject({ success: false, retryable: true, graphDeferred: true });
+  intercept();
+  expect(await kv.get(KV.graphControl, key)).toEqual(cp);
+  expect(await run(true)).toMatchObject({ retryable: false });
+  expect(await run(false)).toMatchObject({ graphDeferred: false });
 });
 
 it("R17 C7 skips delayed invalidation when the superseded revision has been replaced", async () => {

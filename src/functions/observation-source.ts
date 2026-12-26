@@ -180,7 +180,11 @@ export function validTurnText(row: TurnRow, text: unknown): text is string {
 type TurnTextData = Record<string, Record<string, string>>;
 
 async function archivedText(row: TurnRow, data?: TurnTextData, load?: TurnTextLoader) {
-  return data?.[row.sessionId]?.[row.id] ?? (row.turnText && await load?.(row.sessionId, row.id, row.turnText));
+  const text = data?.[row.sessionId]?.[row.id] ?? (row.turnText && await load?.(row.sessionId, row.id, row.turnText));
+  // The archive supplies its own digest. Reject unsanitized bytes instead of
+  // modifying them behind the manifest's back.
+  return typeof text === "string" && Buffer.byteLength(text) <= TURN_TEXT_LIMIT && stripPrivateData(text) === text
+    ? text : undefined;
 }
 
 export async function validateTurnTextData(

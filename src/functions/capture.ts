@@ -49,6 +49,7 @@ export interface InboxRecord {
   codexTurn?: true;
   payloadBytes?: number;
   capacityBlocked?: boolean;
+  capacityOwner?: string;
   key: string;
   eventId: string;
   eventSource: "client" | "server";
@@ -342,6 +343,20 @@ export function registerCaptureFunctions(
     }
   }
 
+  // Before follow-ups, one key identified every user message in the turn.
+  // An expired receipt must not cause a second observation on replay.
+  async function priorTurnPrompt(project: string, sessionId: string, prior: string, key: string) {
+    const id = "obs_turn_" + prior.slice(4);
+    const row = await kv.get<CompressedObservation>(KV.observations(sessionId), id);
+    if (!row?.codexTurn || row.id !== id || row.sessionId !== sessionId ||
+        row.captureKey !== prior || row.codexTurn.role !== "user") return;
+    const prompt = row.turnText ? await readTurnText(kv, row)
+      : row.source && !sourcePromptCut(row.source) ? row.source.userPrompt : undefined;
+    const binding = codexEvent(project, sessionId, "prompt_submit", { turn_id: row.codexTurn.turnId, prompt });
+    if (binding?.legacyEventId && captureKey(project, sessionId, binding.legacyEventId) === prior &&
+        captureKey(project, sessionId, binding.eventId) === key) return row;
+  }
+
   async function legacyPromptCapture(payload: HookPayload, key: string) {
     if (payload.hookType !== "prompt_submit" || !isBackfillPrompt(payload.data)) return null;
     const { prompt, prompt_id: promptId, prompt_truncated: truncated } = payload.data as Record<string, unknown>;
@@ -366,7 +381,7 @@ export function registerCaptureFunctions(
     const gone = { status: "duplicate", state: "completed", eventId: rec.eventId, deduplicated: true } as const;
     if (await cancelIfForgotten(rec)) return gone;
     rec.attempts++;
-    type ObserveResult = { observationId?: string; deduplicated?: boolean; success?: boolean; error?: string; code?: string };
+    type ObserveResult = { observationId?: string; deduplicated?: boolean; success?: boolean; error?: string; code?: string; capacityOwner?: string };
     let result = null as ObserveResult | null;
     let failure: string | null = null;
     try {
@@ -377,12 +392,17 @@ export function registerCaptureFunctions(
           ...(rec.eventSource === "client" ? { eventId: rec.eventId, captureKey: rec.key } : {}),
           observationId: rec.observationId,
           captureAcceptedAt: rec.acceptedAt,
+          captureCapacityOwner: rec.codexTurn && rec.capacityBlocked ? rec.capacityOwner ?? null : undefined,
         },
       })) as ObserveResult | null;
     } catch (err) {
       failure = errorText(err);
     }
     if (result?.code === "session_forgotten" && await cancelIfForgotten(rec)) return gone;
+    if (result?.code === "session_retired" && rec.codexTurn && rec.capacityBlocked) {
+      await cancelCapture(kv, rec, () => removeInbox(rec));
+      return gone;
+    }
     // A refused new event must leave its ID available to the owner. Retain older retries as dead letters.
     if (fresh && result?.code === "session_conflict") {
       await removeInbox(rec);
@@ -412,7 +432,8 @@ export function registerCaptureFunctions(
     }
     const nextAttemptAt = new Date(now.getTime() + backoffMs(rec.attempts, policy)).toISOString();
     const retrying: InboxRecord = {
-      ...rec, capacityBlocked: result?.code === "session_capacity",
+      ...rec, capacityBlocked: rec.capacityBlocked || result?.code === "session_capacity",
+      capacityOwner: rec.capacityOwner ?? result?.capacityOwner,
       status: "retrying", updatedAt: now.toISOString(), nextAttemptAt, lastError: message,
     };
     await saveInbox(retrying);
@@ -465,6 +486,9 @@ export function registerCaptureFunctions(
           const prior = captureKey(payload.project, payload.sessionId, turn.legacyEventId);
           const marker = await kv.get<CompletedEvent>(eventScope(prior), prior);
           if (marker?.state === "deleted") return duplicate("completed", marker.observationId);
+          const stored = await priorTurnPrompt(payload.project, payload.sessionId, prior, key).catch(() => null);
+          if (stored === null) return { status: "rejected", eventId, error: "Incomplete turn text", retryable: true };
+          if (stored) return duplicate("completed", stored.id, () => restoreIndexEntries(stored, kv).catch(() => {}));
         }
         const done = await kv.get<CompletedEvent>(eventScope(key), key);
         if (done?.state === "deleted") return duplicate("completed", done.observationId);
@@ -543,6 +567,7 @@ export function registerCaptureFunctions(
       if (force) rec.attempts = 0;
       const outcome = await attempt({ ...rec });
       if (outcome.status === "accepted" && outcome.state === "completed") return "recovered";
+      if (outcome.status === "duplicate" && outcome.state === "completed") return "gone";
       if (outcome.status === "rejected") return "dead";
       return "waiting";
     });
@@ -727,7 +752,9 @@ export function registerCaptureFunctions(
     };
   });
 
-  sdk.registerFunction("mem::capture-drain", async (input?: { key?: string; discard?: boolean }) => {
+  sdk.registerFunction("mem::capture-drain", async (input?: {
+    key?: string; discard?: boolean; priorPrompt?: { project: string; sessionId: string; key: string };
+  }) => {
     // A scoped drain must never replay an unrelated local spool during reconciliation.
     if (input?.key !== undefined) {
       const key = input.key;
@@ -738,6 +765,14 @@ export function registerCaptureFunctions(
           const rec = await kv.get<InboxRecord>(KV.captureRecoveryInbox, key);
           if (rec?.recovery && rec.key === key) await removeInbox(rec);
           return { discarded: true };
+        });
+      }
+      if (input.priorPrompt) {
+        const { project, sessionId, key: prior } = input.priorPrompt;
+        return withKeyedLock(`obs:${sessionId}`, async () => {
+          if ((await kv.get<CompletedEvent>(eventScope(prior), prior))?.state === "deleted") return {};
+          const live = await priorTurnPrompt(project, sessionId, prior, key);
+          return live ? { observationId: live.id } : {};
         });
       }
       await retryOne(key, false);

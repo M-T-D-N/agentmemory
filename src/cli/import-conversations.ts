@@ -373,7 +373,7 @@ export async function reconcileTurns(o: TurnSelection, service?: RecoveryService
   const hash = createHash("sha256").update(JSON.stringify([file, o.project, o.session, start, end]));
   const entries = rows(parseJsonLines(input));
   const lines = input.match(/[^\n]*\n/g) ?? [];
-  const events = new Map<string, { turn: string; digest: string; prefix: string; payload: HookPayload }>();
+  const events = new Map<string, { turn: string; digest: string; prefix: string; payload: HookPayload; legacyEventId?: string }>();
   const cancelled = new Set<string>();
   let current: string | undefined;
   let sessionSeen = false;
@@ -430,7 +430,7 @@ export async function reconcileTurns(o: TurnSelection, service?: RecoveryService
       continue;
     }
     events.set(binding.eventId, {
-      turn, digest, prefix: hash.copy().digest("hex"),
+      turn, digest, prefix: hash.copy().digest("hex"), legacyEventId: binding.legacyEventId,
       payload: { hookType, project: o.project, sessionId: o.session, cwd: dirname(file),
         timestamp: new Date(at).toISOString(), data },
     });
@@ -438,12 +438,14 @@ export async function reconcileTurns(o: TurnSelection, service?: RecoveryService
   if (!sessionSeen) invalid();
   const selected = [...events].filter(([, event]) => !cancelled.has(event.turn));
   const offset = o.cursor?.index ?? 0;
-  if (o.cursor && (!Number.isSafeInteger(offset) || offset < 1 || selected[offset - 1]?.[0] !== o.cursor.eventId ||
-      selected[offset - 1]?.[1].prefix !== o.cursor.prefix)) throw new Error("Turn history or selection changed");
+  const anchor = selected[offset - 1];
+  if (o.cursor && (!Number.isSafeInteger(offset) || offset < 1 || !anchor || !o.cursor.eventId ||
+      (anchor[0] !== o.cursor.eventId && anchor[1].legacyEventId !== o.cursor.eventId) ||
+      anchor[1].prefix !== o.cursor.prefix)) throw new Error("Turn history or selection changed");
   let confirmed = 0;
   let excluded = 0;
   if (!dryRun && service) {
-    for (const [eventId, { payload, turn, prefix }] of selected.slice(offset)) {
+    for (const [eventId, { payload, turn, prefix, legacyEventId }] of selected.slice(offset)) {
       let applied = false;
       const key = captureKey(o.project, o.session, eventId);
       const address = { project: o.project, session: o.session, turn, eventId };
@@ -454,7 +456,11 @@ export async function reconcileTurns(o: TurnSelection, service?: RecoveryService
           throw new Error("Codex capture refused");
         }
         if (result.state !== "completed") await service.invoke("mem::capture-retry", { key });
-        const drained = await service.invoke("mem::capture-drain", { key });
+        const prior = legacyEventId && captureKey(o.project, o.session, legacyEventId);
+        const drained = await service.invoke("mem::capture-drain", {
+          key, ...(prior && result.observationId === "obs_turn_" + prior.slice(4)
+            ? { priorPrompt: { project: o.project, sessionId: o.session, key: prior } } : {}),
+        });
         if (!object(drained) || drained.observationId !== result.observationId) throw new Error("Capture pending");
         applied = true;
       }));

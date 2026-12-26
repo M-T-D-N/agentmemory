@@ -353,8 +353,20 @@ export function registerObserveFunction(
           await restoreIndexEntries(stored, kv);
           return { observationId: obsId, deduplicated: true, existing: true };
         }
+        const existingSession = isolated ? owner : await kv.get<Session>(KV.sessions, payload.sessionId);
+        const capacityOwner = existingSession && JSON.stringify([
+          existingSession.project, existingSession.agentId, existingSession.firstStartedAt ?? existingSession.startedAt,
+        ]);
+        // A worker predating the Codex inbox can forget a session without writing
+        // a fence. A resumed session retains its first start, a reused ID does not.
+        if (payload.codexTurn && payload.captureCapacityOwner !== undefined &&
+            ((!existingSession && !existing.length) ||
+             (payload.captureCapacityOwner && capacityOwner && payload.captureCapacityOwner !== capacityOwner))) {
+          return { success: false, code: "session_retired" };
+        }
         if (codexTurnsEnabled() && (maxObservationsPerSession !== MAX_IMPORT_OBS_PER_SESSION || existing.length >= MAX_IMPORT_OBS_PER_SESSION)) {
-          return { success: false, code: "session_capacity", error: "Session full. Capture is pending." };
+          return { success: false, code: "session_capacity", error: "Session full. Capture is pending.",
+            ...(payload.codexTurn && capacityOwner ? { capacityOwner } : {}) };
         }
         if (backfillPrompt && (await claimBackfillPrompt(kv, payload.sessionId, backfillPrompt, promptRef))) {
           recordDedupSkip();
@@ -365,7 +377,6 @@ export function registerObserveFunction(
         // undefined). Env AGENT_ID only fires when no session row
         // exists yet — otherwise an unscoped session would get
         // retroactively scoped by a later AGENT_ID export.
-        const existingSession = isolated ? owner : await kv.get<Session>(KV.sessions, payload.sessionId);
         // An identity sent with the observation itself says who acted, so it
         // wins, without changing the session's own agent.
         const inheritedAgentId = requestAgentId ||

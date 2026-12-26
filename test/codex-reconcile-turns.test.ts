@@ -51,6 +51,47 @@ it("R5 recovers distinct follow-ups in a single turn once, with the original liv
   expect(await kv.listKeys(KV.observations("s"))).toHaveLength(3);
 });
 
+it.each([false, true])("reuses verified single-prompt rows across the address change, retained=%s", async retained => {
+  vi.stubEnv("AGENTMEMORY_RETAIN_TURN_TEXT", String(retained));
+  const { captureKey, codexEvent } = await import("../src/capture/event-id.js");
+  const { writeTurnText } = await import("../src/functions/observation-source.js");
+  const { legacyEventId } = codexEvent("p", "s", "prompt_submit", { turn_id: "a", prompt: "same question" })!;
+  const key = captureKey("p", "s", legacyEventId!);
+  const id = "obs_turn_" + key.slice(4);
+  const row = { id, sessionId: "s", captureKey: key, title: "earlier", narrative: "question",
+    codexTurn: { turnId: "a", role: "user", event: "prompt_submit" },
+    source: { userPrompt: retained ? "preview" : "same question" } };
+  const sdk = mockSdk({ looseTrigger: true });
+  const kv = mockKV();
+  registerObserveFunction(sdk as never, kv as never, undefined, 5000);
+  registerCaptureFunctions(sdk as never, kv as never, { durableAfterMs: 0 });
+  if (retained) await writeTurnText(kv as never, row, "same question");
+  await kv.set(KV.observations("s"), id, row);
+  const replay = () => sdk.trigger("mem::capture", { payload: {
+    sessionId: "s", project: "p", hookType: "prompt_submit", timestamp: time,
+    data: { turn_id: "a", prompt: "same question" },
+  } });
+  expect(await replay()).toMatchObject({ status: "duplicate", observationId: id });
+  const service = {
+    withExclusionGuard: async (_address: unknown, work: () => Promise<void>) => work(),
+    invoke: vi.fn(async (name: string, input: unknown) => sdk.trigger(name, input)),
+    save: vi.fn(async (_cursor: TurnCheckpoint) => {}),
+  };
+  appendFileSync(options().path, line("event_msg", { type: "user_message", turn_id: "a", message: "follow up" }));
+  const o = { ...options(), dryRun: false };
+  expect(await reconcileTurns(o, service)).toMatchObject({ confirmed: 3 });
+  const oldCursor = { ...service.save.mock.calls[0][0], eventId: legacyEventId! };
+  expect(await reconcileTurns({ ...o, cursor: oldCursor }, service)).toMatchObject({ confirmed: 2 });
+  await expect(reconcileTurns({ ...o, cursor: { ...oldCursor, prefix: "changed" } }, service)).rejects.toThrow(/changed/);
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(3);
+  if (retained) {
+    const scope = KV.turnText("s", id);
+    await kv.delete(scope, (await kv.listKeys(scope))[0]!);
+    expect(await replay()).toMatchObject({ status: "rejected", retryable: true, error: "Incomplete turn text" });
+    expect(await kv.listKeys(KV.observations("s"))).toHaveLength(3);
+  }
+});
+
 it.each([
   ["explain\n```xml\n<environment_context>demo</environment_context>\n```", 1],
   ["explain\n~~~\n<system-reminder>quoted</system-reminder>\n~~~", 1],

@@ -913,3 +913,56 @@ it("R5 keeps prompt addresses stable across redaction and normalized line ending
   const bind = (prompt: string) => codexEvent("p", "s", "prompt_submit", { turn_id: "x", prompt })?.eventId;
   expect(bind("hi\r\npassword=hidden")).toEqual(bind("hi\n[REDACTED_SECRET]"));
 });
+
+it.each(["forgotten", "reused", "resumed", "unchanged"])(
+  "binds capacity retries to the original session after a legacy worker leaves it %s", async scenario => {
+    const { kv, sdk, send } = retained();
+    const old = { id: "s", project: "p", startedAt: "2026-03-01T00:00:00Z" };
+    await kv.set(KV.sessions, "s", old);
+    const scope = KV.observations("s");
+    for (let i = 0; i < 5000; i++) await kv.set(scope, "seed" + i, { id: "seed" + i, timestamp: old.startedAt });
+    expect(await send("blocked", "prompt_submit", "pending body")).toMatchObject({ state: "retrying" });
+    const [pending] = await kv.list<InboxRecord>(KV.captureCodexInbox);
+    if (scenario === "forgotten" || scenario === "reused") {
+      // Simulate a legacy whole-session delete, without a modern fence.
+      await kv.delete(KV.sessions, "s");
+      for (const key of await kv.listKeys(scope)) await kv.delete(scope, key);
+    } else await kv.delete(scope, "seed0");
+    if (scenario === "reused" || scenario === "resumed") {
+      await kv.set(KV.sessions, "s", { ...old, startedAt: "2026-03-02T00:00:00Z",
+        ...(scenario === "resumed" && { firstStartedAt: old.startedAt }) });
+    }
+    await sdk.trigger("mem::capture-retry", { key: pending.key });
+    expect(await kv.listKeys(KV.captureCodexInbox)).toHaveLength(0);
+    if (scenario === "forgotten" || scenario === "reused") {
+      expect(await kv.get(scope, pending.observationId)).toBeNull();
+      expect(await kv.listKeys(KV.turnText("s", pending.observationId))).toHaveLength(0);
+      if (scenario === "forgotten") expect(await kv.get(KV.sessions, "s")).toBeNull();
+      expect(await send("blocked", "prompt_submit", "pending body")).toMatchObject({ status: "duplicate" });
+    } else {
+      const row = (await kv.get<CompressedObservation>(scope, pending.observationId))!;
+      expect(await readTurnText(kv as never, row)).toBe("pending body");
+    }
+  });
+
+it.each(["merge", "replace", "skip"] as const)("refuses unsanitized retained text before %s even with a valid digest", async strategy => {
+  const { createHash } = await import("node:crypto");
+  const { kv, sdk, send } = retained();
+  registerExportImportFunction(sdk as never, kv as never);
+  await kv.set(KV.sessions, "s", { id: "s", project: "p", startedAt: new Date().toISOString() });
+  const id = (await send("scrub", "stop", "original")).observationId!;
+  const archive = await sdk.trigger("mem::export", {}) as ExportData;
+  const text = "untrusted <private>omitted fixture</private>";
+  const ref = archive.observations!.s[0].turnText!;
+  ref.bytes = Buffer.byteLength(text);
+  ref.sha256 = createHash("sha256").update(text).digest("hex");
+  archive.turnTextData!.s[id] = text;
+  const set = vi.spyOn(kv, "set");
+  const del = vi.spyOn(kv, "delete");
+  for (const checkOnly of [true, false]) {
+    const result = await createImporter(kv as never, { checkOnly })({ exportData: archive, strategy });
+    expect(result).toMatchObject({ success: false, error: expect.stringMatching(/retained turn text/) });
+  }
+  expect(set).not.toHaveBeenCalled();
+  expect(del).not.toHaveBeenCalled();
+});

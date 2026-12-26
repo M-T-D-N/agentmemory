@@ -240,6 +240,7 @@ export interface HookPayload {
   observationId?: string;
   captureKey?: string;
   captureAcceptedAt?: string;
+  captureCapacityOwner?: string | null;
   codexTurn?: { turnId: string; role: string; event: string };
 }
 

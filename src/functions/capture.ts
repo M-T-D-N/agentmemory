@@ -357,25 +357,24 @@ export function registerCaptureFunctions(
 
   const ambiguousPrompt = new Error("Cannot verify clipped legacy prompt");
 
-  // A historical prefix can disprove a replay, never prove one. Test the
-  // literal prefix before scrubbing it: clipping can split a credential.
-  function distinctFromPreview(input: string, preview: string) {
-    if (stripPrivateData(input).startsWith(preview)) return false;
-    // Decomposition keeps the visible portion comparable if a combining
-    // mark or the rest of a Hangul syllable fell outside the byte budget.
+  // A historical prefix can disprove a replay, never prove one. Check
+  // the live prefix first because clipping can split a masked field.
+  function matchesPreview(input: string, preview: string) {
+    if (stripPrivateData(input).startsWith(preview)) return true;
     const prefix = scrubImportText(preview).trim().normalize("NFD");
     const prompt = scrubImportText(input).trim().normalize("NFD");
-    if (prompt.startsWith(prefix)) return false;
-    if (prefix.startsWith(prompt)) return true;
-
-    // Reconciliation may already have replaced the entire field with a
-    // marker. A mismatch inside that marker leaves the prefix ambiguous.
-    let at = 0;
-    while (at < prefix.length && at < prompt.length && prefix[at] === prompt[at]) at++;
-    const marker = prompt.lastIndexOf("[REDACTED", at);
-    return marker < 0 || !["[REDACTED]", "[REDACTED_SECRET]"].some(
-      token => prompt.startsWith(token, marker) && at < marker + token.length,
-    );
+    if (prompt.startsWith(prefix)) return true;
+    // Canonical ordering may insert later marks before the last visible
+    // mark. Those already visible must still occur in the same order.
+    const marks = /(?<!\p{M})\p{M}+$/u.exec(prefix);
+    if (!marks || !prompt.startsWith(prefix.slice(0, marks.index))) return false;
+    let offset = 0;
+    for (const mark of prompt.slice(marks.index)) {
+      if (!/\p{M}/u.test(mark)) break;
+      if (marks[0].startsWith(mark, offset)) offset += mark.length;
+      if (offset === marks[0].length) return true;
+    }
+    return false;
   }
 
   // Before follow-ups, one key identified every user message in the turn.
@@ -417,7 +416,7 @@ export function registerCaptureFunctions(
     // Only retained previews splice their tail onto the first 2000 code
     // units. The split can drop a dangling surrogate at the join.
     const visible = row.turnText ? preview?.slice(0, 1999) : preview;
-    if (visible && distinctFromPreview(input, visible)) return;
+    if (visible && !guardedRecovery.matchesPreview(key, visible) && !matchesPreview(input, visible)) return;
     throw ambiguousPrompt;
   }
 

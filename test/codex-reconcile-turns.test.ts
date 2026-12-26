@@ -255,6 +255,66 @@ it("accepts a change after a complete redaction marker in the visible prefix", a
   expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
 });
 
+it.each(["[REDACTED] next", "[REDACTED_SECRET] next", "password=canary next", "prefix password=canary next"])(
+  "accepts an unrelated follow-up even when it contains a marker, %s", async prompt => {
+    const { kv, send } = await clippedBeforeUpgrade("prefix actual words here", "prefix actual");
+    expect(await send(prompt)).toMatchObject({ status: "accepted" });
+    expect(await send(prompt)).toMatchObject({ status: "duplicate" });
+    expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+  },
+);
+
+it("does not treat a later combining mark reordered across the clipping point as a new prompt", async () => {
+  const { kv, recover, send } = await clippedBeforeUpgrade("literal … e\u0301\u0323 more", "literal … e\u0301");
+  await expect(recover()).rejects.toThrow("Codex capture refused");
+  expect(await send("literal … e\u0300 more")).toMatchObject({ status: "accepted" });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+});
+
+it("defers a recovery whose importer removed the remainder of a partially masked value", async () => {
+  const input = "intro\npassword=" + "x".repeat(24) + "!tail more";
+  const { kv, send, recover } = await clippedBeforeUpgrade(input, "intro\n[REDACTED_SECRET]!");
+  await expect(recover()).rejects.toThrow("Codex capture refused");
+  expect(await send(input)).toMatchObject({ status: "rejected", retryable: true });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(1);
+});
+
+it("only compares a live preview within the matching recovery guard", async () => {
+  let resume!: () => void;
+  const ready = new Promise<void>(done => { resume = done; });
+  const check = vi.fn(() => true);
+  let after!: Promise<void>;
+  await guardedRecovery.run("first", async () => {
+    expect(guardedRecovery.matchesPreview("second", "preview")).toBe(false);
+    expect(guardedRecovery.matchesPreview("first", "preview")).toBe(true);
+    after = ready.then(() => {
+      expect(guardedRecovery.matchesPreview("first", "preview")).toBe(false);
+      expect(guardedRecovery.getStore()).toBeUndefined();
+    });
+  }, check);
+  resume();
+  await after;
+  expect(check).toHaveBeenCalledTimes(1);
+});
+
+it.each(["D", "DEMO", "DEMO_", "DEMO_PA", "DEMO_PASSWORD="])(
+  "checks the live preview before import filtering at %s without sending the earlier value", async cut => {
+    const message = "intro\nDEMO_PASSWORD=canary words";
+    const { sdk, kv, send } = await clippedBeforeUpgrade(message, "intro\n" + cut);
+    writeFileSync(options().path, line("session_meta", { id: "s" }) +
+      line("event_msg", { type: "user_message", turn_id: "a", message }));
+    const invoke = vi.fn(async (name: string, payload: unknown) => sdk.trigger(name, payload));
+    const save = vi.fn(async (_cursor: TurnCheckpoint) => {});
+    await expect(reconcileTurns({ ...options(), dryRun: false }, {
+      withExclusionGuard: async (_, work) => work(), invoke, save,
+    })).rejects.toThrow("Codex capture refused");
+    expect(save).not.toHaveBeenCalled();
+    expect(JSON.stringify(invoke.mock.calls)).not.toContain("canary");
+    expect(await send()).toMatchObject({ status: "rejected", retryable: true });
+    expect(await kv.listKeys(KV.observations("s"))).toHaveLength(1);
+  },
+);
+
 it.each(["short", "short…", "short\n"])("accepts a shorter follow-up before the end of a clipped legacy preview %j", async prompt => {
   const { kv, send, sdk } = await clippedBeforeUpgrade(prompt + " more text", prompt + " more");
   writeFileSync(options().path, line("session_meta", { id: "s" }) +

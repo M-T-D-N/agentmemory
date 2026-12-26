@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { codexTurnsEnabled } from "../config.js";
 import { dirname, resolve } from "node:path";
 import { guardedRecovery } from "../capture/event-record.js";
+import { stripPrivateData } from "../functions/privacy.js";
 import { captureKey, codexEvent } from "../capture/event-id.js";
 import type { HookPayload } from "../types.js";
 import { HARNESS_TEXT, outsideCodeFences } from "../capture/harness-text.js";
@@ -373,7 +374,7 @@ export async function reconcileTurns(o: TurnSelection, service?: RecoveryService
   const hash = createHash("sha256").update(JSON.stringify([file, o.project, o.session, start, end]));
   const entries = rows(parseJsonLines(input));
   const lines = input.match(/[^\n]*\n/g) ?? [];
-  const events = new Map<string, { turn: string; digest: string; prefix: string; payload: HookPayload; legacyEventId?: string }>();
+  const events = new Map<string, { turn: string; index: number; digest: string; prefix: string; payload: HookPayload; legacyEventId?: string }>();
   const cancelled = new Set<string>();
   let current: string | undefined;
   let sessionSeen = false;
@@ -430,7 +431,7 @@ export async function reconcileTurns(o: TurnSelection, service?: RecoveryService
       continue;
     }
     events.set(binding.eventId, {
-      turn, digest, prefix: hash.copy().digest("hex"), legacyEventId: binding.legacyEventId,
+      turn, index: index - 1, digest, prefix: hash.copy().digest("hex"), legacyEventId: binding.legacyEventId,
       payload: { hookType, project: o.project, sessionId: o.session, cwd: dirname(file),
         timestamp: new Date(at).toISOString(), data },
     });
@@ -445,11 +446,18 @@ export async function reconcileTurns(o: TurnSelection, service?: RecoveryService
   let confirmed = 0;
   let excluded = 0;
   if (!dryRun && service) {
-    for (const [eventId, { payload, turn, prefix, legacyEventId }] of selected.slice(offset)) {
+    for (const [eventId, { payload, turn, prefix, legacyEventId, index: sourceIndex }] of selected.slice(offset)) {
       let applied = false;
       const key = captureKey(o.project, o.session, eventId);
       const prior = legacyEventId && captureKey(o.project, o.session, legacyEventId);
       const address = { project: o.project, session: o.session, turn, eventId };
+      // Compare a legacy preview with what live capture saw before the
+      // stricter import scrubber replaced the full field. Only a boolean
+      // crosses this in-process boundary, never the original or a hash.
+      const checkPreview = prior ? (preview: string) => {
+        const message = (entries[sourceIndex]!.payload as Row).message;
+        return typeof message === "string" && stripPrivateData(message).startsWith(preview);
+      } : undefined;
       const decision = await service.withExclusionGuard(address, () => guardedRecovery.run(key, async () => {
         const result = await service.invoke("mem::capture", { payload, eventId, recovery: true });
         if (!object(result) || result.status === "rejected" || result.eventId !== eventId ||
@@ -464,7 +472,7 @@ export async function reconcileTurns(o: TurnSelection, service?: RecoveryService
         });
         if (!object(drained) || drained.observationId !== result.observationId) throw new Error("Capture pending");
         applied = true;
-      }));
+      }, checkPreview));
       if (decision === "excluded" && !applied) {
         await guardedRecovery.run(key, () => service.invoke("mem::capture-drain", {
           key, discard: true, ...(prior ? { discardLegacyKey: prior } : {}),

@@ -142,8 +142,10 @@ export async function describeGraphNode(
   const props = node.properties ?? {};
   const structural = typeof props.source === "string"
     ? { source: props.source, ...(typeof props.sourceFile === "string" ? { sourceFile: props.sourceFile } : {}) } : null;
+  // Optional provenance can exhaust bytes without changing the graph.
+  // Still verify the generation and index revision before returning any page.
+  if (!await reader.finish({ allowPartial: true })) return { graphIndex: { status: "changed" }, error: "Graph changed during retrieval; retry the request." };
   const truncated = Boolean(page.cursor || options.cursor || reader.exhausted || node.indexIncomplete);
-  if (!await reader.finish()) return { graphIndex: { status: "changed" }, error: "Graph changed during retrieval; retry the request." };
   const degree = truncated ? page.total : relations.length;
   return {
     node: { ...node, sourceObservationIds: observationIds.filter((id) => node.sourceObservationIds.includes(id)) },

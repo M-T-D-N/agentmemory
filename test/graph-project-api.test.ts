@@ -64,14 +64,35 @@ it.each(["current", "untagged"])("R26 scopes %s memory candidates before the gra
       const id = "m" + i;
       const project = i === 26 ? "p" : "q";
       const memory = { id, project, isLatest: true, concepts: [name], files: [], createdAt: "2026-01-01",
-        title: name, type: "decision", content: i === 26 ? "one" : name.repeat(2) + " " + name };
+        title: name, type: "fact" as const, sessionIds: [], strength: 1, version: 1, updatedAt: "2026-01-01", content: i === 26 ? "one" : name.repeat(2) + " " + name };
       await kv.set(KV.memories, id, memory);
-      index.add(memoryToObservation(memory as Parameters<typeof memoryToObservation>[0]), "memory",
+      index.add(memoryToObservation(memory), "memory",
         indexMode === "current" ? project : undefined);
     }
     expect(index.search(name, 25, "memory").map(m => m.obsId)).not.toContain("m26");
     expect(await call("api::graph-node", { headers: {}, query_params: { id: "same", project: "p" } }))
       .toMatchObject({ status_code: 200, body: { provenance: { memories: [{ id: "m26", project: "p" }] } } });
+  } finally { index.clear(); }
+});
+
+it("keeps verified node details when optional memory lookups exhaust the byte budget", async () => {
+  const { kv, call } = fixture();
+  const { getSearchIndex } = await import("../src/functions/search.js");
+  const { memoryToObservation } = await import("../src/state/memory-utils.js");
+  const index = getSearchIndex();
+  vi.stubEnv("AGENTMEMORY_GRAPH_SCOPE", "project");
+  const name = "LookupBudgetWidget";
+  await persistGraphRecords(kv, [{ ...node("p"), name }], []);
+  index.clear();
+  try {
+    for (let i = 0; i < 40; i++) {
+      const memory = { id: "legacy" + i, project: "q", isLatest: true, concepts: [name], files: [],
+        createdAt: "2026-01-01", title: name, type: "fact" as const, sessionIds: [], strength: 1, version: 1, updatedAt: "2026-01-01", content: "text" };
+      await kv.set(KV.memories, memory.id, { ...memory, content: "x".repeat(60 * 1024) });
+      index.add(memoryToObservation(memory), "memory");
+    }
+    expect(await call("api::graph-node", { headers: {}, query_params: { id: "same", project: "p" } }))
+      .toMatchObject({ status_code: 200, body: { node: { name }, provenance: { truncated: true, memories: [] } } });
   } finally { index.clear(); }
 });
 
@@ -317,7 +338,7 @@ it.each(["finite end", "revision", "revision since checkpoint", "new"])(
     const { kv, call } = fixture("peer");
     const revision = kind.startsWith("revision");
     const since = kind === "revision since checkpoint" ? "2026-03-01" : undefined;
-    const row = { id: "e", type: "uses", sourceNodeId: "same", targetNodeId: "b", weight: 1, isLatest: true,
+    const row = { id: "e", type: "uses" as const, sourceNodeId: "same", targetNodeId: "b", weight: 1, isLatest: true,
       createdAt: "2026-01-01", sourceObservationIds: ["original"],
       tvalidEnd: kind === "finite end" ? "2026-03-10" : undefined };
     await persistGraphDelta(kv, [], [row]);
@@ -355,7 +376,7 @@ it.each(["finite end", "revision", "revision since checkpoint", "new"])(
 );
 
 it("R16-F02 requires v2 for dependencies created at or before the checkpoint", () => {
-  const row = { id: "e", type: "uses", sourceNodeId: "same", targetNodeId: "b", weight: 1,
+  const row = { id: "e", type: "uses" as const, sourceNodeId: "same", targetNodeId: "b", weight: 1,
     createdAt: "2026-01-01", sourceObservationIds: [] };
   const created = Date.parse(row.createdAt);
   expect(requiresGraphSyncV2([], [row], created - 1)).toBe(false);
@@ -367,7 +388,7 @@ it.each(["closed", "closedAt", "bound", "legacy", "edgeEvidence", "nodeEvidence"
   "R15-F03 blocks legacy global bounded exports and pushes for %s", async kind => {
     const { kv, call } = fixture("peer");
     const stamp = "2026-03-01";
-    const row = { id: "e", type: "uses", sourceNodeId: "same", targetNodeId: "b", weight: 1,
+    const row = { id: "e", type: "uses" as const, sourceNodeId: "same", targetNodeId: "b", weight: 1,
       createdAt: stamp, sourceObservationIds: [], isLatest: kind !== "closed" && kind !== "legacy",
       closedAt: kind === "closedAt" ? stamp : undefined,
       validityBound: kind === "bound" ? stamp : undefined,
@@ -396,7 +417,7 @@ it.each(["closed", "closedAt", "bound", "legacy", "edgeEvidence", "nodeEvidence"
 it.each(["push", "pull"])("R26 backfills omitted graph scopes on %s without rewinding memories", async direction => {
   const local = fixture("peer"), remote = fixture("peer");
   const [source, target] = direction === "push" ? [local, remote] : [remote, local];
-  const edge = { id: "e", type: "uses", sourceNodeId: "same", targetNodeId: "b", weight: 1,
+  const edge = { id: "e", type: "uses" as const, sourceNodeId: "same", targetNodeId: "b", weight: 1,
     createdAt: "2026-02-01", updatedAt: "2026-03-01", sourceObservationIds: [] };
   await persistGraphRecords(target.kv, [], [edge]);
   await persistGraphRecords(source.kv, [], [{ ...edge, isLatest: false, closedAt: "2026-03-05", supersededBy: "next" }]);
@@ -429,7 +450,7 @@ it.each(["push", "pull"])("R26 backfills omitted graph scopes on %s without rewi
 it.each(["push", "pull"])("R15-F03 negotiates v2 global bounded %s between current peers", async direction => {
   const local = fixture("peer"), remote = fixture("peer");
   const [source, target] = direction === "push" ? [local, remote] : [remote, local];
-  const row = { id: "e", type: "uses", sourceNodeId: "same", targetNodeId: "b", weight: 1,
+  const row = { id: "e", type: "uses" as const, sourceNodeId: "same", targetNodeId: "b", weight: 1,
     createdAt: "2026-02-01", updatedAt: "2026-03-01", sourceObservationIds: [] };
   await persistGraphRecords(target.kv, [], [row]);
   await persistGraphRecords(source.kv, [], [{ ...row, isLatest: false, closedAt: "2026-03-05", supersededBy: "e2" }]);
@@ -556,7 +577,7 @@ it.each(["global", "project"])("restarts only the same superseded revision at of
 it("R26 admits a fresh invalidation even when replacement wins the initial checkpoint read", async () => {
   const { kv, call, intercept } = fixture();
   vi.stubEnv("AGENTMEMORY_GRAPH_SCOPE", "project");
-  const memory = { id: "m", project: "p", version: 1, isLatest: false, sourceObservationIds: ["obs"] };
+  const memory = { id: "m", project: "p", createdAt: "2026-01-01", updatedAt: "2026-01-02", version: 1, isLatest: false, sourceObservationIds: ["obs"] };
   const row = { ...node("p"), sourceObservationIds: ["obs"] };
   const { cascadeRevision } = await import("../src/state/memory-utils.js");
   await kv.set(KV.memories, "m", memory);
@@ -582,7 +603,7 @@ it.each([1, 66])("R26 retains the first invalidation on replacement after a batc
   const { kv, call, intercept } = fixture();
   vi.stubEnv("AGENTMEMORY_GRAPH_SCOPE", "project");
   const obs = Array.from({ length: count }, (_, i) => "obs-" + i);
-  const memory = { id: "m", project: "p", version: 1, isLatest: false, sourceObservationIds: obs };
+  const memory = { id: "m", project: "p", createdAt: "2026-01-01", updatedAt: "2026-01-02", version: 1, isLatest: false, sourceObservationIds: obs };
   const row = { ...node("p"), sourceObservationIds: [obs[0]] };
   const { cascadeRevision } = await import("../src/state/memory-utils.js");
   await kv.set(KV.memories, "m", memory);
@@ -1060,7 +1081,7 @@ it("R18 CR1 defers partition lookup faults against the pinned project generation
 
 it.each(["write", "delete"])("R18 CR2 stale cascade cannot %s over a replacement checkpoint", async action => {
   const { kv, call, intercept } = fixture();
-  const old = { id: "m", version: 1, isLatest: false, sourceObservationIds: action === "write" ? ["x"] : [] };
+  const old = { id: "m", createdAt: "2026-01-01", updatedAt: "2026-01-02", version: 1, isLatest: false, sourceObservationIds: action === "write" ? ["x"] : [] };
   await kv.set(KV.memories, "m", old);
   const replacement = { ...old, version: 2 };
   const { cascadeRevision } = await import("../src/state/memory-utils.js");

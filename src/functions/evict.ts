@@ -209,8 +209,7 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
             }
           }
           if (summarized && !receipt) continue;
-          if (dryRun) {
-            if (cooperative) protectedSessions.add(session.id);
+          if (dryRun && !cooperative) {
             stats.staleSessions++;
           } else {
             const observations = await kv
@@ -239,6 +238,15 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
             const hasCompressedObservations = observations.some(
               isCompressedObservation,
             );
+            if (dryRun) {
+              // A drained, admitted recovery needs no further extraction.
+              // Preview its observation deletions just like the real sweep.
+              if (hasCompressedObservations && !(summarized && receipt?.admitted)) {
+                protectedSessions.add(session.id);
+              }
+              if (hasCompressedObservations || observations.length === 0) stats.staleSessions++;
+              continue;
+            }
             if (hasCompressedObservations) {
               if (cooperative) protectedSessions.add(session.id);
               if (summarized && receipt?.admitted) {
@@ -404,6 +412,9 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
                 removed = await removeObservation(o.sessionId, o, (current) =>
                   JSON.stringify(current) === JSON.stringify(o),
                 );
+                // An edit invalidates the priority order. Defer this project
+                // until the next sweep instead of deleting a higher-ranked row.
+                if (removed === null && !protectedSessions.has(o.sessionId)) break;
                 if (removed !== null) excess--; // Already absent also satisfies the cap.
                 if (!removed) continue;
                 stats.capEvictions++;

@@ -619,6 +619,47 @@ it("R7 does not delete an extra record after a lost cap deletion acknowledgement
   expect(await f.kv.list(KV.observations("live"))).toHaveLength(2);
 });
 
+it("R8 never substitutes a higher priority victim for a concurrently edited row", async () => {
+  const f = await setup(provider());
+  registerEvictFunction(f.sdk as never, f.kv);
+  await f.add("live", "a", "b");
+  const scope = KV.observations("live");
+  await f.kv.update(scope, "b", [{ type: "set", path: "importance", value: 8 }]);
+  await f.kv.set(KV.config, "eviction", { maxObservationsPerProject: 1 });
+  let edited = false;
+  f.state.intercept(async (fn, p) => {
+    if (!edited && fn === "state::get" && p.scope === scope && p.key === "a") {
+      edited = true;
+      await f.kv.update(scope, "a", [{ type: "set", path: "title", value: "compressed" }]);
+    }
+  });
+  const evict = f.handlers.get("mem::evict")!;
+  expect(await evict({})).toMatchObject({ capEvictions: 0 });
+  expect(edited).toBe(true);
+  expect(await f.kv.get(scope, "a")).toMatchObject({ title: "compressed" });
+  expect(await f.kv.get(scope, "b")).toMatchObject({ importance: 8 });
+  expect(await evict({})).toMatchObject({ capEvictions: 1 });
+  expect(await f.kv.list(scope)).toMatchObject([{ id: "b" }]);
+});
+
+it.each(["low", "cap"])("R8 preview matches the %s sweep after graph recovery drains", async reason => {
+  const f = await recoveryFixture();
+  if (reason === "cap") await f.kv.set(KV.config, "eviction", { maxObservationsPerProject: 1 });
+  else await f.kv.update(KV.observations(f.id), "a", [
+    { type: "set", path: "importance", value: 1 },
+    { type: "set", path: "timestamp", value: "2020-01-01T00:00:00Z" },
+  ]);
+  expect(await f.evict()).toMatchObject({ staleSessions: 0 });
+  const preview = () => f.handlers.get("mem::evict")!({ dryRun: true });
+  expect(await preview()).toMatchObject({ staleSessions: 0, lowImportanceObs: 0, capEvictions: 0 });
+  for (let i = 0; i < 4; i++) await f.resume();
+  const expected = { staleSessions: 1, lowImportanceObs: Number(reason === "low"), capEvictions: Number(reason === "cap") };
+  expect(await preview()).toMatchObject(expected);
+  expect(await f.kv.list(KV.observations(f.id))).toHaveLength(2);
+  expect(await f.evict()).toMatchObject(expected);
+  expect(await f.kv.list(KV.observations(f.id))).toHaveLength(1);
+});
+
 it("protects queued recovery inputs from ordinary observation eviction", async () => {
   const f = await recoveryFixture();
   await f.kv.update(KV.observations(f.id), "a", [

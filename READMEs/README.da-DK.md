@@ -13,10 +13,10 @@
 </p>
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/tags/light/stat-tools.svg"><img src="../assets/tags/stat-tools.svg" alt="54 MCP-værktøjer" height="38" /></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/tags/light/stat-tools.svg"><img src="../assets/tags/stat-tools.svg" alt="57 MCP-værktøjer" height="38" /></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/tags/light/stat-hooks.svg"><img src="../assets/tags/stat-hooks.svg" alt="12 automatiske hooks" height="38" /></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/tags/light/stat-deps.svg"><img src="../assets/tags/stat-deps.svg" alt="0 eksterne databaser" height="38" /></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/tags/light/stat-tests.svg"><img src="../assets/tags/stat-tests.svg" alt="7,600+ beståede tests" height="38" /></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/tags/light/stat-tests.svg"><img src="../assets/tags/stat-tests.svg" alt="7,700+ beståede tests" height="38" /></picture>
 </p>
 
 <p align="center">
@@ -846,17 +846,17 @@ Den normale npm-installation inkluderer den valgfrie `@huggingface/transformers`
 
 <h2 id="mcp-server"><picture><source media="(prefers-color-scheme: dark)" srcset="../assets/tags/light/section-mcp.svg"><img src="../assets/tags/section-mcp.svg" alt="MCP-server" height="32" /></picture></h2>
 
-54 værktøjer, 6 ressourcer, 3 prompts og 18 skills.
+57 værktøjer, 6 ressourcer, 3 prompts og 18 skills.
 
 > [`@agentmemory/mcp`](../plugin/skills/agentmemory-mcp-tools/SKILL.md#transports) → `AGENTMEMORY_URL` → `tools/list` · [`AGENTMEMORY_FORCE_PROXY=1`](../plugin/skills/agentmemory-mcp-tools/TROUBLESHOOTING.md)
 
-### 54 værktøjer
+### 57 værktøjer
 
 <!-- mcp-visibility -->
 | [MCP](../plugin/skills/agentmemory-mcp-tools/REFERENCE.md) | `tools/list` |
 | --- | ---: |
-| `AGENTMEMORY_TOOLS=all` | 48 |
-| `AGENTMEMORY_TOOLS=all` + `AGENTMEMORY_SLOTS=true` | 54 |
+| `AGENTMEMORY_TOOLS=all` | 51 |
+| `AGENTMEMORY_TOOLS=all` + `AGENTMEMORY_SLOTS=true` | 57 |
 | `AGENTMEMORY_TOOLS=core` | 9 |
 | [`/agentmemory/workspace/mcp`](../docs/workspaces.md#connect-an-mcp-client) | 14 |
 | [`@agentmemory/mcp`](../plugin/skills/agentmemory-mcp-tools/SKILL.md#transports) · `standalone.json` | 7 |
@@ -1173,7 +1173,7 @@ Den fulde reference er [`.env.example`](../.env.example) med legitimationsoplysn
 
 <h2 id="api"><picture><source media="(prefers-color-scheme: dark)" srcset="../assets/tags/light/section-api.svg"><img src="../assets/tags/section-api.svg" alt="API" height="32" /></picture></h2>
 
-149 endpoints på port `3111`. REST API'et binder til `127.0.0.1` som standard. Beskyttede endpoints kræver `Authorization: Bearer <secret>`, og mesh-sync-endpoints kræver en eksplicit sat `AGENTMEMORY_SECRET` på begge peers.
+151 endpoints på port `3111`. REST API'et binder til `127.0.0.1` som standard. Beskyttede endpoints kræver `Authorization: Bearer <secret>`, og mesh-sync-endpoints kræver en eksplicit sat `AGENTMEMORY_SECRET` på begge peers.
 
 **Autentificering er slået til som standard.** Hvis `AGENTMEMORY_SECRET` hverken er sat i shellen eller i `~/.agentmemory/.env`, opretter CLI’en en tilfældig hemmelighed ved første start i `~/.agentmemory/secret` og en kopi med navnet `secret` i den valgte datamappe, med filtilstanden `0600`. Ved lokale forbindelser kan blandt andet følgende klienter læse hemmeligheden fra filen: CLI’en, viewer, hooks under `plugin/scripts`, MCP-serveren og `@agentmemory/mcp`-shimmen, konfigurationerne skrevet af `agentmemory connect`, og de medfølgende OpenCode-, Pi-, OpenClaw- og filesystem-watcher-integrationer. Den lagrede secret sendes kun til loopback-URL’er (`localhost`, `127.0.0.0/8`, `::1`). En eksplicit `AGENTMEMORY_SECRET` vinder altid, og eksterne klienter skal have den i deres miljø. Docker-self-hosting fra repositoryet og `deploy/`-entrypoints genererer og eksporterer deres egen secret.
 
@@ -1263,7 +1263,7 @@ curl -fsS -X POST http://localhost:3111/agentmemory/graph/compact -H "Authorizat
 ```bash
 npm run dev               # Hot reload
 npm run build             # Production build
-npm test                  # 7,600+ tests
+npm test                  # 7,700+ tests
 npm run test:integration  # API tests (requires running services)
 ```
 

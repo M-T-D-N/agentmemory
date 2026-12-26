@@ -9,6 +9,7 @@ import { addSessionToProjectIndex } from "../state/session-index.js";
 import { indexObservationSession } from "../state/obs-index.js";
 import { scrubRecord } from "./privacy.js";
 import { DedupMap, recordDedupSkip } from "./dedup.js";
+import { blocked } from "./lifecycle.js";
 import { afterKeyedLock, withKeyedLock } from "../state/keyed-mutex.js";
 import { codexTurnsEnabled, MAX_IMPORT_OBS_PER_SESSION, getAgentId, getEnvVar, getFinalizeIdleMs, isAutoCompressEnabled } from "../config.js";
 import { buildSyntheticCompression } from "./compress-synthetic.js";
@@ -19,7 +20,7 @@ import { unindexObservationSession } from "../state/obs-index.js";
 import { safeAudit } from "./audit.js";
 import { SESSION_OWNER_ERROR, sessionOwnerConflict } from "./session-owner.js";
 import { logger } from "../logger.js";
-import { saveImageToDisk } from "../utils/image-store.js";
+import { saveAndReferenceImage } from "./image-refs.js";
 import { readTurnText, writeTurnText, withoutObservationSource, reclaimObsoleteTurnPages } from "./observation-source.js";
 import { budgetLiveObservationSource } from "./observation-source-budget.js";
 import { observationEmbedText } from "../state/memory-utils.js";
@@ -332,6 +333,11 @@ export function registerObserveFunction(
         if (durable && payload.captureAcceptedAt && await wasForgotten(kv, payload.sessionId, payload.captureAcceptedAt)) {
           return { success: false, code: "session_forgotten" };
         }
+        const decision = await blocked(kv, payload.project ?? "", payload.sessionId, obsId, payload);
+        if (decision) {
+          const code = decision === "held" ? "archived_source" : "replay_blocked";
+          return { success: false, code, error: code };
+        }
         // In isolated mode, even a replay can update the index or consume a live prompt.
         const owner = isolated ? await kv.get<Session>(KV.sessions, payload.sessionId) : undefined;
         if (sessionOwnerConflict(owner, payload.project ?? "", requestAgentId)) {
@@ -375,10 +381,8 @@ export function registerObserveFunction(
         }
 
         if (pendingImageData && (pendingImageData.startsWith("data:image/") || pendingImageData.startsWith("iVBORw0KGgo") || pendingImageData.startsWith("/9j/"))) {
-          const { filePath, bytesWritten } = await saveImageToDisk(pendingImageData);
+          const { filePath, bytesWritten } = await saveAndReferenceImage(kv, pendingImageData);
           raw.imageData = filePath;
-          const { incrementImageRef } = await import("./image-refs.js");
-          await incrementImageRef(kv, filePath);
           sdk.trigger({
             function_id: "mem::disk-size-delta",
             payload: { deltaBytes: bytesWritten },

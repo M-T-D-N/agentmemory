@@ -2,7 +2,7 @@
   "version": "0.9.40",
   "facts": {
     "mcpTools": [
-      "54"
+      "57"
     ],
     "coreTools": [
       "9"
@@ -11,7 +11,7 @@
       "7"
     ],
     "restEndpoints": [
-      "149"
+      "151"
     ],
     "skills": [
       "18"
@@ -20,22 +20,22 @@
       "12"
     ],
     "tests": [
-      "7600+"
+      "7700+"
     ],
     "functions": [
-      "329"
+      "333"
     ],
     "sourceFiles": [
-      "308"
+      "311"
     ],
     "loc": [
-      "77000"
+      "79000"
     ],
     "kvScopes": [
-      "75"
+      "77"
     ],
     "defaultTools": [
-      "48"
+      "51"
     ],
     "workspaceTools": [
       "14"

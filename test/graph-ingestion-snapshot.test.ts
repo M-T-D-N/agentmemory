@@ -100,6 +100,28 @@ afterEach(() => {
 });
 
 describe("Git snapshot ingestion", () => {
+  it.each(["snapshot", "merge", "skip"] as const)("R5 preflights a pending graph transition before %s writes", async method => {
+    const r = await setup();
+    const { GRAPH_TRANSITION } = await import("../src/state/graph-generation.js");
+    const { createImporter } = await import("../src/functions/export-import.js");
+    const owner = "f".repeat(64);
+    await r.kv.set(KV.lifecycle, "active", true);
+    await r.kv.set(KV.lifecycle, GRAPH_TRANSITION, owner);
+    await r.kv.set(KV.lifecycle, owner, { phase: "moving", rows: [{ scope: KV.graphNodes, id: "unrelated" }] });
+    const key = method === "skip" ? "new" : "existing";
+    const live = memory("existing", "live");
+    await r.kv.set(KV.memories, live.id, live);
+    const data: import("../src/types.js").ExportData = { version: VERSION, exportedAt: timestamp, memories: [memory(key, "overwrite")],
+      sessions: [], observations: {}, summaries: [], graphNodes: [node("incoming")] };
+    const result = method === "snapshot"
+      ? await r.call("mem::snapshot-restore", { commitHash: r.archive(data), mode: "merge" })
+      : await createImporter(r.kv)({ exportData: data, strategy: method });
+    expect(await r.kv.get(KV.memories, live.id)).toEqual(live);
+    expect(await r.kv.get(KV.memories, "new")).toBeNull();
+    expect(result).toMatchObject({ success: false, error: "archive_in_progress" });
+    expect(await r.kv.get(KV.graphNodes, "incoming")).toBeNull();
+  });
+
   it.each(["merge", "replace"])("preserves CRLF turn bytes under Git text attributes on %s", async mode => {
     const r = await setup();
     r.archive({});
@@ -461,6 +483,23 @@ describe("Git snapshot ingestion", () => {
       expect(await r.call("mem::routine-status", { runId: after.run.id })).toMatchObject({ success: true });
       expect(await history()).toEqual(["old"]);
       expect((await images()).sort()).toEqual(["obs-new", "obs-old"]);
+    });
+
+    it("claims snapshot bytes before replaying a pending last-owner release", async () => {
+      const r = await setup();
+      await seed(r.kv);
+      const { digest } = await import("../src/functions/lifecycle.js");
+      const { filePath } = await saveImageToDisk(Buffer.from("reclaimed").toString("base64"));
+      await r.kv.set(KV.observations("session"), "obs-file", { ...observation("obs-file", "photo"), imageRef: filePath });
+      await incrementImageRef(r.kv, filePath);
+      const { snapshot } = await r.call("mem::snapshot-create");
+      await r.kv.delete(KV.observations("session"), "obs-file");
+      await r.kv.set(KV.lifecycle, "image-pending:" + digest(filePath),
+        { ownerId: "obs-file", releaseKey: "release", remaining: 0 });
+      expect(await r.call("mem::snapshot-restore", { commitHash: snapshot.commitHash, mode: "replace" })).toMatchObject({ success: true });
+      expect(await r.kv.get(KV.lifecycle, "release")).toEqual({ done: true });
+      expect(await r.kv.get(KV.imageRefs, filePath)).toBe(1);
+      expect(existsSync(filePath)).toBe(true);
     });
 
     it("makes images searchable again when the undo commit is merged instead", async () => {

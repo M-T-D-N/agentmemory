@@ -83,9 +83,9 @@ can discover all 18 bundled skills with `skills/list` over personal stdio or
 HTTP at `/agentmemory/mcp`. Loading instructions grants no additional permissions.
 Automatic session capture still requires a native integration or hooks.
 
-Check `tools/list` for available tools. The daemon advertises 48 tools by default.
+Check `tools/list` for available tools. The daemon advertises 51 tools by default.
 Set `AGENTMEMORY_TOOLS=all` and `AGENTMEMORY_SLOTS=true` on the daemon for all
-54 tools, or `AGENTMEMORY_TOOLS=core` for 9 essentials. Restart the daemon and
+57 tools, or `AGENTMEMORY_TOOLS=core` for 9 essentials. Restart the daemon and
 reconnect after changes. Workspace connections expose 14 workspace tools
 separately and do not serve personal skills.
 

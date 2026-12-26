@@ -1,4 +1,5 @@
-import { TriggerAction, type IIIClient } from "iii-sdk";
+import type { IIIClient } from "iii-sdk";
+import { getImageRefCount, imageRemovalReporter } from "./image-refs.js";
 import { StateKV } from "../state/kv.js";
 import { readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
@@ -43,6 +44,13 @@ export function registerImageQuotaCleanup(sdk: IIIClient, kv: StateKV): void {
         let totalToFree = totalSize - limit;
         let evicted = 0;
         let freedBytes = 0;
+        const report = imageRemovalReporter(sdk);
+        const removed = (bytes: number) => {
+          totalToFree -= bytes;
+          freedBytes += bytes;
+          evicted++;
+          report(bytes);
+        };
 
         for (const f of fileStats) {
           if (totalToFree <= 0) break;
@@ -54,8 +62,7 @@ export function registerImageQuotaCleanup(sdk: IIIClient, kv: StateKV): void {
           await withKeyedLock(`imgRef:${f.filePath}`, async () => {
             let refCount: number;
             try {
-              const { getImageRefCount } = await import("./image-refs.js");
-              refCount = await getImageRefCount(kv, f.filePath);
+              refCount = await getImageRefCount(kv, f.filePath, removed);
             } catch (err) {
               // Fail-closed: if we cannot determine refCount we must NOT
               // delete the image. Previously we let refCount fall through
@@ -72,16 +79,14 @@ export function registerImageQuotaCleanup(sdk: IIIClient, kv: StateKV): void {
               return;
             }
 
-            const { deletedBytes } = await deleteImage(f.filePath);
-            if (deletedBytes > 0) {
-              sdk.trigger({
-                function_id: "mem::disk-size-delta",
-                payload: { deltaBytes: -deletedBytes },
-                action: TriggerAction.Void(),
+            try {
+              const { deletedBytes } = await deleteImage(f.filePath);
+              if (deletedBytes > 0) removed(deletedBytes);
+            } catch (err) {
+              logger.warn("Skipping unavailable image during quota cleanup", {
+                filePath: f.filePath,
+                error: err instanceof Error ? err.message : String(err),
               });
-              totalToFree -= deletedBytes;
-              freedBytes += deletedBytes;
-              evicted++;
             }
           });
         }

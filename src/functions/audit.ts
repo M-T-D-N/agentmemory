@@ -192,6 +192,26 @@ function reportListenerFailure(err: unknown): void {
   logger.warn("Audit listener failed", { error: err instanceof Error ? err.message : String(err) });
 }
 
+const notified = new WeakMap<StateKV, Set<string>>();
+
+function notifyAudit(kv: StateKV, entry: AuditEntry, stable: boolean) {
+  if (stable) {
+    let ids = notified.get(kv);
+    if (!ids) notified.set(kv, ids = new Set<string>());
+    if (ids.has(entry.id)) return;
+    if (ids.size >= 4096) ids.delete(ids.values().next().value!);
+    ids.add(entry.id);
+  }
+  const listeners = auditRecordedListener ? [auditRecordedListener, ...auditListeners] : [...auditListeners];
+  for (const listener of listeners) {
+    try {
+      void Promise.resolve(listener(entry)).catch(reportListenerFailure);
+    } catch (err) {
+      reportListenerFailure(err);
+    }
+  }
+}
+
 export async function recordAudit(
   kv: StateKV,
   operation: AuditEntry["operation"],
@@ -200,10 +220,20 @@ export async function recordAudit(
   details: Record<string, unknown> = {},
   qualityScore?: number,
   userId?: string,
+  identity?: {id:string; timestamp:string},
 ): Promise<AuditEntry> {
+  if (identity) {
+    const month = auditMonthOf(identity.timestamp);
+    const prior = await kv.get<AuditEntry>(KV.auditMonth(month), identity.id);
+    if (prior) {
+      await markAuditMonth(kv, month);
+      notifyAudit(kv, prior, true);
+      return prior;
+    }
+  }
   const entry: AuditEntry = {
-    id: generateId("aud"),
-    timestamp: new Date().toISOString(),
+    id: identity?.id ?? generateId("aud"),
+    timestamp: identity?.timestamp ?? new Date().toISOString(),
     operation,
     userId,
     functionId,
@@ -215,14 +245,7 @@ export async function recordAudit(
   const month = auditMonthOf(entry.timestamp);
   await kv.set(KV.auditMonth(month), entry.id, entry);
   await markAuditMonth(kv, month);
-  const listeners = auditRecordedListener ? [auditRecordedListener, ...auditListeners] : [...auditListeners];
-  for (const listener of listeners) {
-    try {
-      void Promise.resolve(listener(entry)).catch(reportListenerFailure);
-    } catch (err) {
-      reportListenerFailure(err);
-    }
-  }
+  notifyAudit(kv, entry, !!identity);
   return entry;
 }
 

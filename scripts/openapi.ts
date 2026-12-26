@@ -844,6 +844,27 @@ export function buildOpenApi({ srcDir, readme, version }: OpenApiSource): Record
     }));
     if (isMcp) {
       if (route.method === "POST") operation.requestBody = mcpRequestBody(index);
+    } else if (["api::archive", "api::forget-plan", "api::forget"].includes(route.functionId)) {
+      const text = { type: "string", minLength: 1, pattern: "^\\S(?:[\\s\\S]*\\S)?$" };
+      const common = { sessionId: text, project: text, fingerprint: text, requestId: text };
+      const schema = route.functionId === "api::archive" ? {
+        type: "object", additionalProperties: false,
+        properties: { ...common, id: text, action: { type: "string", enum: ["archive", "restore"] },
+          entityType: { type: "string", enum: ["memory", "session", "observation", "node", "edge"] } },
+        required: ["id", "project", "action", "entityType", "requestId"],
+        allOf: [
+          { if: { properties: { entityType: { const: "observation" } } }, then: { required: ["sessionId"] } },
+          { if: { properties: { action: { const: "restore" } } }, then: { required: ["fingerprint"] } },
+        ],
+      } : {
+        type: "object", additionalProperties: false,
+        properties: { ...common, memoryId: text, observationIds: { type: "array", minItems: 1, items: text },
+          dryRun: { type: "boolean" }, repairEmpty: { type: "boolean" }, replacement: { type: "object" } },
+        anyOf: [{ required: ["sessionId"] }, { required: ["memoryId"] }],
+        dependentRequired: { observationIds: ["sessionId"] },
+        if: { required: ["replacement"] }, then: { required: ["repairEmpty"], properties: { repairEmpty: { const: true } } },
+      };
+      operation.requestBody = { required: true, content: { "application/json": { schema } } };
     } else if (route.functionId === "api::workspace") {
       operation.requestBody = {
         required: true,

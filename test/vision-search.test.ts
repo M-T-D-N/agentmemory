@@ -84,6 +84,7 @@ describe("vision-search", () => {
     expect(res.dimensions).toBe(3);
     const stored = await kv.list(KV.imageEmbeddings);
     expect(stored.length).toBe(1);
+    expect(await visionSearch({ queryText: "login" })).toMatchObject({ results: [] });
   });
 
   it("rejects imageRef outside the managed image store", async () => {
@@ -98,11 +99,18 @@ describe("vision-search", () => {
     expect(res.error).toMatch(/not registered/);
   });
 
+  async function embedOwned(imageRef: string) {
+    const sessionId = "fixture";
+    const observationId = "obs_" + imageRef.split(/[\\/]/).at(-1);
+    await kv.set(KV.observations(sessionId), observationId, { id: observationId, sessionId, imageRef });
+    await visionEmbed({ imageRef, sessionId, observationId });
+  }
+
   it("text query ranks the matching image first", async () => {
     for (const r of [LOGIN_REF, DASH_REF, OTHER_REF]) await seedRef(r);
-    await visionEmbed({ imageRef: LOGIN_REF });
-    await visionEmbed({ imageRef: DASH_REF });
-    await visionEmbed({ imageRef: OTHER_REF });
+    await embedOwned(LOGIN_REF);
+    await embedOwned(DASH_REF);
+    await embedOwned(OTHER_REF);
 
     const res = (await visionSearch({ queryText: "the login form", topK: 3 })) as {
       success: boolean;
@@ -116,8 +124,8 @@ describe("vision-search", () => {
   it("image-to-image query finds the same image first", async () => {
     await seedRef(LOGIN_REF);
     await seedRef(DASH_REF);
-    await visionEmbed({ imageRef: LOGIN_REF });
-    await visionEmbed({ imageRef: DASH_REF });
+    await embedOwned(LOGIN_REF);
+    await embedOwned(DASH_REF);
 
     const res = (await visionSearch({ queryImageRef: LOGIN_REF, topK: 2 })) as {
       success: boolean;
@@ -135,9 +143,9 @@ describe("vision-search", () => {
 
   it("accepts `limit` as an alias for topK", async () => {
     for (const r of [LOGIN_REF, DASH_REF, OTHER_REF]) await seedRef(r);
-    await visionEmbed({ imageRef: LOGIN_REF });
-    await visionEmbed({ imageRef: DASH_REF });
-    await visionEmbed({ imageRef: OTHER_REF });
+    await embedOwned(LOGIN_REF);
+    await embedOwned(DASH_REF);
+    await embedOwned(OTHER_REF);
 
     const res = (await visionSearch({ queryText: "the login form", limit: 2 })) as {
       success: boolean;
@@ -149,9 +157,9 @@ describe("vision-search", () => {
 
   it("prefers topK when both topK and limit are given", async () => {
     for (const r of [LOGIN_REF, DASH_REF, OTHER_REF]) await seedRef(r);
-    await visionEmbed({ imageRef: LOGIN_REF });
-    await visionEmbed({ imageRef: DASH_REF });
-    await visionEmbed({ imageRef: OTHER_REF });
+    await embedOwned(LOGIN_REF);
+    await embedOwned(DASH_REF);
+    await embedOwned(OTHER_REF);
 
     const res = (await visionSearch({ queryText: "the login form", topK: 1, limit: 3 })) as {
       results: Array<{ imageRef: string }>;
@@ -258,7 +266,7 @@ describe("vision-search", () => {
 
   it("clamps NaN/fractional topK to a valid integer", async () => {
     await seedRef(LOGIN_REF);
-    await visionEmbed({ imageRef: LOGIN_REF });
+    await embedOwned(LOGIN_REF);
     const resNan = (await visionSearch({ queryText: "x", topK: Number.NaN })) as {
       success: boolean;
       results: unknown[];

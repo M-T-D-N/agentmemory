@@ -804,6 +804,9 @@ export interface AuditEntry {
     | "compress"
     | "remember"
     | "forget"
+    | "archive"
+    | "restore"
+    | "repair"
     | "evolve"
     | "consolidate"
     | "share"
@@ -1218,3 +1221,17 @@ export interface StateScope {
 }
 
 export type StateScopeKey = keyof StateScope;
+
+export interface ArchiveManifest {
+  project: string;
+  generation: string | null;
+  fingerprint: string;
+  op: string;
+  input: string;
+  phase: "moving" | "hidden" | "restoring";
+  rows: Array<{
+    scope: string; id: string; hash: string; mask?: unknown;
+    /** A null identity records a missing endpoint in a partial import. */
+    endpoints?: Array<{ id: string; project: string; identity: string | null }>;
+  }>;
+}

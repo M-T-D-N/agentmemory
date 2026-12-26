@@ -1,0 +1,141 @@
+import { createHash } from "node:crypto";
+import { captureKey, codexTurnEventId } from "../capture/event-id.js";
+import type { StateKV } from "../state/kv.js";
+import { KV } from "../state/schema.js";
+import { withKeyedLock, withReentrantKeyedLock } from "../state/keyed-mutex.js";
+import type { ExportData, Session } from "../types.js";
+
+export function digest(value: unknown): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify(value, (_key, v) =>
+        v && typeof v === "object" && !Array.isArray(v)
+          ? Object.fromEntries(
+              Object.keys(v)
+                .sort()
+                .map((k) => [k, v[k]]),
+            )
+          : v,
+      ),
+    )
+    .digest("hex");
+}
+
+export const address = (project: string, kind: string, id: string, session = "") =>
+  digest([project, kind, session, id]);
+
+export const lifecycle = <T>(run: () => Promise<T>) => withReentrantKeyedLock("lifecycle:publish", run);
+
+// Caller holds the project lock. Do not lexically sort unrelated lock classes.
+export function lifecycleLocks<T>(
+  sessions: string[],
+  memory: string | undefined,
+  graph: boolean,
+  run: () => Promise<T>,
+) {
+  const keys = [...new Set(sessions)].sort().map((s) => "obs:" + s);
+  if (memory) keys.push("mem:remember", "mem:access:" + memory);
+  if (graph) keys.push("graph:persist");
+  const acquire = (i: number): Promise<T> =>
+    i === keys.length ? run() : withKeyedLock(keys[i]!, () => acquire(i + 1));
+  return acquire(0);
+}
+type Evidence = {
+  captureKey?: string;
+  eventId?: string;
+  codexTurn?: { turnId: string; role: string; event: string };
+};
+export function eventAddresses(project: string, session: string, row: Evidence) {
+  const keys = new Set<string>();
+  if (row.captureKey) keys.add(row.captureKey);
+  if (row.eventId) keys.add(captureKey(project, session, row.eventId));
+  if (row.codexTurn)
+    keys.add(captureKey(project, session, codexTurnEventId(project, session, row.codexTurn)));
+  return [...keys].map((key) => address(project, "event", key, session));
+}
+
+export async function blocked(
+  kv: StateKV,
+  project: string,
+  session: string,
+  id?: string,
+  row: Evidence = {},
+) {
+  if (!(await kv.get(KV.lifecycle, "active"))) return false;
+  const keys = [address(project, "session", session), ...eventAddresses(project, session, row)];
+  if (id) keys.push(address(project, "observation", id, session));
+  let held = false;
+  for (const key of keys) {
+    const decision = await kv.get<{ generation?: string; op?: string }>(KV.lifecycle, key);
+    if (decision?.op?.startsWith("forget:")) return "excluded";
+    if (decision) held = true;
+  }
+  return held ? "held" : false;
+}
+export function graphOwnerProject(row: unknown): string {
+  const owner = row as { project?: string; properties?: { project?: string } };
+  return owner.project ?? owner.properties?.project ?? "global";
+}
+
+export interface ObservationVault {
+  header: Session;
+  summary: unknown;
+  holders: string[];
+}
+
+export const sessionVault = (project: string, sid: string) => address(project, "metadata", sid);
+export const imageVault = (vault: string, image: string) => digest(["owner", vault, image]);
+
+export async function allowsArchive(kv: StateKV, data: Partial<ExportData>) {
+  if (!(await kv.get(KV.lifecycle, "active"))) return true;
+  const owners = new Map<string, string>();
+  for (const s of data.sessions ?? []) {
+    if (await blocked(kv, s.project ?? "", s.id)) return false;
+    owners.set(s.id, s.project ?? "");
+  }
+  const owner = async (sid: string) =>
+    owners.get(sid) ?? (await kv.get<{ project: string }>(KV.sessions, sid))?.project;
+  for (const [sid, rows] of Object.entries(data.observations ?? {})) {
+    const project = await owner(sid);
+    for (const row of rows) {
+      const p = (row as { project?: string }).project ?? project;
+      if (
+        p === undefined ||
+        (project !== undefined && p !== project) ||
+        (await blocked(kv, p, sid, row.id, row))
+      )
+        return false;
+    }
+  }
+  for (const summary of data.summaries ?? []) {
+    const p = await owner(summary.sessionId);
+    if (p === undefined || (await blocked(kv, p, summary.sessionId))) return false;
+  }
+  for (const [kind, rows] of [
+    ["memory", data.memories],
+    ["node", data.graphNodes],
+    ["edge", data.graphEdges],
+  ] as const) {
+    for (const row of rows ?? []) {
+      const v = row as { project?: string; properties?: { project?: string } };
+      const p = kind === "memory" ? v.project || "global" : graphOwnerProject(row);
+      // Earlier unscoped forget operations used an empty partition.
+      if (kind === "memory" && p === "global" && await kv.get(KV.lifecycle, address("", kind, row.id))) return false;
+      if (await kv.get(KV.lifecycle, address(p, kind, row.id))) return false;
+    }
+  }
+  return true;
+}
+export function exclusionGuard(kv: StateKV) {
+  return async (event: { project: string; session: string; eventId: string }, apply: () => Promise<void>) =>
+    lifecycle(async () => {
+      const key = captureKey(event.project, event.session, event.eventId);
+      const decision = await blocked(kv, event.project, event.session, "obs_turn_" + key.slice(4), {
+        captureKey: key,
+      });
+      if (decision === "held") throw Error("archived_source");
+      if (decision === "excluded") return "excluded" as const;
+      await apply();
+      return "allowed" as const;
+    });
+}

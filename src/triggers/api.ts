@@ -1,3 +1,4 @@
+import { blocked } from "../functions/lifecycle.js";
 import { InvocationError, TriggerAction, type IIIClient } from "iii-sdk";
 import { workspaceRequest } from "../functions/workspace.js";
 import type { CreateRoutineInput } from "../functions/routines.js";
@@ -1275,6 +1276,8 @@ export function registerApiTriggers(
         ...(agentId ? { agentId } : {}),
       };
       const session = await withKeyedLock(`obs:${sessionId}`, async () => {
+        const decision = await blocked(kv, project, sessionId);
+        if (decision) return decision;
         const existing = await kv.get<Session>(KV.sessions, sessionId);
         if (sessionOwnerConflict(existing, project, agentId)) return null;
         const resumed = existing?.id === sessionId && existing.project === project && existing.agentId === agentId;
@@ -1297,6 +1300,10 @@ export function registerApiTriggers(
         await kv.set(KV.sessions, sessionId, merged);
         return merged;
       });
+      if (session === "held" || session === "excluded") {
+        const retryable = session === "held";
+        return { status_code: 409, body: { success: false, error: retryable ? "archived_source" : "replay_blocked", retryable } };
+      }
       if (!session) {
         return { status_code: 409, body: { error: SESSION_OWNER_ERROR } };
       }
@@ -1897,23 +1904,68 @@ export function registerApiTriggers(
     config: { api_path: "/agentmemory/remember", http_method: "POST" },
   });
 
+  function lifecycleBody(body: unknown, fields: readonly string[]) {
+    if (!body || typeof body !== "object" || Array.isArray(body)) return;
+    const prototype = Object.getPrototypeOf(body);
+    if (prototype !== Object.prototype && prototype !== null) return;
+    if (Object.keys(body).some(key => !fields.includes(key))) return;
+    return Object.fromEntries(fields.filter(key => Object.hasOwn(body, key))
+      .map(key => [key, (body as Record<string, unknown>)[key]]));
+  }
+  const forgetFields = ["project", "sessionId", "observationIds", "memoryId", "requestId", "fingerprint", "repairEmpty", "replacement", "dryRun"];
+  sdk.registerFunction("api::archive", async (req: HttpRequest<Record<string, unknown>>): Promise<Response> => {
+    const authErr = checkAuth(req, secret);
+    if (authErr) return authErr;
+    const payload = lifecycleBody(req.body, ["id", "project", "action", "entityType", "sessionId", "requestId", "fingerprint"]);
+    if (!payload) return { status_code: 400, body: { success: false, error: "invalid_archive_request" } };
+    const result = await sdk.trigger({ function_id: "mem::archive", payload }) as {success:boolean};
+    return { status_code: result.success ? 200 : String((result as {error?:string}).error).startsWith("invalid_") ? 400 : 409, body: result };
+  });
+  sdk.registerTrigger({
+    type:"http",
+    function_id:"api::archive",
+    config:{ api_path:"/agentmemory/archive", http_method:"POST" },
+  });
+
+  sdk.registerFunction("api::forget-plan", async (req: HttpRequest<Record<string, unknown>>): Promise<Response> => {
+    const authErr = checkAuth(req, secret);
+    if (authErr) return authErr;
+    const payload = lifecycleBody(req.body, forgetFields);
+    if (!payload) return { status_code: 400, body: { success: false, error: "invalid_selector" } };
+    const result = await sdk.trigger({ function_id: "mem::forget-plan", payload }) as {success:boolean};
+    return { status_code: result.success ? 200 : String((result as {error?:string}).error).startsWith("invalid_") ? 400 : 409, body: result };
+  });
+  sdk.registerTrigger({
+    type:"http",
+    function_id:"api::forget-plan",
+    config:{ api_path:"/agentmemory/forget-plan", http_method:"POST" },
+  });
+
   sdk.registerFunction("api::forget", 
     async (
       req: HttpRequest<{
         sessionId?: string;
         observationIds?: string[];
         memoryId?: string;
+        project?: string;
+        requestId?: string;
+        fingerprint?: string;
+        dryRun?: boolean;
+        repairEmpty?: boolean;
+        replacement?: import("../types.js").CompressedObservation;
       }>,
     ): Promise<Response> => {
       const authErr = checkAuth(req, secret);
       if (authErr) return authErr;
+      const payload = lifecycleBody(req.body, forgetFields);
+      if (!payload) return { status_code: 400, body: { success: false, error: "invalid_selector" } };
       if (!req.body?.sessionId && !req.body?.memoryId) {
         return {
           status_code: 400,
           body: { error: "sessionId or memoryId is required" },
         };
       }
-      const { sessionId, observationIds, memoryId } = req.body;
+      const { observationIds } = req.body;
       if (observationIds !== undefined && (
         !Array.isArray(observationIds) || observationIds.length === 0 ||
         !observationIds.every((id) => typeof id === "string" && id.trim())
@@ -1926,9 +1978,10 @@ export function registerApiTriggers(
       }
       const result = await sdk.trigger({
         function_id: "mem::forget",
-        payload: { sessionId, observationIds, memoryId },
+        payload,
       });
-      return { status_code: 200, body: result };
+      const refusal = result as {success?:boolean;error?:string};
+      return { status_code: refusal?.success === false ? refusal.error === "invalid_selector" ? 400 : 409 : 200, body: result };
     },
   );
   sdk.registerTrigger({

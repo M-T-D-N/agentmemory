@@ -31,6 +31,10 @@
       "description": "Endpoints under /agentmemory/actions"
     },
     {
+      "name": "archive",
+      "description": "Endpoints under /agentmemory/archive"
+    },
+    {
       "name": "audit",
       "description": "Endpoints under /agentmemory/audit"
     },
@@ -133,6 +137,10 @@
     {
       "name": "forget",
       "description": "Endpoints under /agentmemory/forget"
+    },
+    {
+      "name": "forget-plan",
+      "description": "Endpoints under /agentmemory/forget-plan"
     },
     {
       "name": "frontier",
@@ -730,6 +738,170 @@
           },
           "403": {
             "description": "Origin not allowed, or forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Content-Type must be application/json",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/agentmemory/archive": {
+      "post": {
+        "operationId": "postArchive",
+        "summary": "POST /agentmemory/archive",
+        "description": "POST /agentmemory/archive. Handled by the iii function `api::archive`, which calls `mem::archive`. Requires the bearer secret.",
+        "tags": [
+          "archive"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "sessionId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                  },
+                  "project": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                  },
+                  "fingerprint": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                  },
+                  "requestId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                  },
+                  "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                  },
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "archive",
+                      "restore"
+                    ]
+                  },
+                  "entityType": {
+                    "type": "string",
+                    "enum": [
+                      "memory",
+                      "session",
+                      "observation",
+                      "node",
+                      "edge"
+                    ]
+                  }
+                },
+                "required": [
+                  "id",
+                  "project",
+                  "action",
+                  "entityType",
+                  "requestId"
+                ],
+                "allOf": [
+                  {
+                    "if": {
+                      "properties": {
+                        "entityType": {
+                          "const": "observation"
+                        }
+                      }
+                    },
+                    "then": {
+                      "required": [
+                        "sessionId"
+                      ]
+                    }
+                  },
+                  {
+                    "if": {
+                      "properties": {
+                        "action": {
+                          "const": "restore"
+                        }
+                      }
+                    },
+                    "then": {
+                      "required": [
+                        "fingerprint"
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "JSON result. Its shape follows the function the endpoint calls."
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Origin not allowed, or forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
             "content": {
               "application/json": {
                 "schema": {
@@ -3827,10 +3999,51 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
-                  "memoryId": {},
-                  "observationIds": {},
-                  "sessionId": {}
+                  "sessionId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                  },
+                  "project": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                  },
+                  "fingerprint": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                  },
+                  "requestId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                  },
+                  "memoryId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                  },
+                  "observationIds": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                    }
+                  },
+                  "dryRun": {
+                    "type": "boolean"
+                  },
+                  "repairEmpty": {
+                    "type": "boolean"
+                  },
+                  "replacement": {
+                    "type": "object"
+                  }
                 },
                 "anyOf": [
                   {
@@ -3844,7 +4057,26 @@
                     ]
                   }
                 ],
-                "additionalProperties": true
+                "dependentRequired": {
+                  "observationIds": [
+                    "sessionId"
+                  ]
+                },
+                "if": {
+                  "required": [
+                    "replacement"
+                  ]
+                },
+                "then": {
+                  "required": [
+                    "repairEmpty"
+                  ],
+                  "properties": {
+                    "repairEmpty": {
+                      "const": true
+                    }
+                  }
+                }
               }
             }
           }
@@ -3882,6 +4114,176 @@
           },
           "403": {
             "description": "Origin not allowed, or forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Content-Type must be application/json",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/agentmemory/forget-plan": {
+      "post": {
+        "operationId": "postForgetPlan",
+        "summary": "POST /agentmemory/forget-plan",
+        "description": "POST /agentmemory/forget-plan. Handled by the iii function `api::forget-plan`, which calls `mem::forget-plan`. Requires the bearer secret.",
+        "tags": [
+          "forget-plan"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "sessionId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                  },
+                  "project": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                  },
+                  "fingerprint": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                  },
+                  "requestId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                  },
+                  "memoryId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                  },
+                  "observationIds": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+                    }
+                  },
+                  "dryRun": {
+                    "type": "boolean"
+                  },
+                  "repairEmpty": {
+                    "type": "boolean"
+                  },
+                  "replacement": {
+                    "type": "object"
+                  }
+                },
+                "anyOf": [
+                  {
+                    "required": [
+                      "sessionId"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "memoryId"
+                    ]
+                  }
+                ],
+                "dependentRequired": {
+                  "observationIds": [
+                    "sessionId"
+                  ]
+                },
+                "if": {
+                  "required": [
+                    "replacement"
+                  ]
+                },
+                "then": {
+                  "required": [
+                    "repairEmpty"
+                  ],
+                  "properties": {
+                    "repairEmpty": {
+                      "const": true
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "JSON result. Its shape follows the function the endpoint calls."
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Origin not allowed, or forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
             "content": {
               "application/json": {
                 "schema": {

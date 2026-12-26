@@ -1,4 +1,4 @@
-import { pinGraphState } from "../state/graph-generation.js";
+import { graphArchivePending, pinGraphState } from "../state/graph-generation.js";
 import type { IIIClient } from "iii-sdk";
 import { isUtf8 } from "node:buffer";
 import { execFile } from "node:child_process";
@@ -23,12 +23,13 @@ import { collectAll, observeSlotChanges } from "../state/kv.js";
 import type { SearchIndexRevision } from "../state/search-index.js";
 import { addSessionToProjectIndex } from "../state/session-index.js";
 import { withKeyedLock, withKeyedLocks, withReentrantKeyedLock } from "../state/keyed-mutex.js";
+import { allowsArchive, lifecycle } from "./lifecycle.js";
 import { isManagedImagePath } from "../utils/image-store.js";
 import { recordAudit, safeAudit } from "./audit.js";
 import { conflictsWithRetained, readTurnText, restoreObservation, RETAINED_CONFLICT, validateTurnTextData, validTurnText, TURN_TEXT_LIMIT, type TurnTextLoader } from "./observation-source.js";
 import { createImporter, EXPORT_COLLECTIONS } from "./export-import.js";
 import { persistGraphRecords, validateGraphRecords } from "../state/graph-ingestion.js";
-import { getImageRefCount, imageRefsOf, restoreImageRef } from "./image-refs.js";
+import { getImageRefCount, imageRefsOf, imageRemovalReporter, restoreImageRef } from "./image-refs.js";
 import { flushIndexSave, getSearchIndex, indexRecords, vectorIndexRemove } from "./search.js";
 import { nameSession } from "./session-title.js";
 import { stableStringify } from "../capture/event-id.js";
@@ -141,12 +142,13 @@ type SlotChanges = Map<string, {
 // always set back so it cannot claim work that the restored store does not hold.
 async function replaceKeyedScopes(
   kv: StateKV, keyed: KeyedRows, undo: KeyedRows, expectedKeys: Map<string, Set<string>>, slots: SlotChanges,
+  report: (deletedBytes: number) => void,
 ) {
   for (const scope of KEYED_SCOPES) {
     const rows = keyed[scope];
     if (!rows) continue;
     if (scope === KV.imageRefs) {
-      await replaceImageCounts(kv, rows, undo[scope] ?? {});
+      await replaceImageCounts(kv, rows, undo[scope] ?? {}, report);
       continue;
     }
     const before = undo[scope] ?? {};
@@ -207,10 +209,13 @@ async function hasExpectedKeys(kv: StateKV, scope: string, expected: Set<string>
 
 // Counts the images of the archived records before those are written, so a replace that
 // is interrupted leaves counts that are too high, not images that look unused.
-async function claimImageCounts(kv: StateKV, counts: Record<string, unknown>, sign: 1 | -1): Promise<void> {
+async function claimImageCounts(
+  kv: StateKV, counts: Record<string, unknown>, sign: 1 | -1, report: (deletedBytes: number) => void,
+): Promise<void> {
   for (const [ref, count] of Object.entries(counts)) {
     await withKeyedLock(`imgRef:${ref}`, async () => {
-      const next = await getImageRefCount(kv, ref) + sign * Number(count);
+      const change = sign * Number(count);
+      const next = await getImageRefCount(kv, ref, change > 0 ? "claim" : report) + change;
       if (next > 0) await kv.set(KV.imageRefs, ref, next);
       else await kv.delete(KV.imageRefs, ref);
     });
@@ -219,10 +224,13 @@ async function claimImageCounts(kv: StateKV, counts: Record<string, unknown>, si
 
 // A session that starts during the replace stays, and so do its images. What a live
 // count holds beyond the claimed and the `removed` records belongs to such a session.
-async function replaceImageCounts(kv: StateKV, counts: Record<string, unknown>, removed: Record<string, unknown>): Promise<void> {
+async function replaceImageCounts(
+  kv: StateKV, counts: Record<string, unknown>, removed: Record<string, unknown>, report: (deletedBytes: number) => void,
+): Promise<void> {
   for (const ref of new Set([...Object.keys(counts), ...await kv.listKeys(KV.imageRefs)])) {
     await withKeyedLock(`imgRef:${ref}`, async () => {
-      const added = Math.max(0, await getImageRefCount(kv, ref) - Number(removed[ref] ?? 0) - Number(counts[ref] ?? 0));
+      const current = await getImageRefCount(kv, ref, Number(counts[ref]) > 0 ? "claim" : report);
+      const added = Math.max(0, current - Number(removed[ref] ?? 0) - Number(counts[ref] ?? 0));
       const count = Number(counts[ref] ?? 0) + added;
       if (count > 0) await kv.set(KV.imageRefs, ref, count);
       else await kv.delete(KV.imageRefs, ref);
@@ -481,13 +489,14 @@ export function registerSnapshotFunction(
   async function applyArchive(archive: SnapshotArchive, undo: SnapshotArchive, slots: SlotChanges): Promise<string | null> {
     const removed: Array<Memory | CompressedObservation> = [];
     const images = archive.keyed?.[KV.imageRefs] ?? {};
-    await claimImageCounts(state, images, 1);
+    const report = imageRemovalReporter(sdk);
+    await claimImageCounts(state, images, 1, report);
     const imported = await createImporter(state, {
       undo: exportPart(undo), removed, loadTurnText: archive.loadTurnText,
     })({ exportData: exportPart(archive), strategy: "replace" });
     if (!imported.success) {
       // Refused before anything was changed.
-      await claimImageCounts(state, images, -1);
+      await claimImageCounts(state, images, -1, report);
       return ("error" in imported && imported.error) || "unknown error";
     }
     // The import published a new graph generation.
@@ -495,7 +504,7 @@ export function registerSnapshotFunction(
     const expectedKeys = new Map<string, Set<string>>();
     await replaceKeyedScopes(live, archive.keyed ?? {}, {
       ...undo.keyed, [KV.imageRefs]: countImages(removed),
-    }, expectedKeys, slots);
+    }, expectedKeys, slots, report);
     const counts = archiveCounts(archive);
     const missing: string[] = [];
     for (const [name, scope] of COUNTED_SCOPES) {
@@ -530,6 +539,8 @@ export function registerSnapshotFunction(
       const archive = await readArchive(commitHash);
       const invalid = await validateTurnTextData(archive.observations, archive.turnTextData, archive.loadTurnText);
       if (invalid) return { success: false, error: invalid };
+      if (await graphArchivePending(kv)) return { success: false, error: "archive_in_progress" };
+      if (!await allowsArchive(kv,archive)) return {success:false,error:"replay_blocked"};
       const refusal = replaceRefusal(archive);
       if (refusal) return { success: false, error: `${refusal} Nothing was changed.` };
       const counts = archiveCounts(archive);
@@ -592,12 +603,16 @@ export function registerSnapshotFunction(
 
       restoring = true;
       try {
+        return await lifecycle(async () => {
         if (mode === "replace") return await replaceWithSnapshot(data.commitHash, data.force === true);
         const kv = await pinGraphState(state);
         const archive = await readArchive(data.commitHash);
         const invalid = await validateTurnTextData(archive.observations, archive.turnTextData, archive.loadTurnText);
         if (invalid) return { success: false, error: invalid };
+        if (!await allowsArchive(kv,archive)) return {success:false,error:"replay_blocked"};
         validateGraphRecords(archive.graphNodes ?? [], archive.graphEdges ?? []);
+        if ((archive.graphNodes?.length || archive.graphEdges?.length) && await graphArchivePending(kv))
+          return { success: false, error: "archive_in_progress" };
         const memoryIds = new Set<string>();
         const observationSessions = new Map<string, string>();
         const imageVectors = archive.keyed?.[KV.imageEmbeddings] ?? {};
@@ -709,6 +724,7 @@ export function registerSnapshotFunction(
           mode: "merge" as const,
           note: "Records made after the snapshot were kept, and only sessions, observations, memories, access logs and the graph were restored. Use mode \"replace\" to return the whole store to the snapshot.",
         };
+        });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         logger.error("Snapshot restore failed", { error: msg });

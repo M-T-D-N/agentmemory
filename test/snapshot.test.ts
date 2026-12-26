@@ -32,6 +32,7 @@ vi.mock("node:util", async () => {
 });
 
 vi.mock("node:fs", () => ({
+  readFileSync: vi.fn().mockReturnValue(""),
   existsSync: vi.fn().mockReturnValue(true),
   mkdirSync: vi.fn(),
   writeFileSync: vi.fn(),
@@ -307,6 +308,40 @@ describe("Snapshot Functions", () => {
 
     expect(result.success).toBe(false);
     expect(result.error).toContain("commitHash");
+  });
+
+  it.each(["merge","replace"])("blocks an excluded snapshot before %s writes", async mode => {
+    const { registerRememberFunction } = await import("../src/functions/remember.js");
+    registerRememberFunction(sdk as never,kv as never);
+    vi.stubEnv("AGENTMEMORY_REPLAY_GUARD","true");
+    try {
+      const session={id:"s",project:"p"};
+      await kv.set(KV.sessions,"s",session);
+      expect(await sdk.trigger("mem::forget",{sessionId:"s"})).toMatchObject({success:true,deleted:1});
+      expect(await kv.get(KV.lifecycle,"active")).toBe(true);
+      snapshotContent.mockReturnValueOnce(JSON.stringify({version:"0.9.40",sessions:[session],
+        observations:{},memories:[{id:"companion"}]}));
+      const set=vi.spyOn(kv,"set");
+      expect(await sdk.trigger("mem::snapshot-restore",{commitHash:"abc1234",mode,force:true}))
+        .toMatchObject({success:false,error:"replay_blocked"});
+      expect(set).not.toHaveBeenCalled();
+      expect(await kv.get(KV.sessions,"s")).toBeNull();
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it.each(["archive","forget"])("R1-A blocks unscoped %s on restore", async action=>{
+    const {registerRememberFunction}=await import("../src/functions/remember.js");
+    registerRememberFunction(sdk as never,kv as never);
+    vi.stubEnv("AGENTMEMORY_REPLAY_GUARD","true");
+    try {
+      const row={id:"m",content:"original",isLatest:true};
+      await kv.set(KV.memories,"m",row);
+      const result=action==="archive"?await sdk.trigger("mem::archive",{entityType:"memory",action,project:"global",id:"m",requestId:"hide"}):await sdk.trigger("mem::forget",{project:"global",memoryId:"m"});
+      expect(result).toMatchObject({success:true});
+      snapshotContent.mockReturnValueOnce(JSON.stringify({version:"0.9.40",sessions:[],observations:{},memories:[row]}));
+      expect(await sdk.trigger("mem::snapshot-restore",{commitHash:"abc1234",mode:"merge"})).toMatchObject({success:false,error:"replay_blocked"});
+      expect(await kv.get(KV.memories,"m")).toBeNull();
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it("snapshot-restore loads state from commit", async () => {

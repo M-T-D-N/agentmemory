@@ -171,6 +171,7 @@ export function forgetImageHold(kv: StateKV, path: string, sessionId: string, ob
 // original order, but only publish its still-visible siblings.
 async function expandSessionOwner(
   kv: StateKV, path: string, sessionId: string, id: string, timestamp: string | undefined, owners: ImageOwner[],
+  aliases: Map<string, string>,
 ): Promise<ImageOwner[]> {
   const instant = (date?: string) => {
     const ms = Date.parse(date ?? "");
@@ -189,11 +190,14 @@ async function expandSessionOwner(
   const isLegacy = (o: ImageOwner) => !o.observationId && o.sessionId === sessionId;
   // Observation-only entries acquire their verified session in place. Keep
   // the last explicit rank if both spellings occur in a mixed-version row.
-  for (const original of owners) {
+  const ranks = new Map<string, number>();
+  for (const [rank, original] of owners.entries()) {
     if (isLegacy(original)) continue;
     const owner = !original.sessionId && original.observationId && byId.has(original.observationId)
       ? { ...original, sessionId } : original;
     const key = ownerKey(owner);
+    if (owner !== original) aliases.set(ownerKey(original), key);
+    ranks.set(key, rank);
     explicit.delete(key);
     explicit.set(key, owner);
   }
@@ -201,7 +205,8 @@ async function expandSessionOwner(
   if (!missing.length) return [...explicit.values()];
   // Keep explicit ranks stable. Insert implicit captures by timestamp, using
   // the old session slot when either timestamp is missing or they tie.
-  const slot = owners.findIndex(isLegacy);
+  const legacyRank = owners.findIndex(isLegacy);
+  const slot = [...ranks.values()].filter(rank => rank < legacyRank).length;
   const result: ImageOwner[] = [];
   missing.sort((a, b) => a.at - b.at);
   let cursor = 0;
@@ -253,8 +258,9 @@ export async function moveImageOwner(
       return;
     }
     const legacy = (o: ImageOwner) => !o.observationId && o.sessionId === session;
+    const aliases = new Map<string, string>();
     if (owners.some(legacy)) {
-      owners = await expandSessionOwner(kv, filePath, session, id, timestamp, owners);
+      owners = await expandSessionOwner(kv, filePath, session, id, timestamp, owners, aliases);
     }
     const matches = (o: ImageOwner) => o.observationId === id && (!o.sessionId || o.sessionId === session);
     if (!holds?.hidden.includes(token)) {
@@ -263,7 +269,10 @@ export async function moveImageOwner(
       const used = new Set([...hidden, ...current]);
       // A capture missing from a bounded list may have aged out. Restoring it
       // must not move it ahead of the most recently indexed owner.
-      const known = (holds?.order ?? []).filter(key => used.has(key));
+      // Canonicalization changes the key, not the capture's saved position.
+      // Collapse mixed spellings at their last explicit rank.
+      const savedOrder = (holds?.order ?? []).map(key => aliases.get(key) ?? key);
+      const known = [...new Set(savedOrder.reverse().filter(key => used.has(key)))].reverse();
       const order = [...new Set([...(!known.includes(token) && !current.includes(token) ? [token] : []), ...known, ...current])];
       await kv.set(KV.archiveRows, holdKey(filePath), { hidden, order });
     }

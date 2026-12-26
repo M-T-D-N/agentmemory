@@ -1,0 +1,285 @@
+import { afterEach, expect, it, vi } from "vitest";
+import { createGraphIndexState } from "./helpers/graph-index-state.js";
+import { registerGraphFunction } from "../src/functions/graph.js";
+import { registerRememberFunction } from "../src/functions/remember.js";
+import { projectGraph } from "../src/state/graph-project.js";
+import { expandSources } from "../src/state/graph-provenance.js";
+import { KV } from "../src/state/schema.js";
+import type { GraphNode, GraphEdge } from "../src/types.js";
+
+afterEach(() => vi.unstubAllEnvs());
+const ref = (observationId: string, sessionId = "A") => ({sessionId, observationId});
+const nodes = [{id:"n",type:"file",name:"src/index.ts"},{id:"m",type:"concept",name:"jwt"}];
+const edges = [{id:"e",type:"uses",sourceNodeId:"m",targetNodeId:"n"}];
+const put = (project="A") => ({operation:"upsert",project,nodes,edges,
+  observationRefs:["1","2","3"].map(id=>ref(id,project))});
+const fix = {operation:"reconcile-source", project:"A",targetKind:"node", targetId:"n",from:ref("2"),to:ref("4")};
+const purge = {operation:"purge-project",project:"A"};
+
+async function fixture(scope="project", provenance="all") {
+  vi.stubEnv("AGENTMEMORY_GRAPH_SCOPE",scope);
+  vi.stubEnv("AGENTMEMORY_GRAPH_PROVENANCE",provenance);
+  const f = createGraphIndexState();
+  const {kv,calls} = f;
+  const handlers = new Map<string, (data:unknown)=>Promise<any>>();
+  const sdk = { registerFunction:(name:string,fn:(data:unknown)=>Promise<any>)=>handlers.set(name,fn) };
+  const compress = vi.fn();
+  registerGraphFunction(sdk as never,kv,{name:"fixture",compress} as never);
+  registerRememberFunction(sdk as never,kv);
+  for (const id of ["A","B"]) {
+    await kv.set(KV.sessions,id,{id,project:id});
+    for (const key of ["1","2","3","4"]) await kv.set(KV.observations(id),key,{id:key,sessionId:id,title:id+key});
+  }
+  const edit = (data:unknown)=>handlers.get("mem::graph-edit")!(data);
+  const prepare = async(data:object,requestId="change")=>{
+    const preview = await edit(data);
+    expect(preview).toMatchObject({success:true,dryRun:true,fingerprint:expect.any(String)});
+    return {...data,requestId,fingerprint:preview.fingerprint,dryRun:false};
+  };
+  const apply = async(data:object,id:string)=>{
+    const req = await prepare(data,id);
+    expect(await edit(req)).toMatchObject({success:true,dryRun:false});
+    return req;
+  };
+  const writes = ()=>calls.filter(c=>["state::set","state::delete","state::update"].includes(c.id));
+  const read = async(project="A")=>{
+    const part = await projectGraph(kv,project);
+    const node = await part.get<GraphNode>(KV.graphNodes,"n");
+    const edge = await part.get<GraphEdge>(KV.graphEdges,"e");
+    return {node:node && await expandSources(part,node),edge:edge && await expandSources(part,edge)};
+  };
+  calls.length=0;
+  return {...f,edit,apply,prepare,writes,read,compress,handlers};
+}
+
+it.each(["bounded","all"])("isolates edit, correction and project purge in %s",async mode=>{
+  const {apply,edit,read,store,compress,writes,calls} = await fixture("project",mode);
+  expect(await edit(put())).toMatchObject({success:true,dryRun:true});
+  expect(writes()).toEqual([]);
+  await apply(put("B"),"put");
+  const before = structuredClone([...store].filter(([k])=>k.includes(":generation:")));
+  await apply(put(),"put");
+  const original = await read();
+  const req = await apply(fix,"fix");
+  expect((await read()).node?.sourceObservationIds).toEqual(["1","4","3"]);
+  expect((await read()).edge).toEqual(original.edge);
+  calls.length=0;
+  expect(await edit(req)).toMatchObject({success:true});
+  expect(await edit({...req,to:ref("1")})).toMatchObject({success:false});
+  expect(writes()).toHaveLength(0);
+  await apply({...fix,targetKind:"edge",targetId:"e"},"edge");
+  expect((await read()).edge?.sourceObservationIds).toEqual(["1","4","3"]);
+  const drop = await apply(purge,"drop");
+  calls.length=0;
+  expect(await edit(drop)).toMatchObject({success:true});
+  expect(writes()).toEqual([]);
+  expect(await read()).toEqual({node:null,edge:null});
+  await apply(put(),"next");
+  expect((await read()).node?.project).toBe("A");
+  for(const [key,value] of before) expect(store.get(key)).toEqual(value);
+  expect((await read("B")).node?.sourceObservationIds).toEqual(["1","2","3"]);
+  expect(compress).not.toHaveBeenCalled();
+});
+
+it.each(["missing","deleted","wrong project","foreign node","foreign endpoint","bad flag","global purge","no preview"])(
+  "rejects %s without writes",async kind=>{
+    const {calls,kv,edit,writes,apply}=await fixture(kind==="global purge"?"global":"project");
+    let data:any = put();
+    if(kind==="missing") data.observationRefs=[ref("missing")];
+    if(kind==="deleted") await kv.delete(KV.observations("A"),"1");
+    if(kind==="wrong project") data.observationRefs=[ref("1","B")];
+    if(kind==="foreign node") data.nodes=[{...nodes[0],project:"B"}];
+    if(kind==="foreign endpoint"){await apply(put("B"),"seed");data.nodes=[nodes[1]];}
+    if(kind==="bad flag") data.dryRun="false";
+    if(kind==="global purge") data=purge;
+    if(kind==="no preview") data.dryRun=false;
+    calls.length=0;
+    expect(await edit(data)).toMatchObject({success:false});
+    expect(writes()).toEqual([]);
+  });
+
+it.each(["new","changed","deleted source","changed source"])("invalidates preview after %s",async kind=>{
+  const {calls,apply,prepare,edit,kv,writes}=await fixture();
+  await apply(put(),"seed");
+  const req=await prepare(fix);
+  if(kind==="new") await apply({...put(),edges:[{...edges[0],id:"f",type:"imports"}]},"add");
+  if(kind==="changed") await apply({...fix,targetKind:"edge",targetId:"e"},"change");
+  if(kind==="deleted source") await kv.delete(KV.observations("A"),"4");
+  if(kind==="changed source") await kv.set(KV.observations("A"),"4",{id:"4",sessionId:"A",title:"changed"});
+  calls.length=0;
+  expect(await edit(req)).toMatchObject({success:false});
+  expect(writes()).toEqual([]);
+});
+
+it.each(["mid-journal","lost reply"])("recovers %s and never repeats a completed request",async point=>{
+  const {prepare,edit,kv,calls,writes,intercept,read,store,compress}=await fixture();
+  const req=await prepare(put());
+  let armed=false, failed=false;
+  intercept(async(id,p)=>{
+    if(id!=="state::set") return;
+    if(p.value?.pendingMutation) armed=true;
+    else if(armed && !failed && (point==="mid-journal"?p.scope.startsWith(KV.graphNodes):p.scope.startsWith(KV.graphSnapshot))){
+      failed=true;
+      if(point==="lost reply") store.get(p.scope)!.set(p.key,p.value);
+      throw Error("interrupted");
+    }
+  });
+  await expect(edit(req)).rejects.toThrow("interrupted");
+  intercept();
+  calls.length=0;
+  expect(await edit(req)).toMatchObject({success:true});
+  if(point==="lost reply") expect(writes()).toEqual([]);
+  expect((await read()).edge?.sourceObservationIds).toEqual(["1","2","3"]);
+  calls.length=0;
+  expect(await edit(req)).toMatchObject({success:true});
+  expect(writes()).toEqual([]);
+  expect(compress).not.toHaveBeenCalled();
+  expect(await (await projectGraph(kv,"A")).get(KV.graphSnapshot,"current")).toMatchObject({dirty:false,stats:{totalNodes:2,totalEdges:1}});
+});
+
+it("refuses edits while a selective forget is in flight",async()=>{
+  const {handlers,edit,intercept,prepare,writes,calls}=await fixture();
+  const req=await prepare(put());
+  let release!:()=>void;
+  const gate=new Promise<void>(r=>release=r);
+  let enter!:()=>void;
+  const entered=new Promise<void>(r=>enter=r);
+  intercept(async(id,p)=>{if(id==="state::get"&&p.scope===KV.observations("A")){enter();await gate;}});
+  const pending=handlers.get("mem::forget")!({sessionId:"A",observationIds:["1"]});
+  await entered;
+  calls.length=0;
+  try {
+    expect(await edit(req)).toMatchObject({success:false});
+    expect(writes()).toEqual([]);
+  } finally { release();await pending; }
+});
+
+it("retains source ownership across correction and hides old postings",async()=>{
+  const {apply,handlers}=await fixture();
+  await apply(put(),"seed");
+  await apply(fix,"fix");
+  const owners=async (sourceId:string)=>(await handlers.get("mem::graph-query")!({
+    project:"A",sourceKind:"observation",sourceId
+  })).sourceOwners;
+  expect(await owners("4")).toEqual([{kind:"node",id:"n"}]);
+  expect(await owners("2")).toEqual(expect.arrayContaining([{kind:"node",id:"m"},{kind:"edge",id:"e"}]));
+  expect(await owners("2")).toHaveLength(2);
+});
+
+it("rejects an existing foreign identity in global scope",async()=>{
+  const {apply,edit,writes,calls}=await fixture("global","bounded");
+  await apply(put("B"),"seed");
+  calls.length=0;
+  expect(await edit(put())).toMatchObject({success:false});
+  expect(await edit(fix)).toMatchObject({success:false});
+  expect(writes()).toEqual([]);
+});
+
+it("keeps the live project on interrupted purge and invalidates earlier previews",async()=>{
+  const {apply,edit,prepare,intercept,read}=await fixture();
+  await apply(put(),"seed");
+  const old=await prepare(fix);
+  const req=await prepare(purge,"purge");
+  intercept(async(id,p)=>{if(id==="state::set" && p.key.startsWith("epoch:")) throw Error("interrupted");});
+  await expect(edit(req)).rejects.toThrow("interrupted");
+  intercept();
+  expect((await read()).node?.id).toBe("n");
+  expect(await edit(req)).toMatchObject({success:true,physicalStorageRetained:true});
+  await apply(put(),"seed-again");
+  expect(await edit(old)).toMatchObject({success:false});
+});
+
+it("applies only one concurrent retry even with reordered arguments",async()=>{
+  const {prepare,edit,writes,calls}=await fixture();
+  const req=await prepare(put());
+  const reordered=Object.fromEntries(Object.entries(req).reverse());
+  calls.length=0;
+  for(const result of await Promise.all([edit(req),edit(reordered)])) expect(result.success).toBe(true);
+  expect(writes().filter(w=>w.key?.startsWith("edit:"))).toHaveLength(1);
+});
+
+import {createGraphIndexReader} from "../src/state/graph-retrieval-index.js";
+
+it("rejects a reader pinned before purge even though the root is unchanged",async()=>{
+  const {kv,apply}=await fixture();
+  await apply(put(),"one");
+  const reader=await createGraphIndexReader(await projectGraph(kv,"A"));
+  expect(await reader!.finish()).toBe(true);
+  await apply(purge,"drop");
+  expect(await reader!.finish()).toBe(false);
+});
+it("reports the live project index after a purge and rejects the previous view", async () => {
+  const { getGraphIndexMigrationStatus } = await import("../src/state/graph-index-migration.js");
+  const { kv, apply } = await fixture();
+  await apply(put(), "one");
+  const prior = await projectGraph(kv, "A");
+  await apply(purge, "drop");
+  await apply(put(), "two");
+  const live = await projectGraph(kv, "A");
+  expect.soft(await getGraphIndexMigrationStatus(prior)).toMatchObject({ ready: false });
+  expect(await getGraphIndexMigrationStatus(live)).toMatchObject({ ready: true });
+});
+it("allows new readers and queries after project rotation",async()=>{
+  const {kv,apply,handlers}=await fixture();
+  await apply(put(),"one");
+  await apply(purge,"drop");
+  await apply(put(),"two");
+  const reader=await createGraphIndexReader(await projectGraph(kv,"A"));
+  expect(await reader!.finish()).toBe(true);
+  const result=await handlers.get("mem::graph-query")!({project:"A",query:"jwt"});
+  expect(result.nodes.map((n:GraphNode)=>n.id)).toContain("m");
+});
+it("plans and applies all operations using point reads only",async()=>{
+  const {apply,calls}=await fixture();
+  await apply(put(),"one");
+  await apply(fix,"two");
+  await apply(purge,"three");
+  expect(calls.filter(c=>c.id.startsWith("state::list") &&
+    [KV.graphNodes,KV.graphEdges].some(s=>c.scope?.startsWith(s)))).toEqual([]);
+});
+it.each(["removed","foreign"])("repairs a %s source without weakening replacement checks",async scenario=>{
+  const {kv,apply,read,edit,writes,calls}=await fixture();
+  await apply(put(),"seed");
+  await kv.delete(KV.observations("A"),"2");
+  const change={...fix,from:ref("2",scenario==="removed"?"A":"B")};
+  calls.length=0;
+  expect(await edit({...change,to:ref("4","B")})).toMatchObject({success:false});
+  expect(await edit({...change,from:ref("5")})).toMatchObject({success:false});
+  expect(writes()).toEqual([]);
+  await apply(change,"fix");
+  expect((await read()).node?.sourceObservationIds).toEqual(["1","4","3"]);
+});
+it("audits each committed change once and skips previews, conflicts and replies",async()=>{
+  const {apply,store,prepare,edit,writes,calls}=await fixture();
+  for(const [data,targets] of [[put(),["n","m","e"]],[fix,["n"]],[purge,["A"]]] as const){
+    const req=await prepare(data,data.operation);
+    expect(await edit({...req,fingerprint:"wrong"})).toMatchObject({success:false});
+    expect(writes()).toEqual([]);
+    await apply(data,data.operation);
+    const audit=[...store].filter(([s])=>s.startsWith("mem:audit:")).flatMap(([,m])=>[...m.values()] as any[])
+      .filter(a=>a.functionId==="mem::graph-edit" && a.details.requestId===data.operation);
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({targetIds:targets,details:{operation:data.operation,project:"A",fingerprint:req.fingerprint}});
+    calls.length=0;
+    expect(await edit(req)).toMatchObject({success:true});
+    expect(writes()).toEqual([]);
+  }
+});
+
+
+it("repairs an interrupted audit without committing the graph twice", async()=>{
+  const {prepare,edit,intercept,calls,writes}=await fixture();
+  const req=await prepare(put());
+  intercept(async (id,p)=>{
+    if (id==="state::set" && p.value?.functionId==="mem::graph-edit") throw Error("audit unavailable");
+  });
+  await expect(edit(req)).rejects.toThrow("audit unavailable");
+  intercept();
+  calls.length=0;
+  expect(await edit(req)).toMatchObject({success:true});
+  expect(writes().every(w=>w.scope.startsWith("mem:audit:"))).toBe(true);
+  expect(writes().filter(w=>w.key?.startsWith("aud_"))).toHaveLength(1);
+  calls.length=0;
+  expect(await edit(req)).toMatchObject({success:true});
+  expect(writes()).toEqual([]);
+});

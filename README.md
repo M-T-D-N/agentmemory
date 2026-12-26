@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/tags/light/stat-tools.svg"><img src="assets/tags/stat-tools.svg" alt="54 MCP tools" height="38" /></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/tags/light/stat-tools.svg"><img src="assets/tags/stat-tools.svg" alt="55 MCP tools" height="38" /></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/tags/light/stat-hooks.svg"><img src="assets/tags/stat-hooks.svg" alt="12 auto hooks" height="38" /></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/tags/light/stat-deps.svg"><img src="assets/tags/stat-deps.svg" alt="0 external DBs" height="38" /></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/tags/light/stat-tests.svg"><img src="assets/tags/stat-tests.svg" alt="8,000+ tests" height="38" /></picture>
@@ -1138,13 +1138,13 @@ The normal npm install includes the optional `@huggingface/transformers` runtime
 
 <h2 id="mcp-server"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/tags/light/section-mcp.svg"><img src="assets/tags/section-mcp.svg" alt="MCP Server" height="32" /></picture></h2>
 
-The personal daemon registry contains 54 tools, 6 resources, and 3 prompts. A separate [workspace connection](#workspaces) offers 14 workspace tools for token-scoped memory and jobs.
+The personal daemon registry contains 55 tools, 6 resources, and 3 prompts. A separate [workspace connection](#workspaces) offers 14 workspace tools for token-scoped memory and jobs.
 
 > **MCP shim vs full server:** the published `@agentmemory/mcp` package is a thin shim. In proxy mode it lists the tools enabled on the running daemon at `AGENTMEMORY_URL`. When the daemon is unreachable and proxy mode is not required, the shim offers a 7-tool local set (`memory_save`, `memory_recall`, `memory_smart_search`, `memory_sessions`, `memory_export`, `memory_audit`, `memory_governance_delete`). The `AGENTMEMORY_TOOLS=core|all` env var is a *server-side* flag; setting it in the shim's `env` block has no effect. If you see only the fallback tools, start the daemon or point `AGENTMEMORY_URL` to your running deployment.
 
-### 54 Tools
+### 55 Tools
 
-The daemon advertises 48 tools by default. To enable all 54 tools, including `memory_slot_*`, set `AGENTMEMORY_TOOLS=all` and `AGENTMEMORY_SLOTS=true` on the daemon. Select `AGENTMEMORY_TOOLS=core` for 9 essentials (`memory_save`, `memory_recall`, `memory_consolidate`, `memory_smart_search`, `memory_sessions`, `memory_diagnose`, `memory_lesson_save`, `memory_lesson_recall`, `memory_reflect`). Restart the daemon and reconnect the host after changes.
+The daemon advertises 49 tools by default. To enable all 55 tools, including `memory_slot_*`, set `AGENTMEMORY_TOOLS=all` and `AGENTMEMORY_SLOTS=true` on the daemon. Select `AGENTMEMORY_TOOLS=core` for 9 essentials (`memory_save`, `memory_recall`, `memory_consolidate`, `memory_smart_search`, `memory_sessions`, `memory_diagnose`, `memory_lesson_save`, `memory_lesson_recall`, `memory_reflect`). Restart the daemon and reconnect the host after changes.
 
 <details>
 <summary>Base tools (14)</summary>
@@ -1508,7 +1508,7 @@ The complete reference is [`.env.example`](.env.example), including provider cre
 
 <h2 id="api"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/tags/light/section-api.svg"><img src="assets/tags/section-api.svg" alt="API" height="32" /></picture></h2>
 
-149 endpoints on port `3111`. The REST API binds to `127.0.0.1` by default. Protected personal endpoints use `Authorization: Bearer <secret>`. Mesh sync requires an explicitly set `AGENTMEMORY_SECRET` on both peers. The [workspace endpoints](docs/workspaces.md) require separate per-client tokens.
+150 endpoints on port `3111`. The REST API binds to `127.0.0.1` by default. Protected personal endpoints use `Authorization: Bearer <secret>`. Mesh sync requires an explicitly set `AGENTMEMORY_SECRET` on both peers. The [workspace endpoints](docs/workspaces.md) require separate per-client tokens.
 
 **Authentication is on by default.** Set `AGENTMEMORY_SECRET` in the server environment or `~/.agentmemory/.env`. If unset, the CLI generates a secret, stores it at `~/.agentmemory/secret` and mirrors it to `secret` in the [data directory](#data-storage) with mode `0600`. The CLI and hooks can read local credentials for loopback connections (`localhost`, `127.0.0.0/8`, `::1`). For a remote personal daemon, use HTTPS and supply its secret through the client's environment or secure settings. See the [deployment guide](deploy/README.md) for container credentials.
 

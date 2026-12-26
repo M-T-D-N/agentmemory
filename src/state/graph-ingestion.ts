@@ -15,6 +15,8 @@ export interface GraphIngestionOptions {
   /** Journal these temporal predecessors together with their canonical rows. */
   archiveEdges?: readonly string[];
   edgeScope?: typeof KV.graphEdges | typeof KV.graphEdgeHistory;
+  /** One prevalidated edit and its completion record share the same journal. */
+  edit?: { key: string; input: string };
 }
 
 const TOP_N = 500;
@@ -191,6 +193,7 @@ export async function persistGraphRecords(
   options: GraphIngestionOptions = {},
 ): Promise<{ nodesWritten: number; edgesWritten: number; nodesSkipped: number; edgesSkipped: number }> {
   const mode = options.mode ?? "merge";
+  if (options.edit && (options.replace || nodes.length + edges.length > BATCH_SIZE)) throw Error("Invalid edit batch");
   if (!Array.isArray(nodes) || !Array.isArray(edges)) throw new Error("Graph nodes and edges must be arrays");
   if (mode !== "lww") validateGraphRecords(nodes, edges);
   const result = { nodesWritten: 0, edgesWritten: 0, nodesSkipped: 0, edgesSkipped: 0 };
@@ -305,7 +308,7 @@ export async function persistGraphRecords(
             applyClosure(row as GraphEdge, incoming as GraphEdge, bound);
           }
           let previousIds: string[] | undefined;
-          if (old && (mode === "merge" || mode === "lww") && (full || item.edge)) {
+          if (old && !options.edit && (mode === "merge" || mode === "lww") && (full || item.edge)) {
             const priorRow = await expandSources(target, old);
             previousIds = priorRow.sourceObservationIds ?? [];
             const expanded = await expandSources(target, incoming);
@@ -397,6 +400,7 @@ export async function persistGraphRecords(
           }
           result[`${count}Written`] += 1;
         }
+        if (options.edit) set(KV.graphMembership, options.edit.key, options.edit.input);
         if (!writes.size) return snapshot;
         const degrees = new Map<string, number>();
         for (const id of candidates.keys()) degrees.set(id, await degree(id));
@@ -427,7 +431,7 @@ export async function persistGraphRecords(
         // Absolute writes make replay idempotent even if the engine committed a
         // write whose response was lost. The final snapshot clears the journal.
         if (Buffer.byteLength(JSON.stringify(pending), "utf8") > journalLimit) {
-          if (size > 1) return null;
+          if (size > 1 && !options.edit) return null;
           throw new Error("Graph reconciliation batch exceeds the 8 MiB state payload budget; reduce graph record size");
         }
         for (const publish of publications) await publish();

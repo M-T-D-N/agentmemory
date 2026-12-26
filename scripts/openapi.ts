@@ -2,6 +2,7 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import ts from "typescript";
 import { z } from "zod";
+import { GRAPH_EDIT_TOOLS } from "../src/mcp/tools-registry.js";
 import { input as workspaceInput } from "../src/functions/workspace-schema.js";
 
 type Role = "body" | "query" | "either";
@@ -863,6 +864,11 @@ export function buildOpenApi({ srcDir, readme, version }: OpenApiSource): Record
     }));
     if (isMcp) {
       if (route.method === "POST") operation.requestBody = mcpRequestBody(index);
+    } else if (route.functionId === "api::graph-edit") {
+      operation.requestBody = {
+        required: true,
+        content: { "application/json": { schema: GRAPH_EDIT_TOOLS[0].inputSchema } },
+      };
     } else if (route.functionId === "api::workspace") {
       operation.requestBody = {
         required: true,

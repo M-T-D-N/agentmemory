@@ -98,6 +98,8 @@ import {
   loadConfig,
 } from "../config.js";
 
+import { graphEditPayload } from "../mcp/graph-edit-arguments.js";
+
 type Response = {
   status_code: number;
   headers?: Record<string, string>;
@@ -1856,6 +1858,8 @@ export function registerApiTriggers(
         files?: string[];
         ttlDays?: number;
         sourceObservationIds?: string[];
+        verifySources?: boolean;
+        observationRefs?: Array<{sessionId: string; observationId: string}>;
         project?: string;
         agentId?: string;
         callerAgentId?: string;
@@ -1884,6 +1888,8 @@ export function registerApiTriggers(
           content: req.body.content,
           ...(req.body.type !== undefined && { type: req.body.type }),
           ...normalizeRememberFields(req.body),
+          ...(req.body.verifySources !== undefined && { verifySources: req.body.verifySources }),
+          ...(req.body.observationRefs !== undefined && { observationRefs: req.body.observationRefs }),
           ...(req.body.project !== undefined && { project: req.body.project }),
           ...(typeof req.body.agentId === "string" && req.body.agentId.trim()
             ? { agentId: req.body.agentId.trim() }
@@ -1893,6 +1899,7 @@ export function registerApiTriggers(
             : {}),
         },
       });
+      if ((result as { success?: boolean })?.success === false) return { status_code: 400, body: result };
       return { status_code: 201, body: result };
     },
   );
@@ -2418,6 +2425,28 @@ export function registerApiTriggers(
       api_path: "/agentmemory/claude-bridge/sync",
       http_method: "POST",
     },
+  });
+
+  sdk.registerFunction("api::graph-edit",
+    async (req: HttpRequest<Record<string, unknown>>): Promise<Response> => {
+      const authErr = checkAuth(req, secret);
+      if (authErr) return authErr;
+      const large = checkPayloadFrameSize(req.body, "split graph edits into smaller requests");
+      if (large) return { status_code: 413, body: large };
+      const payload = graphEditPayload(req.body);
+      try {
+        const result = await sdk.trigger<typeof payload, {success:boolean}>({ function_id: "mem::graph-edit", payload });
+        if (!result.success) return { status_code: 400, body: result };
+        return { status_code: 200, body: result };
+      } catch (err) {
+        return graphFailureResponse(err);
+      }
+    },
+  );
+  sdk.registerTrigger({
+    type: "http",
+    function_id: "api::graph-edit",
+    config: { api_path: "/agentmemory/graph/edit", http_method: "POST" },
   });
 
   sdk.registerFunction("api::graph-query",
@@ -4459,8 +4488,11 @@ export function registerApiTriggers(
         tags,
         source: "manual",
         sourceIds,
+        ...(body.verifySources !== undefined && { verifySources: body.verifySources }),
+        ...(body.observationRefs !== undefined && { observationRefs: body.observationRefs }),
       },
-    })) as { action?: string };
+    })) as { action?: string; success?: boolean };
+    if (result?.success === false) return { status_code: 400, body: result };
     const statusCode = result?.action === "created" ? 201 : 200;
     return { status_code: statusCode, body: result };
   });

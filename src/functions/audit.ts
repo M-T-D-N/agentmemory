@@ -202,6 +202,14 @@ export async function recordAudit(
   userId?: string,
   identity?: Pick<AuditEntry, "id" | "timestamp">,
 ): Promise<AuditEntry> {
+  if (identity) {
+    const month = auditMonthOf(identity.timestamp);
+    const existing = await kv.get<AuditEntry>(KV.auditMonth(month), identity.id);
+    if (existing) {
+      await markAuditMonth(kv, month);
+      return existing;
+    }
+  }
   const entry: AuditEntry = {
     id: identity?.id ?? generateId("aud"),
     timestamp: identity?.timestamp ?? new Date().toISOString(),

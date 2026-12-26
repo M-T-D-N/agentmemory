@@ -4,7 +4,7 @@ import { withoutGraphRecovery } from "../state/graph-consistency.js";
 import { KV } from "../state/schema.js";
 import type { GraphEdge, GraphNode, GraphQueryResult, GraphSnapshot } from "../types.js";
 
-import { generationMatches, getGraphGeneration } from "../state/graph-generation.js";
+import { publishedGeneration, getGraphGeneration } from "../state/graph-generation.js";
 import { digest, allSources, protectedSources, querySourcePage, type SourceQuery } from "../state/graph-provenance.js";
 import { isRegisteredPartition, projectGraph, projectScoped } from "../state/graph-project.js";
 
@@ -321,7 +321,7 @@ export async function queryGraphIndex(state: StateKV, data: IndexedGraphQuery): 
         }
       }
     } else result = await querySourcePage(kv, data, build);
-    if (!generationMatches(await getGraphGeneration(kv), await kv.get<string>(KV.graphControl, "generation") ?? null)) {
+    if (!await publishedGeneration(kv, await getGraphGeneration(kv), await kv.get<string>(KV.graphControl, "generation") ?? null)) {
       return { ...retry, sourceCursor: "" };
     }
     if (!control && build !== ((await kv.get<GraphSnapshot>(KV.graphSnapshot, "current"))?.updatedAt ?? "")) return retry;

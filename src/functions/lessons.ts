@@ -1,3 +1,4 @@
+import { verifiedWrite, type SourceOptions } from "./verify.js";
 import type { IIIClient } from "iii-sdk";
 import type { StateKV } from "../state/kv.js";
 import { KV, fingerprintId } from "../state/schema.js";
@@ -157,8 +158,8 @@ function decayLesson(lesson: Lesson, now: number, timestamp: string): DecayEvent
 }
 
 export function registerLessonsFunctions(sdk: IIIClient, kv: StateKV): void {
-  sdk.registerFunction("mem::lesson-save", 
-    async (data: {
+  sdk.registerFunction("mem::lesson-save",
+    verifiedWrite(kv, async (data: SourceOptions & {
       content: string;
       context?: string;
       confidence?: number;
@@ -184,7 +185,11 @@ export function registerLessonsFunctions(sdk: IIIClient, kv: StateKV): void {
 
         if (existing && !existing.deleted) {
           const indexedTextChanged = !!context && !existing.context;
-          if (repeated && !indexedTextChanged) {
+          const refs = existing.observationRefs ?? [];
+          const addedRefs = data.observationRefs?.filter(ref => !refs.some(old =>
+            old.sessionId === ref.sessionId && old.observationId === ref.observationId)) ?? [];
+          if (addedRefs.length) existing.observationRefs = [...refs, ...addedRefs];
+          if (repeated && !indexedTextChanged && !addedRefs.length) {
             return { success: true, action: "unchanged", lesson: existing };
           }
           if (indexedTextChanged) existing.context = context;
@@ -231,6 +236,7 @@ export function registerLessonsFunctions(sdk: IIIClient, kv: StateKV): void {
           reinforcements: 0,
           source: data.source || "manual",
           sourceIds,
+          ...(data.observationRefs && { observationRefs: data.observationRefs }),
           project,
           tags: data.tags || [],
           createdAt: now,
@@ -250,7 +256,7 @@ export function registerLessonsFunctions(sdk: IIIClient, kv: StateKV): void {
         return { success: true, action: "created", lesson };
       });
       return result ?? { success: false, error: "lesson ID belongs to a different project" };
-    },
+    }),
   );
 
   sdk.registerFunction("mem::lesson-recall", 

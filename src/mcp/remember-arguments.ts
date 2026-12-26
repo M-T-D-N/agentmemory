@@ -2,6 +2,13 @@ import type { Memory } from "../types.js";
 
 export const MEMORY_TYPES = ["pattern", "preference", "architecture", "bug", "workflow", "fact"] as const satisfies readonly Memory["type"][];
 
+export function verificationFields(args: Record<string, unknown>) {
+  return {
+    ...(args.verifySources !== undefined && { verifySources: args.verifySources }),
+    ...(args.observationRefs !== undefined && { observationRefs: args.observationRefs }),
+  };
+}
+
 export interface RememberFields {
   concepts: string[];
   files: string[];
@@ -44,6 +51,10 @@ export function rememberFieldsError(args: Record<string, unknown>): string | und
   const sourceIds = args.sourceObservationIds;
   if (sourceIds !== undefined && sourceIds !== null && !Array.isArray(sourceIds)) {
     return "sourceObservationIds must be an array";
+  }
+  if ((args.verifySources || args.observationRefs !== undefined) && sourceIds !== undefined &&
+      (!Array.isArray(sourceIds) || !sourceIds.length || sourceIds.some(id => typeof id !== "string" || !id || id.trim() !== id))) {
+    return "Invalid sourceObservationIds";
   }
   const ttlDays = positiveNumber(args.ttlDays);
   const ttlGiven = args.ttlDays !== undefined && args.ttlDays !== null && args.ttlDays !== "";

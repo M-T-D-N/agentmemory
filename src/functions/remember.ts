@@ -1,8 +1,10 @@
+import { verifiedWrite, type SourceOptions } from "./verify.js";
 import { TriggerAction, type IIIClient } from "iii-sdk";
 import { markCaptureEventDeleted } from "../capture/event-record.js";
 import type { Memory, Session } from "../types.js";
 import { KV, generateId, jaccardSimilarity } from "../state/schema.js";
 import { StateKV, collectAll } from "../state/kv.js";
+import { guardForget } from "../state/graph-edit-barrier.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { removeSessionFromProjectIndex } from "../state/session-index.js";
 import { unindexObservationSession } from "../state/obs-index.js";
@@ -30,8 +32,8 @@ export function memoryTitleFromContent(content: string): string {
 }
 
 export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
-  sdk.registerFunction("mem::remember", 
-    async (data: {
+  sdk.registerFunction("mem::remember",
+    verifiedWrite(kv, async (data: SourceOptions & {
       content: string;
       type?: string;
       concepts?: string[];
@@ -156,7 +158,8 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
           content: data.content,
           concepts: data.concepts || [],
           files: data.files || [],
-          sessionIds: [],
+          sessionIds: [...new Set(data.observationRefs?.map(ref => ref.sessionId))],
+          ...(data.observationRefs && { observationRefs: data.observationRefs }),
           strength: 7,
           version: supersededId ? supersededVersion + 1 : 1,
           ...(supersededMemory ? { recurrence: (supersededMemory.recurrence ?? 1) + 1 } : {}),
@@ -253,11 +256,11 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
             }
           : {}),
       };
-    },
+    }),
   );
 
   sdk.registerFunction("mem::forget",
-    async (data: {
+    guardForget(kv, async (data: {
       sessionId?: string;
       observationIds?: string[];
       memoryId?: string;
@@ -468,6 +471,6 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
         cleanupFailed: cleanupFailures.length,
         cleanupFailures: cleanupFailures.length > 0 ? cleanupFailures : undefined,
       };
-    },
+    }),
   );
 }

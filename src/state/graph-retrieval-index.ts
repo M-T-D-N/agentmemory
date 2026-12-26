@@ -578,7 +578,9 @@ export class GraphIndexReader {
     this.maxBytes = boundedOption(options.maxBytes, 2 * 1024 * 1024, 16 * 1024 * 1024);
     this.maxConcurrent = boundedOption(options.maxConcurrent, 4, 8);
   }
-  get remainingReads(): number { return Math.max(0, this.maxReads - this.reads - 2); }
+  get remainingReads(): number {
+    return Math.max(0, this.maxReads - this.reads - (this.generation?.startsWith("project-") ? 3 : 2));
+  }
   async read<T>(scope: string, key: string): Promise<T | null> {
     if (scope !== KV.graphRetrievalData) return this.readFresh<T>(scope, key);
     const cached = this.cache.get(key);
@@ -658,7 +660,13 @@ export class GraphIndexReader {
     this.reads += 2;
     const current = await getGraphIndexStatus(this.state);
     const generation = await this.state.get<string>(KV.graphControl, "generation");
-    if (!generationMatches(this.generation, generation ?? null)) return false;
+    if (this.generation?.startsWith("project-")) {
+      const base = this.generation.split(".")[0];
+      if (!generationMatches(base, generation ?? null) || ++this.reads > this.maxReads) return false;
+      const epoch = await this.state.get<string>(KV.graphControl, "epoch:" + base);
+      this.readBytes += bytes(epoch);
+      if (this.generation !== (epoch == null ? base : base + "." + epoch)) return false;
+    } else if ((generation ?? null) !== this.generation) return false;
     this.readBytes += bytes(generation) + bytes(current);
     if (this.readBytes > this.maxBytes) {
       this.exhausted = true;

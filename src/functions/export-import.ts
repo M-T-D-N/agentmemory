@@ -356,7 +356,7 @@ function findUnsaved(
   saved: ExportData,
   live: Partial<Record<keyof ExportData, readonly SavedRow[]>>,
   observations: ReadonlyArray<{ session: Session; obs: CompressedObservation[] }>,
-  graph: { graphNodes: string[]; graphEdges: string[] },
+  graph?: { graphNodes: string[]; graphEdges: string[] },
 ): string | null {
   const keyOf = (row: SavedRow) => row.id ?? row.sessionId ?? row.project;
   const revisionOf = (row: SavedRow) => row.compressedAt ?? row.updatedAt ?? row.createdAt;
@@ -368,6 +368,7 @@ function findUnsaved(
     if (!holdsAll((saved[name as keyof ExportData] ?? []) as SavedRow[], rows)) return name;
   }
   if (!observations.every(({ session, obs }) => holdsAll(saved.observations[session.id] ?? [], obs))) return "observations";
+  if (!graph) return null;
   // A graph row changes whenever something mentions it again, so only new ones count.
   for (const name of ["graphNodes", "graphEdges"] as const) {
     const held = new Set(saved[name]?.map(archiveGraphKey));
@@ -570,26 +571,7 @@ export function createImporter(
       const nodes = importData.graphNodes ?? [];
       const edges = importData.graphEdges ?? [];
       let publishGraph = () => persistGraphRecords(kv, nodes, edges, graphOptions);
-      let graphCurrent: (() => Promise<boolean>) | undefined;
-      const stageHistory = snapshot?.stageProjectHistory;
-      if (graphOptions.replace && graphOptions.graphScope === "project" && stageHistory) {
-        // History depends on the new endpoints. Verify both in the private
-        // generation before removing any sessions, memories or observations.
-        try {
-          const staged = await prepareGraphGeneration(kv, async fresh => {
-            const counts = await persistGraphRecords(fresh, nodes, edges, { ...graphOptions, replace: false });
-            await stageHistory(fresh);
-            return counts;
-          });
-          graphCurrent = staged.current;
-          publishGraph = () => withKeyedLock("graph:persist", async () => {
-            if (!await staged.publish()) throw Error("Graph generation changed during snapshot replacement");
-            return staged.result;
-          });
-        } catch (error) {
-          return { success: false, error: error instanceof Error ? error.message : String(error) };
-        }
-      }
+      let discardGraph: (() => Promise<void>) | undefined;
 
       const writtenSessions: string[] = [];
       const stats = {
@@ -682,7 +664,37 @@ export function createImporter(
               obs: await collectAll<CompressedObservation>(kv, KV.observations(session.id)),
             })))));
           }
+          const revision = kv.memoryRevision;
           const memories = await collectAll<Memory>(kv, KV.memories);
+          const refuse = (collection: string) => ({
+            success: false as const,
+            error: `records (${collection}) were saved or changed while the restore was starting. Nothing was changed. End the active sessions, then try again.`,
+          });
+          const owners = snapshot?.undo && findUnsaved(snapshot.undo, { sessions: existing, memories }, obsBySession);
+          if (owners) return refuse(owners);
+
+          let graphCurrent: (() => Promise<boolean>) | undefined;
+          const stageHistory = snapshot?.stageProjectHistory;
+          if (graphOptions.graphScope === "project" && stageHistory) {
+            // Check the locked owners before allocating a generation. Read
+            // the other stores after staging to catch concurrent additions.
+            try {
+              const staged = await prepareGraphGeneration(kv, async fresh => {
+                const counts = await persistGraphRecords(fresh, nodes, edges, { ...graphOptions, replace: false });
+                await stageHistory(fresh);
+                return counts;
+              });
+              discardGraph = staged.discard;
+              graphCurrent = staged.current;
+              publishGraph = () => withKeyedLock("graph:persist", async () => {
+                if (!await staged.publish()) throw Error("Graph generation changed during snapshot replacement");
+                return staged.result;
+              });
+            } catch (error) {
+              return { success: false as const, error: error instanceof Error ? error.message : String(error) };
+            }
+          }
+
           const summaries = await collectAll<SessionSummary>(kv, KV.summaries);
           const actions = await kv.list<Action>(KV.actions);
           const actionEdges = await kv.list<ActionEdge>(KV.actionEdges);
@@ -700,21 +712,19 @@ export function createImporter(
           const profiles = await kv.list<ProjectProfile>(KV.profiles);
           const accessLogs = await kv.list<AccessLogExport>(KV.accessLog);
           const unsaved = snapshot?.undo && findUnsaved(snapshot.undo, {
-            sessions: existing, memories, summaries, actions, actionEdges, routines, signals, checkpoints,
+            summaries, actions, actionEdges, routines, signals, checkpoints,
             sentinels, sketches, crystals, facets, lessons, insights,
             semanticMemories: semanticRows, proceduralMemories: proceduralRows, profiles,
-          }, obsBySession, {
+          }, [], {
             graphNodes: projectScoped() ? (await collectGraphRows<{ id: string }>(kv, KV.graphNodes)).map(archiveGraphKey) : await kv.listKeys(KV.graphNodes),
             graphEdges: projectScoped() ? (await collectGraphRows<{ id: string }>(kv, KV.graphEdges)).map(archiveGraphKey) : await kv.listKeys(KV.graphEdges),
           });
-          if (unsaved) {
-            return {
-              success: false as const,
-              error: `records (${unsaved}) were saved or changed while the restore was starting. Nothing was changed. End the active sessions, then try again.`,
-            };
-          }
-          if (graphCurrent && !await graphCurrent()) {
-            return { success: false as const, error: "Graph generation changed during snapshot preparation. Nothing was replaced." };
+          if (unsaved) return refuse(unsaved);
+          if (graphCurrent) {
+            if (!await graphCurrent()) {
+              return { success: false as const, error: "Graph generation changed during snapshot preparation. Nothing was replaced." };
+            }
+            if ("memoryRevision" in kv && (revision === undefined || revision !== kv.memoryRevision)) return refuse("memories");
           }
           for (const rows of [memories, ...obsBySession.map(({ obs }) => obs)]) {
             for (const row of rows) snapshot?.removed?.push(row);
@@ -996,6 +1006,9 @@ export function createImporter(
           });
         }
       } finally {
+        await discardGraph?.().catch(error => {
+          logger.warn("Could not fully discard an unpublished graph", { error: String(error) });
+        });
         // Keep slow embeddings behind all restore writes. runChunked settles
         // siblings before throwing, so these lists contain only committed rows.
         if (indexObs.length || indexMems.size) {

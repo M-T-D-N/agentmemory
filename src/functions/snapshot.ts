@@ -647,11 +647,14 @@ export function registerSnapshotFunction(
             }
           }
           for (const memory of archive.memories ?? []) {
-            await claimImages(kv, KV.memories, memory, imageVectors);
-            await kv.set(KV.memories, memory.id, memory);
-            getSearchIndex().remove(memory.id);
-            vectorIndexRemove(memory.id);
-            memoryIds.add(memory.id);
+            // Serialize restoration with cascade's revision check and stale writes.
+            await withKeyedLock(`mem:memory:${memory.id}`, async () => {
+              await claimImages(kv, KV.memories, memory, imageVectors);
+              await kv.set(KV.memories, memory.id, memory);
+              getSearchIndex().remove(memory.id);
+              vectorIndexRemove(memory.id);
+              memoryIds.add(memory.id);
+            });
           }
           for (const [sessionId, observations] of Object.entries(archive.observations ?? {})) {
             await withKeyedLock(`obs:${sessionId}`, async () => {

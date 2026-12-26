@@ -4,6 +4,7 @@ import type { StateKV } from "./kv.js";
 import { KV } from "./schema.js";
 import { afterKeyedLock } from "./keyed-mutex.js";
 import { initializeGraphIndex } from "./graph-retrieval-index.js";
+import { withoutGraphRecovery } from "./graph-consistency.js";
 
 const CONTROL_SCOPE = KV.graphControl;
 const CONTROL_KEY = "generation";
@@ -17,6 +18,11 @@ const isGraphScope = (scope: string): boolean => GRAPH_SCOPES.has(scope) ||
   (scope.startsWith(KV.graphRetrievalData) && DATA_SHARD_SUFFIX.test(scope.slice(KV.graphRetrievalData.length)));
 const pinned = new AsyncLocalStorage<{ kv: StateKV; generation: string | null }>();
 const views = new WeakMap<StateKV, { target: StateKV; id: string | null }>();
+// Nested project partitions and retrieval indexes create their own views.
+// Track only the namespaces of this unpublished replacement, not its rows.
+const staging = new AsyncLocalStorage<{
+  target: StateKV; root: string; scopes: Set<string>; partitions: Set<string>;
+}>();
 type GraphChange = "reset" | "snapshot" | "nodes" | "edges";
 let onGraphChange: ((kind: GraphChange) => Promise<void>) | null = null;
 
@@ -112,10 +118,20 @@ function graphView(kv: StateKV, id: string | null): StateKV {
           };
         };
       }
-      return (scope: string, ...args: unknown[]) => pinned.run(
-        ctx,
-        () => value.call(target, physicalScope(scope, id), ...args),
-      );
+      return (scope: string, ...args: unknown[]) => {
+        const physical = physicalScope(scope, id);
+        if (property === "set" || property === "update") {
+          const stage = staging.getStore();
+          if (stage?.target === target && generationMatches(id, stage.root)) {
+            if (physical !== scope) stage.scopes.add(physical);
+            const key = args[0];
+            if (scope === CONTROL_SCOPE && typeof key === "string" && key.startsWith("partition:" + stage.root + ":")) {
+              stage.partitions.add(key);
+            }
+          }
+        }
+        return pinned.run(ctx, () => value.call(target, physical, ...args));
+      };
     },
   });
   views.set(view, { target: kv, id });
@@ -136,14 +152,38 @@ export async function prepareGraphGeneration<T>(kv: StateKV, initialize: (fresh:
   const { target, id: previous } = views.get(pinnedState)!;
   const id = randomUUID();
   const fresh = graphView(target, id);
-  await initializeGraphIndex(fresh, { status: "ready" });
-  const result = await initialize(fresh);
+  const stage = { target, root: id, scopes: new Set<string>(), partitions: new Set<string>() };
+  let finished = false;
+  async function discard() {
+    if (finished) return;
+    finished = true;
+    // Drop retrieval controls first so deleting canonical rows cannot
+    // regenerate posting lists in the generation being discarded.
+    const control = (scope: string) => Number(scope.startsWith(KV.graphRetrievalControl + ":generation:"));
+    await withoutGraphRecovery(async () => {
+      for (const scope of [...stage.scopes].sort((a, b) => control(b) - control(a))) {
+        for (const key of await target.listKeys(scope)) await target.delete(scope, key);
+      }
+      for (const key of stage.partitions) await target.delete(CONTROL_SCOPE, key);
+    });
+  }
+  const result = await staging.run(stage, async () => {
+    try {
+      await initializeGraphIndex(fresh, { status: "ready" });
+      return await initialize(fresh);
+    } catch (error) {
+      await discard();
+      throw error;
+    }
+  });
   const current = async () => await generation(target) === previous;
   return {
-    result, current,
+    result, current, discard,
     async publish() {
       // A delayed import cannot replace a reset that happened after it was pinned.
-      if (!await current()) return false;
+      if (!await current() || finished) return false;
+      // A lost acknowledgement may mean the pointer is already live.
+      finished = true;
       await target.set(CONTROL_SCOPE, CONTROL_KEY, id);
       return true;
     },
@@ -152,6 +192,10 @@ export async function prepareGraphGeneration<T>(kv: StateKV, initialize: (fresh:
 
 export async function replaceGraphGeneration<T>(kv: StateKV, initialize: (fresh: StateKV) => Promise<T>): Promise<T> {
   const staged = await prepareGraphGeneration(kv, initialize);
-  await staged.publish();
-  return staged.result;
+  try {
+    await staged.publish();
+    return staged.result;
+  } finally {
+    await staged.discard();
+  }
 }

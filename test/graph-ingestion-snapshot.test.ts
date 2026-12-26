@@ -19,7 +19,7 @@ import { IMAGES_DIR, saveImageToDisk } from "../src/utils/image-store.js";
 import { getSearchIndex, indexRecords, setEmbeddingProvider, setIndexPersistence, setVectorIndex } from "../src/functions/search.js";
 import { SAFE_PAYLOAD_BYTES } from "../src/state/frame-guard.js";
 import { StateKV } from "../src/state/kv.js";
-import { withKeyedLock } from "../src/state/keyed-mutex.js";
+import { isKeyedLockHeld, withKeyedLock } from "../src/state/keyed-mutex.js";
 import { KV } from "../src/state/schema.js";
 import { SearchIndex } from "../src/state/search-index.js";
 import { VectorIndex } from "../src/state/vector-index.js";
@@ -84,7 +84,12 @@ async function setup() {
     git("add", "state.json"); git("commit", "-m", "Synthetic snapshot fixture");
     return git("rev-parse", "HEAD");
   };
-  return { kv, sdk, call, dir, git, archive, intercept: (fn?: typeof intercept) => { intercept = fn; } };
+  const privateScopes = () => [
+    ...[...store].filter(([scope, rows]) => rows.size && scope.includes(":generation:") && !scope.endsWith("-legacy"))
+      .map(([scope]) => scope),
+    ...[...(store.get(KV.graphControl)?.keys() ?? [])].filter(key => key.startsWith("partition:") && !key.startsWith("partition:legacy:")),
+  ];
+  return { kv, sdk, call, dir, git, archive, privateScopes, intercept: (fn?: typeof intercept) => { intercept = fn; } };
 }
 
 beforeEach(() => {
@@ -146,6 +151,47 @@ describe("Git snapshot ingestion", () => {
     } finally { vi.unstubAllEnvs(); }
   });
 
+  it("serializes a snapshot merge with the cascade revision check for the same memory", async () => {
+    const r = await setup();
+    const active = memory("revision-owner", "current");
+    const commitHash = r.archive({ sessions: [], memories: [active], observations: {} });
+    await r.kv.set(KV.memories, active.id, { ...active, isLatest: false, supersededBy: "new" });
+    let locked: boolean | undefined;
+    r.intercept(async (fn, p) => {
+      if (fn === "state::set" && p.scope === KV.memories && p.key === active.id) {
+        locked = isKeyedLockHeld(`mem:memory:${active.id}`);
+      }
+    });
+    const result = await r.call("mem::snapshot-restore", { mode: "merge", commitHash });
+    expect(result.success, result.error).toBe(true);
+    expect(await r.kv.get(KV.memories, active.id)).toEqual(active);
+    expect(locked).toBe(true);
+  });
+
+  it("does not stage a project graph when a late write would be lost on replacement", async () => {
+    try {
+      const r = await historyFixture();
+      await r.partition.set(KV.graphEdgeHistory, "old", r.historical);
+      const { snapshot } = await r.call("mem::snapshot-create");
+      const before = await r.kv.get(KV.graphControl, "generation");
+      let staged = 0;
+      for (const id of ["late-1", "late-2"]) {
+        let lists = 0;
+        r.intercept(async (fn, p) => {
+          if (fn === "state::list" && p.scope === KV.sessions && ++lists === 2) {
+            await r.kv.set(KV.memories, id, memory(id, "unsaved"));
+          }
+          if (fn === "state::set" && p.scope.includes(":generation:") && !p.scope.endsWith("-legacy")) staged++;
+        });
+        const result = await r.call("mem::snapshot-restore", { mode: "replace", force: true, commitHash: snapshot.commitHash });
+        expect(result).toMatchObject({ success: false, error: expect.stringContaining("Nothing was changed") });
+        expect(await r.kv.get(KV.memories, id)).toEqual(memory(id, "unsaved"));
+        expect(await r.kv.get(KV.graphControl, "generation")).toBe(before);
+      }
+      expect(staged).toBe(0);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it.each(["write", "readback"])("R17 C6 refuses publication after a staged history %s failure", async failure => {
     try {
       const r = await historyFixture();
@@ -176,6 +222,7 @@ describe("Git snapshot ingestion", () => {
       expect.soft(await r.kv.get(KV.sessions, session.id)).toEqual(session);
       expect.soft(await r.kv.get(KV.observations(session.id), evidence.id)).toEqual(evidence);
       expect.soft(await r.kv.get(KV.memories, live.id)).toEqual(live);
+      expect(r.privateScopes()).toEqual([]);
     } finally { vi.unstubAllEnvs(); }
   });
 
@@ -196,6 +243,52 @@ describe("Git snapshot ingestion", () => {
       expect(result.success).toBe(false);
       expect(await r.kv.get(KV.graphControl, "generation")).toBe(replacement);
       expect(await r.kv.get(KV.memories, live.id)).toEqual(live);
+      expect(r.privateScopes()).toEqual([]);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("retains the published project graph if the pointer write loses its acknowledgement", async () => {
+    try {
+      const r = await historyFixture();
+      await r.partition.set(KV.graphEdgeHistory, "old", r.historical);
+      const { snapshot } = await r.call("mem::snapshot-create");
+      let published: string | undefined;
+      r.intercept(async (fn, p) => {
+        if (fn === "state::set" && p.scope === KV.graphControl && p.key === "generation") {
+          r.intercept();
+          published = p.value;
+          await r.kv.set(p.scope, p.key, p.value);
+          throw Error("acknowledgement lost");
+        }
+      });
+      const result = await r.call("mem::snapshot-restore", { mode: "replace", commitHash: snapshot.commitHash });
+      expect(result.success).toBe(false);
+      expect(published).toBeTruthy();
+      expect(await r.kv.get(KV.graphControl, "generation")).toBe(published);
+      const partition = await projectGraph(r.kv, "p");
+      expect(await partition.get(KV.graphNodes, "a")).toMatchObject({ id: "a" });
+      const old = await partition.get<GraphEdge>(KV.graphEdgeHistory, "old");
+      expect(await expandSources(partition, old!)).toEqual(r.historical);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("preserves a revision saved while project history is being staged", async () => {
+    try {
+      const r = await historyFixture();
+      await r.partition.set(KV.graphEdgeHistory, "old", r.historical);
+      const { snapshot } = await r.call("mem::snapshot-create");
+      const live = memory("live", "after capture");
+      const newer = { ...live, updatedAt: "2026-11-01T00:00:00Z" };
+      await r.kv.set(KV.memories, live.id, live);
+      r.intercept(async (fn, p) => {
+        if (fn === "state::set" && p.scope.startsWith(KV.graphEdgeHistory) && p.key === "old") {
+          await r.kv.set(KV.memories, live.id, newer);
+        }
+      });
+      const result = await r.call("mem::snapshot-restore", { mode: "replace", commitHash: snapshot.commitHash });
+      expect(result.success).toBe(false);
+      expect(await r.kv.get(KV.memories, live.id)).toEqual(newer);
+      expect(r.privateScopes()).toEqual([]);
     } finally { vi.unstubAllEnvs(); }
   });
 

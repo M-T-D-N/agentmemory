@@ -611,6 +611,8 @@ export interface GraphRetrievalIndexControl {
   edges: number;
   historyEdges: number;
   incompleteRecords: number;
+  // A bounded projection can be partial while its paged reverse index is complete.
+  pagedIncompleteRecords?: number;
   nodesByType: Record<string, number>;
   edgesByType: Record<string, number>;
   otherTypes: number;
@@ -625,6 +627,7 @@ export interface GraphRetrievalIndexRecord {
   row: (GraphNode | GraphEdge) & { indexIncomplete?: boolean } | null;
   postings?: string[];
   incomplete: boolean;
+  pagedEvidence?: true;
 }
 
 export interface GraphCascadeProgress {

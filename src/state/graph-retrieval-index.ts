@@ -84,6 +84,8 @@ function validateControl(value: GraphRetrievalIndexControl): void {
   if (bytes(value) > MAX_CONTROL_BYTES || ![2, 3, 4, 5].includes(value.schema) || typeof value.buildId !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(value.buildId) ||
       !["building", "ready", "paused"].includes(value.status) ||
       ![value.revision, value.nodes, value.edges, value.historyEdges, value.incompleteRecords, value.otherTypes].every(finiteCount) ||
+      (value.pagedIncompleteRecords !== undefined &&
+        (!finiteCount(value.pagedIncompleteRecords) || value.pagedIncompleteRecords > value.incompleteRecords)) ||
       !value.nodesByType || !value.edgesByType ||
       Object.entries(value.nodesByType).some(([type, count]) => (!NODE_TYPES.has(type) && type !== "other") || !finiteCount(count)) ||
       Object.entries(value.edgesByType).some(([type, count]) => (!EDGE_TYPES.has(type) && type !== "other") || !finiteCount(count)) ||
@@ -217,7 +219,10 @@ function validateRecord(value: GraphRetrievalIndexRecord, schema: IndexSchema): 
   const digest = digestPattern(schema);
   const postingsValid = derivedPostings(schema) ? value.postings === undefined
     : Array.isArray(value.postings) && value.postings.length <= MAX_POSTINGS && value.postings.every((p) => digest.test(p));
-  if (bytes(value) > GRAPH_INDEX_MAX_RECORD_BYTES || !postingsValid || typeof value.incomplete !== "boolean") throw new GraphIndexError("Invalid graph retrieval record");
+  if (bytes(value) > GRAPH_INDEX_MAX_RECORD_BYTES || !postingsValid || typeof value.incomplete !== "boolean" ||
+      (value.pagedEvidence !== undefined && (value.pagedEvidence !== true || !value.incomplete || !value.row))) {
+    throw new GraphIndexError("Invalid graph retrieval record");
+  }
 }
 
 function storedPostings(format: IndexFormat, kind: GraphIndexRecordKind, record: GraphRetrievalIndexRecord): string[] {
@@ -242,6 +247,9 @@ async function planRecord(kv: StateKV, control: GraphRetrievalIndexControl, kind
   const projection = row?.sourceRef ? await expandSources(kv, row, 513, true) : input;
   const after = project(control.schema, kind, id, projection);
   const stored = storedRecord(control, after);
+  // Preserve partial projection diagnostics. Only owners that also have
+  // the durable reverse postings can satisfy a cascade outside that preview.
+  if (stored?.incomplete && stored.row && row?.sourceRef && kind !== "history") stored.pagedEvidence = true;
   if (stored) validateRecord(stored, control.schema);
   const memberId = hash(id, control.schema), digest = digestPattern(control.schema);
   const editPosting = async (posting: string, add: boolean) => {
@@ -298,6 +306,10 @@ async function planRecord(kv: StateKV, control: GraphRetrievalIndexControl, kind
   const counted = (row: GraphNode | GraphEdge | null | undefined) => Boolean(row && (kind !== "edge" || (row as GraphEdge).isLatest !== false));
   next[countKey(kind)] += Number(counted(after?.row)) - Number(counted(before?.row));
   next.incompleteRecords += Number(Boolean(after?.incomplete)) - Number(Boolean(before?.incomplete));
+  if (stored?.pagedEvidence || before?.pagedEvidence) {
+    next.pagedIncompleteRecords = (control.pagedIncompleteRecords ?? 0)
+      + Number(!!stored?.pagedEvidence) - Number(!!before?.pagedEvidence);
+  }
   if (kind !== "history") {
     // Counts alone cannot detect a replacement edge or a renamed node.
     if (control.status === "ready" && !control.batchPending) next.snapshotStale = true;

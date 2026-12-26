@@ -10,6 +10,7 @@ import type {
   Memory,
   GraphNode,
   GraphEdge,
+  GraphCoverage,
   CompressedObservation,
   AccessLogExport,
   ExportData,
@@ -25,7 +26,7 @@ import { isKeyedLockHeld, withKeyedLock, withReentrantKeyedLock } from "../state
 import { isManagedImagePath } from "../utils/image-store.js";
 import { recordAudit, safeAudit } from "./audit.js";
 import { createImporter, EXPORT_COLLECTIONS } from "./export-import.js";
-import { archiveGraphKey, collectGraphRows, projectScoped, writeGraph } from "../state/graph-project.js";
+import { archiveGraphKey, collectGraphRows, projectGraph, projectScoped, writeGraph } from "../state/graph-project.js";
 import { allSources, expandCollectedSources, expandSources, exportGraphSources, planSources } from "../state/graph-provenance.js";
 import { persistGraphRecords, validateGraphImport } from "../state/graph-ingestion.js";
 import { getImageRefCount, imageRefsOf, restoreImageRef } from "./image-refs.js";
@@ -81,7 +82,50 @@ type SnapshotArchive = Partial<ExportData> & {
   counts?: Record<string, number>;
   keyed?: KeyedRows;
   projectEdgeHistory?: GraphEdge[];
+  projectGraphCoverage?: { project: string; coverage: GraphCoverage }[];
 };
+
+// A successful empty answer has coverage even if the partition has no
+// graph records yet. Enumerate sessions before capturing the graph.
+async function projectProgress(root: StateKV, sessions: Session[]) {
+  const grouped = new Map<string, string[]>();
+  for (const { project, id } of sessions) {
+    if (!project) continue;
+    const ids = grouped.get(project) ?? [];
+    ids.push(id);
+    grouped.set(project, ids);
+  }
+  const saved: NonNullable<SnapshotArchive["projectGraphCoverage"]> = [];
+  for (const [project, keys] of grouped) {
+    const partition = await projectGraph(root, project);
+    const values = await partition.getMany<GraphCoverage>(KV.graphCoverage, keys);
+    for (const [index, coverage] of values.entries()) {
+      if (!coverage) continue;
+      if (coverage.sessionId !== keys[index]) throw Error("Project coverage ownership mismatch");
+      saved.push({ project, coverage });
+    }
+  }
+  return saved;
+}
+
+function validateProjectProgress(archive: SnapshotArchive) {
+  const saved = archive.projectGraphCoverage;
+  const count = archive.counts?.projectGraphCoverage;
+  if (saved === undefined && count === undefined) return;
+  if (archive.schemaVersion !== PROTECTED_SNAPSHOT_VERSION || archive.graphScope !== "project" ||
+      !Array.isArray(saved) || saved.length !== count) throw Error("Invalid project graph coverage");
+  const pending = new Map((archive.sessions ?? []).map(s => [s.id, s.project]));
+  for (const entry of saved) {
+    const coverage = entry?.coverage;
+    if (!coverage || typeof entry.project !== "string" || !entry.project.trim() || entry.project !== entry.project.trim() ||
+        typeof coverage.sessionId !== "string" || pending.get(coverage.sessionId) !== entry.project ||
+        !coverage.observations || typeof coverage.observations !== "object" || Array.isArray(coverage.observations) ||
+        Object.values(coverage.observations).some(row => typeof row?.text !== "string" || typeof row.llm !== "boolean")) {
+      throw Error("Invalid project graph coverage");
+    }
+    pending.delete(coverage.sessionId);
+  }
+}
 
 // Global history remains in the keyed archive. Historical project edges are
 // not live edges and must never be published through persistGraphRecords.
@@ -274,7 +318,8 @@ function replaceRefusal(archive: SnapshotArchive): string | null {
 }
 
 function exportPart(archive: SnapshotArchive): ExportData {
-  const { schemaVersion: _schema, counts: _counts, keyed: _keyed, projectEdgeHistory: _history, ...exportData } = archive;
+  const { schemaVersion: _schema, counts: _counts, keyed: _keyed, projectEdgeHistory: _history,
+    projectGraphCoverage: _coverage, ...exportData } = archive;
   return exportData as ExportData;
 }
 
@@ -317,6 +362,7 @@ export function registerSnapshotFunction(
 
         const progress = await readKeyedScopes(kv, PROGRESS_SCOPES);
         const sessions = await kv.list<Session>(KV.sessions);
+        const projectGraphCoverage = projectScoped() ? await projectProgress(kv, sessions) : undefined;
         const memories = await collectAll<Memory>(kv, KV.memories);
         const graphNodes = await exportGraphSources(kv, await collectGraphRows<GraphNode>(kv, KV.graphNodes));
         const graphEdges = await exportGraphSources(kv, await collectGraphRows<GraphEdge>(kv, KV.graphEdges));
@@ -376,7 +422,7 @@ export function registerSnapshotFunction(
               .filter(([name]) => name !== "graphNodes" && name !== "graphEdges")
               .map(async ([name, scope]) => [name, await collectAll(kv, scope)] as const),
           )),
-          ...(projectScoped() ? { graphScope: "project", projectEdgeHistory } : {}),
+          ...(projectScoped() ? { graphScope: "project", projectEdgeHistory, projectGraphCoverage } : {}),
           graphNodes,
           graphEdges,
           observations,
@@ -384,6 +430,7 @@ export function registerSnapshotFunction(
           keyed: { ...progress, ...records, [KV.imageRefs]: imageRefs },
         } as SnapshotArchive;
         archive.counts = archiveCounts(archive);
+        if (projectGraphCoverage) validateProjectProgress({ ...archive, schemaVersion: PROTECTED_SNAPSHOT_VERSION });
 
         writeFileSync(
           join(snapshotDir, "state.json"),
@@ -474,6 +521,7 @@ export function registerSnapshotFunction(
 
   async function readArchive(commitHash: string, replace = false): Promise<SnapshotArchive> {
     let archive = JSON.parse(await gitExec(snapshotDir, ["show", `${commitHash}:state.json`], Infinity)) as SnapshotArchive;
+    validateProjectProgress(archive);
     if (archive.schemaVersion === PROTECTED_SNAPSHOT_VERSION) {
       const nodes = (archive.graphNodes as unknown as { partitions?: GraphNode[] })?.partitions;
       const edges = (archive.graphEdges as unknown as { partitions?: GraphEdge[] })?.partitions;
@@ -509,7 +557,17 @@ export function registerSnapshotFunction(
     await claimImageCounts(state, images, 1);
     const imported = await createImporter(state, {
       undo: exportPart(undo), removed,
-      stageProjectHistory: fresh => restoreProjectHistory(fresh, archive),
+      stageProjectState: async fresh => {
+        await restoreProjectHistory(fresh, archive);
+        for (const { project, coverage } of archive.projectGraphCoverage ?? []) {
+          const partition = await projectGraph(fresh, project);
+          await partition.set(KV.graphCoverage, coverage.sessionId, coverage);
+          const restored = await partition.get<GraphCoverage>(KV.graphCoverage, coverage.sessionId);
+          if (!restored || stableStringify(restored) !== stableStringify(coverage)) {
+            throw Error("Project graph coverage readback mismatch");
+          }
+        }
+      },
     })({ exportData: exportPart(archive), strategy: "replace" });
     if (!imported.success) {
       // Refused before anything was changed.

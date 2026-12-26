@@ -338,6 +338,25 @@ describe("Cascade Update Function", () => {
     expect(fixture.store.get(KV.graphControl)!.has("cascade:unnamed")).toBe(true);
   });
 
+  it.each(["paged", "inline"])("R24 distinguishes %s projection loss from missing reverse postings", async source => {
+    const { persistGraphRecords } = await import("../src/state/graph-ingestion.js");
+    const large = { ...graphNode("other"), sourceObservationIds: Array.from({ length: 130 }, (_, i) => "o" + i) };
+    try {
+      if (source === "inline") await kv.set(KV.graphNodes, large.id, large);
+      vi.stubEnv("AGENTMEMORY_GRAPH_PROVENANCE", "all");
+      await persistGraphRecords(kv, [graphNode("match"), ...(source === "paged" ? [large] : [])], []);
+      await kv.set(KV.memories, "superseded", memoryWithSources(["source"]));
+      const result = await sdk.trigger("mem::cascade-update", { supersededMemoryId: "superseded" });
+      expect(result).toMatchObject({ flagged: { nodes: 1 }, graphDeferred: source === "inline" });
+      expect((await kv.listKeys(KV.graphControl)).some(k => k.startsWith("cascade:"))).toBe(source === "inline");
+      if (source === "paged") {
+        await kv.set(KV.memories, "superseded", memoryWithSources(["o0"]));
+        expect(await sdk.trigger("mem::cascade-update", { supersededMemoryId: "superseded" }))
+          .toMatchObject({ flagged: { nodes: 1 }, graphDeferred: false });
+      }
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("drains a high-degree cascade in yielding batches without whole graph reads", async () => {
     await kv.set(KV.memories, "superseded", memoryWithSources(["source"]));
     for (let i = 0; i < 80; i++) await kv.set(KV.graphNodes, `n${i}`, graphNode(`n${i}`));

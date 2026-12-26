@@ -228,7 +228,10 @@ export function registerCascadeFunction(sdk: IIIClient, state: StateKV): void {
                 offset = nextOffset;
                 const advanced = !!nextResume?.cursor && nextResume.cursor !== resume?.cursor;
                 resume = nextResume;
-                const incomplete = reader.status.incompleteRecords > 0;
+                // Full discovery already traversed reverse postings. An
+                // inline overflow (including old unclassified rows) still needs repair.
+                const covered = full ? reader.status.pagedIncompleteRecords ?? 0 : 0;
+                const incomplete = reader.status.incompleteRecords > covered;
                 continueBatches = graphTruncated && !graphReason &&
                   (advanced || offset > previousOffset || flaggedNodes + flaggedEdges > priorCount);
                 graphDeferred ||= graphTruncated || offset < sourceIds.length || incomplete;

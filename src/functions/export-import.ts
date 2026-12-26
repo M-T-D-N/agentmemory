@@ -389,7 +389,7 @@ export function createImporter(
     checkOnly?: boolean;
     undo?: ExportData;
     removed?: Array<Memory | CompressedObservation>;
-    stageProjectHistory?: (root: StateKV) => Promise<void>;
+    stageProjectState?: (root: StateKV) => Promise<void>;
   },
 ) {
   const ceiling = (max: number) => (snapshot ? Infinity : max);
@@ -674,14 +674,14 @@ export function createImporter(
           if (owners) return refuse(owners);
 
           let graphCurrent: (() => Promise<boolean>) | undefined;
-          const stageHistory = snapshot?.stageProjectHistory;
-          if (graphOptions.graphScope === "project" && stageHistory) {
+          const stageProjectState = snapshot?.stageProjectState;
+          if (graphOptions.graphScope === "project" && stageProjectState) {
             // Check the locked owners before allocating a generation. Read
             // the other stores after staging to catch concurrent additions.
             try {
               const staged = await prepareGraphGeneration(kv, async fresh => {
                 const counts = await persistGraphRecords(fresh, nodes, edges, { ...graphOptions, replace: false });
-                await stageHistory(fresh);
+                await stageProjectState(fresh);
                 return counts;
               });
               discardGraph = staged.discard;

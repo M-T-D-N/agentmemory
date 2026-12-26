@@ -311,28 +311,42 @@ export class GraphQuery {
         let owners = page.ids;
         const verified = new Set<string>();
         if (paged) {
+          // Hybrid search consumes the first page only. Include legacy
+          // inline owners before edge-only postings can spend its budget.
+          const inline: string[] = [];
+          const inspected = new Map<string, GraphNode | null>();
+          if (!cursor) for (const candidate of owners) {
+            if (nodes.has(candidate)) continue;
+            if (reader.remainingReads <= reserve) { partial = true; this.truncated(); break; }
+            const raw = await reader.read<GraphNode>(KV.graphNodes, candidate);
+            inspected.set(candidate, raw);
+            if (!raw || raw.stale || raw.sourceRef || !raw.sourceObservationIds.includes(id)) continue;
+            inline.push(candidate);
+            verified.add(candidate);
+            reserve = CHUNK_TRAVERSAL_RESERVE;
+            if (inline.length + nodes.size >= MAX_START_NODES) break;
+          }
           const extra = await querySourcePage({
             // Reserve traversal reads as soon as this page verifies a start, even mid-page.
             onVerifiedNode: () => { reserve = CHUNK_TRAVERSAL_RESERVE; },
             get: async <T>(scope: string, key: string) => {
+              if (scope === KV.graphNodes && inspected.has(key)) return inspected.get(key) as T | null;
               if (reader.remainingReads <= reserve) throw Error("Source read budget reached");
               const row = await reader.read<T>(scope, key);
               if (reader.exhausted) throw Error("Source read interrupted");
               return row;
             },
-          }, { sourceKind: "observation", sourceId: id, sourceCursor: cursor }, build, MAX_START_NODES - nodes.size);
+          }, { sourceKind: "observation", sourceId: id, sourceCursor: cursor }, build, MAX_START_NODES - nodes.size - inline.length);
           this.controller.signal.throwIfAborted();
           positions[i] = extra.sourceCursor ?? null;
           partial ||= !!extra.partial;
           if (extra.partial || extra.sourceCursor) this.truncated();
           const related = extra.sourceOwners?.filter(owner => owner.kind === "node").map(owner => owner.id) ?? [];
           for (const nodeId of related) verified.add(nodeId);
-          // Include pre-cutover inline nodes once the last immutable page
-          // has been read, including when all paged owners are edges.
-          if (extra.sourceCursor) owners = related;
-          else if (!cursor) owners = [...new Set([...related, ...owners])];
+          if (!cursor) owners = [...new Set([...inline, ...related])];
+          else if (extra.sourceCursor) owners = related;
           else {
-            const inline: string[] = [];
+            // Older cursors may not have visited the inline owners yet.
             for (const candidate of owners) {
               if (verified.has(candidate)) continue;
               const raw = await reader.read<GraphNode>(KV.graphNodes, candidate);

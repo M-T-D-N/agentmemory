@@ -480,7 +480,7 @@ it.each(["absent", "failed", "fallback"])("R17 C2 preserves a retry cursor only 
   expect(!!query.diagnostics().sourceCursor).toBe(kind === "failed");
 });
 
-it("returns inline evidence after paging through a full posting of edges", async () => {
+it("R24 returns inline evidence to hybrid search on the first page of an edge-only posting", async () => {
   const { kv } = createGraphIndexState();
   await initializeGraphIndex(kv, { status: "ready" });
   for (const id of ["obs_1", "obs_2"]) await kv.set(KV.observations("s"), id, { id, sessionId: "s", title: id });
@@ -495,7 +495,14 @@ it("returns inline evidence after paging through a full posting of edges", async
   })));
   const graph = new GraphRetrieval(kv, undefined, () => "s");
   const first = graph.createQuery();
-  await first.expandFromChunks(["obs_1"]);
+  const initial = await first.expandFromChunks(["obs_1"]);
+  expect(initial.map(hit => hit.obsId)).toContain("obs_2");
+  const { HybridSearch } = await import("../src/state/hybrid-search.js");
+  vi.stubEnv("AGENTMEMORY_GRAPH_BUDGET_MS", "5000");
+  const index = { search: () => [], layerOf: () => "observation", sessionOf: () => "s" };
+  const vector = { size: 1, search: () => [{ obsId: "obs_1", sessionId: "s", score: 1 }] };
+  const hybrid = new HybridSearch(index as never, vector as never, { embed: async () => [1] } as never, kv, 0.4, 0.6, 0.3, false);
+  expect((await hybrid.search("topic")).find(hit => hit.observation.id === "obs_2")?.graphScore).toBeGreaterThan(0);
   const cursor = first.diagnostics().sourceCursor;
   expect(cursor).toBeTruthy();
   const next = await graph.createQuery().expandFromChunks(["obs_1"], 1, 10, "all", cursor);

@@ -314,6 +314,72 @@ describe("Git snapshot ingestion", () => {
     } finally { vi.unstubAllEnvs(); }
   });
 
+  it.each([true, false])("R24 keeps project extraction progress across replace with records=%s", async records => {
+    const r = await setup();
+    try {
+      vi.stubEnv("AGENTMEMORY_GRAPH_SCOPE", "project");
+      vi.stubEnv("GRAPH_EXTRACTION_ENABLED", "true");
+      const compress = vi.fn(async () => records
+        ? '<entities><entity type="concept" name="topic"/></entities><relationships/>'
+        : '<entities></entities><relationships></relationships>');
+      registerGraphFunction(r.sdk as never, r.kv, { name: "test", compress } as never);
+      const session = { id: "session", project: "p", cwd: "/p", startedAt: timestamp, endedAt: timestamp,
+        status: "completed", observationCount: 1 };
+      await r.kv.set(KV.sessions, session.id, session);
+      await r.kv.set(KV.observations("session"), "seed", observation("seed", "Topic"));
+      expect(await r.call("mem::graph-extract", { sessionId: "session" })).toMatchObject({ llm: true, batches: 1 });
+      const before = await projectGraph(r.kv, "p");
+      const coverage = await before.get(KV.graphCoverage, "session");
+      expect(coverage).toMatchObject({ observations: { seed: { llm: true } } });
+      await r.kv.set(KV.graphCoverage, "session", { global: true });
+      const { snapshot } = await r.call("mem::snapshot-create");
+      await before.delete(KV.graphCoverage, "session");
+      const restore = await r.call("mem::snapshot-restore", { mode: "replace", commitHash: snapshot.commitHash });
+      expect(restore.success, restore.error).toBe(true);
+      const after = await projectGraph(r.kv, "p");
+      expect(await after.get(KV.graphCoverage, "session")).toEqual(coverage);
+      expect(await (await projectGraph(r.kv, "q")).get(KV.graphCoverage, "session")).toBeNull();
+      expect(await r.call("mem::graph-build")).toMatchObject({ success: true, batches: 0 });
+      expect(compress).toHaveBeenCalledTimes(1);
+      expect((await r.call("mem::snapshot-restore", { mode: "replace", commitHash: restore.previousCommit })).success).toBe(true);
+      expect(await (await projectGraph(r.kv, "p")).get(KV.graphCoverage, "session")).toBeNull();
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it.each(["write", "readback", "wrong project", "missing row"])("R24 refuses invalid coverage before publishing a replacement (%s)", async fault => {
+    const r = await setup();
+    try {
+      vi.stubEnv("AGENTMEMORY_GRAPH_SCOPE", "project");
+      await r.kv.set(KV.sessions, "session", { id: "session", project: "p", cwd: "/p", startedAt: timestamp,
+        endedAt: timestamp, status: "completed", observationCount: 0 });
+      const old = await projectGraph(r.kv, "p");
+      const progress = { sessionId: "session", observations: {}, updatedAt: timestamp };
+      await old.set(KV.graphCoverage, "session", progress);
+      const { snapshot } = await r.call("mem::snapshot-create");
+      let commitHash = snapshot.commitHash;
+      if (fault === "wrong project" || fault === "missing row") {
+        const data = JSON.parse(r.git("show", commitHash + ":state.json"));
+        if (fault === "wrong project") data.projectGraphCoverage[0].project = "q";
+        else data.projectGraphCoverage = [];
+        commitHash = r.archive(data);
+      }
+      await old.set(KV.graphCoverage, "session", { ...progress, updatedAt: "2026-11-15" });
+      let injected = false;
+      r.intercept(async (id, p) => {
+        if (!p.scope.startsWith(KV.graphCoverage + ":generation:project-") || p.scope.endsWith("-legacy")) return;
+        if (fault === "write" && id === "state::set") { injected = true; throw Error("coverage write"); }
+        if (fault === "readback" && id === "state::get") { injected = true; throw Error("coverage readback"); }
+      });
+      const result = await r.call("mem::snapshot-restore", { mode: "replace", commitHash });
+      expect(result.success).toBe(false);
+      expect(result.error).toMatch(/coverage/i);
+      expect(injected).toBe(fault === "write" || fault === "readback");
+      expect(await r.kv.get(KV.graphControl, "generation")).toBeNull();
+      expect(await old.get(KV.graphCoverage, "session")).toMatchObject({ updatedAt: "2026-11-15" });
+      expect(r.privateScopes()).toEqual([]);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   async function historyFixture() {
     const r = await setup();
     vi.stubEnv("AGENTMEMORY_GRAPH_SCOPE", "project");

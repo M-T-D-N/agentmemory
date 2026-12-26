@@ -947,6 +947,7 @@ export interface Lease {
   expiresAt: string;
   renewedAt?: string;
   status: "active" | "expired" | "released";
+  completionPending?: { result: string; releaseAuditAt?: string; actionAuditAt?: string };
 }
 
 export interface Routine {
@@ -1006,6 +1007,8 @@ export interface Checkpoint {
   result?: unknown;
   expiresAt?: string;
   linkedActionIds: string[];
+  unblockingPending?: true;
+  resolutionAuditPending?: true;
 }
 
 export interface Sketch {
@@ -1041,6 +1044,11 @@ export interface Sentinel {
   triggeredAt?: string;
   expiresAt?: string;
   linkedActionIds: string[];
+  unblockingPending?: true;
+  triggerAuditPending?: {
+    functionId: string;
+    details: Record<string, unknown>;
+  };
   escalatedAt?: string;
 }
 

@@ -103,6 +103,41 @@ describe("graph prompt batches", () => {
 });
 
 describe("mem::graph-extract", () => {
+  it("reuses a legacy escaped node and its edges when the same observation is extracted again", async () => {
+    const { kv, call, compress } = await setup();
+    const createdAt = "2026-10-02T00:00:00.000Z";
+    const legacy: GraphNode = { id: "legacy", type: "function", name: "run&lt;A&amp;B&gt;", createdAt,
+      properties: { retained: "yes" }, sourceObservationIds: ["before", "a"] };
+    const target: GraphNode = { ...legacy, id: "target", name: "next" };
+    await persistGraphDelta(kv, [legacy, target], [{ id: "edge", type: "uses", sourceNodeId: legacy.id,
+      targetNodeId: target.id, createdAt, weight: 0.5, sourceObservationIds: ["before"] }]);
+    for (const id of ["a", "later"]) {
+      compress.mockResolvedValueOnce(`<entities>
+        <entity type="function" name="run&lt;A&amp;B&gt;" source_refs="1"/>
+        <entity type="function" name="next" source_refs="1"/></entities><relationships>
+        <relationship type="uses" source="run&lt;A&amp;B&gt;" target="next" source_refs="1"/></relationships>`);
+      await call("mem::graph-extract", { observations: [observation(id, { files: [] })] });
+    }
+    expect(await kv.list(KV.graphNodes)).toHaveLength(2);
+    expect(await kv.get(KV.graphNodes, legacy.id)).toMatchObject({ name: "run<A&B>",
+      properties: legacy.properties, sourceObservationIds: ["before", "a", "later"] });
+    expect(await kv.get(KV.graphNameIndex, "function|run<A&B>")).toBe(legacy.id);
+    expect(await kv.get(KV.graphNameIndex, "function|" + legacy.name)).toBeNull();
+    expect(await kv.list(KV.graphEdges)).toEqual([expect.objectContaining({
+      id: "edge", sourceNodeId: legacy.id, sourceObservationIds: ["before", "a", "later"],
+    })]);
+  });
+
+  it("leaves an unrelated literal name containing an XML entity alone", async () => {
+    const { kv, call, compress } = await setup();
+    await persistGraphDelta(kv, [{ id: "literal", type: "concept", name: "A&amp;B", properties: {},
+      createdAt: "2026-10-02T00:00:00.000Z", sourceObservationIds: ["different"] }], []);
+    compress.mockResolvedValueOnce(answer("A&amp;B"));
+    await call("mem::graph-extract", { observations: [observation("a", { files: [] })] });
+    expect(await kv.get(KV.graphNameIndex, "concept|A&amp;B")).toBe("literal");
+    expect((await kv.list<GraphNode>(KV.graphNodes)).map(node => node.name).sort()).toEqual(["A&B", "A&amp;B"]);
+  });
+
   it("resolves XML-escaped endpoints to observed files and decodes properties exactly once", async () => {
     const { kv, call, compress } = await setup();
     const rows = [observation("a", { files: ["src/a&b.ts"] }), observation("b", { files: ["src/a&amp;b.ts"] })];
@@ -201,6 +236,8 @@ describe("mem::graph-extract", () => {
 
   it.each([
     ["JWT", ""], ["jwt", ""], ["JWT", '<entity type="concept" name="JWT" source_refs="1"/>'],
+    ["JWT", '<entity type="concept" name="jwt" source_refs="1"/>'],
+    ["jwt", '<entity type="concept" name="jwt" source_refs="1"/>'],
   ])("drops a self-link from the spelling %s with declaration %s", async (source, declaration) => {
     const { kv, call, compress } = await setup();
     const target = source === "JWT" ? "jwt" : "JWT";
@@ -300,6 +337,17 @@ describe("mem::graph-extract", () => {
     expect(await kv.list<GraphEdge>(KV.graphEdges)).toEqual([expect.objectContaining({
       type: "uses", targetNodeId: target.id, sourceObservationIds: rows.map(row => row.id),
     })]);
+  });
+
+  it("keeps a model-declared alias's properties on the observed concept", async () => {
+    const { kv, call, compress } = await setup();
+    compress.mockResolvedValueOnce(`<entities><entity type="concept" name="jwt" source_refs="1">
+      <property key="role">format</property></entity><entity type="function" name="main" source_refs="1"/></entities>
+      <relationships><relationship type="uses" source="main" target="jwt" source_refs="1"/></relationships>`);
+    await call("mem::graph-extract", { observations: [observation("a", { files: [], concepts: ["JWT", "jwt"] })] });
+    const concepts = (await kv.list<GraphNode>(KV.graphNodes)).filter(n => n.type === "concept");
+    expect(concepts).toEqual([expect.objectContaining({ name: "JWT", properties: { role: "format" } })]);
+    expect(await kv.list(KV.graphEdges)).toEqual([expect.objectContaining({ targetNodeId: concepts[0].id })]);
   });
 
   it("does not infer an alias in an observation that never used that spelling", async () => {

@@ -144,14 +144,16 @@ export async function drainDeletedTurnPages(kv: StateKV, sessionId?: string) {
       const live = await kv.get<{ turnText?: { gen?: string } }>(KV.observations(session), obsId);
       if (live === null || (live && live.turnText === undefined)) {
         await clearTurnPages(kv, session, obsId);
-      } else if (live?.turnText?.gen) {
+      } else if (!live?.turnText || typeof live.turnText !== "object") {
+        throw new Error("Cannot determine retained page ownership");
+      } else if (live.turnText.gen !== undefined) {
         const gen = live.turnText.gen;
-        if (!/^[0-9a-f]{1,32}$/i.test(gen)) throw new Error("Invalid turn text generation");
+        if (typeof gen !== "string" || !/^[0-9a-f]{1,32}$/i.test(gen)) throw new Error("Invalid turn text generation");
         await clearTurnPages(kv, session, obsId, key => !key.startsWith(gen + ":"));
-      } else if (live?.turnText && live.turnText.gen === undefined) {
+      } else {
         // Legacy live rows still own their unprefixed numeric pages.
         await clearTurnPages(kv, session, obsId, key => /^[0-9a-f]{1,32}:\d+$/i.test(key));
-      } else throw new Error("Cannot determine retained page ownership");
+      }
       await kv.delete(KV.turnPageCleanup, `${session}:${obsId}`);
     };
     try {

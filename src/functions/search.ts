@@ -1,3 +1,4 @@
+import { stableStringify } from "../capture/event-id.js";
 import type { IIIClient } from 'iii-sdk'
 import { readTurnText } from "./observation-source.js";
 import type { GraphObservationAuthorization } from "./graph-retrieval.js";
@@ -431,13 +432,8 @@ function getRebuildEmbedBatchSize(): number {
   return Number.isFinite(n) && n > 0 ? n : DEFAULT_REBUILD_EMBED_BATCH
 }
 
-// Shared BM25 + batched-vector indexing for a set of records. The full
-// rebuild and every import path (export-import, jsonl replay) funnel
-// through this so they index identically and none can silently skip the
-// vector side. It does NOT clear the index — callers that rebuild clear
-// first; importers add. When no embedding provider is configured it skips
-// the vector enqueue entirely, so a keyless install never allocates embed
-// jobs it would immediately discard.
+class RetainedOwnershipUnavailable extends Error {}
+
 async function indexRetained(
   idx: SearchIndex, kv: StateKV, obs: CompressedObservation, owner?: SearchIndexRevision,
 ): Promise<SearchIndexRevision | false> {
@@ -447,8 +443,10 @@ async function indexRetained(
     // lock. Its generation was verified during staging.
     if (owner) return owner.isCurrent()
     const read = () => kv.get<CompressedObservation>(KV.observations(obs.sessionId), obs.id)
-    const live = await read().catch(read)
-    return !!live?.turnText && live.turnText.gen === obs.turnText?.gen && live.turnText.sha256 === obs.turnText?.sha256
+    const live = await read().catch(read).catch(cause => {
+      throw new RetainedOwnershipUnavailable("Cannot verify retained observation", { cause })
+    })
+    return !!live?.turnText && stableStringify(live) === stableStringify(obs)
   }
   try {
     let text: string
@@ -484,6 +482,13 @@ export function deferRetainedIndex(kv: StateKV, obs: CompressedObservation) {
   scheduleKeywordRetry(kv)
 }
 
+// Shared BM25 + batched-vector indexing for a set of records. The full
+// rebuild and every import path (export-import, jsonl replay) funnel
+// through this so they index identically and none can silently skip the
+// vector side. It does NOT clear the index — callers that rebuild clear
+// first; importers add. When no embedding provider is configured it skips
+// the vector enqueue entirely, so a keyless install never allocates embed
+// jobs it would immediately discard.
 export async function indexRecords(
   observations: CompressedObservation[],
   memories: Memory[],
@@ -495,6 +500,7 @@ export async function indexRecords(
   const batchSize = getRebuildEmbedBatchSize()
   const revisions = new Map<Memory | CompressedObservation, SearchIndexRevision>()
   let count = 0
+  let retainedFailure: { error: unknown } | undefined
   for (const memory of memories) {
     if (memory.isLatest === false || !memory.title || !memory.content) continue
     idx.add(memoryToObservation(memory), "memory", memory.project)
@@ -509,10 +515,11 @@ export async function indexRecords(
     if (obs.turnText && kv) {
       try {
         if (!stillIndexed(await indexRetained(idx, kv, obs, owner))) continue
-      } catch {
+      } catch (error) {
         // Hand off only this row. Jobs already leased for the batch still
         // need to flush, and the remaining sessions may be healthy.
         deferRetainedIndex(kv, obs)
+        if (!(error instanceof RetainedOwnershipUnavailable)) retainedFailure ??= { error }
         logger.warn("retained indexing deferred", { observationId: obs.id })
         continue
       }
@@ -556,6 +563,7 @@ export async function indexRecords(
   } finally {
     for (const revision of revisions.values()) revision.release()
   }
+  if (retainedFailure) throw retainedFailure.error
   return count
 }
 

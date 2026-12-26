@@ -170,7 +170,7 @@ export function forgetImageHold(kv: StateKV, path: string, sessionId: string, ob
 // The archived row has already moved out of the live bucket. Include it in the
 // original order, but only publish its still-visible siblings.
 async function expandSessionOwner(
-  kv: StateKV, path: string, sessionId: string, id: string, timestamp?: string,
+  kv: StateKV, path: string, sessionId: string, id: string, timestamp: string | undefined, owners: ImageOwner[],
 ): Promise<ImageOwner[]> {
   const instant = (date?: string) => {
     const ms = Date.parse(date ?? "");
@@ -184,7 +184,50 @@ async function expandSessionOwner(
     if (row?.sessionId === sessionId && row.id === key && imageRefsOf(row).has(path))
       captures.push({ observationId: key, at: instant(row.timestamp) });
   }
-  return captures.sort((a, b) => a.at - b.at).map(({ observationId }) => ({ sessionId, observationId }));
+  const byId = new Map(captures.map(c => [c.observationId, c.at]));
+  const explicit = new Map<string, ImageOwner>();
+  const isLegacy = (o: ImageOwner) => !o.observationId && o.sessionId === sessionId;
+  // Observation-only entries acquire their verified session in place. Keep
+  // the last explicit rank if both spellings occur in a mixed-version row.
+  for (const original of owners) {
+    if (isLegacy(original)) continue;
+    const owner = !original.sessionId && original.observationId && byId.has(original.observationId)
+      ? { ...original, sessionId } : original;
+    const key = ownerKey(owner);
+    explicit.delete(key);
+    explicit.set(key, owner);
+  }
+  const missing = captures.filter(c => !explicit.has(ownerKey({ sessionId, observationId: c.observationId })));
+  if (!missing.length) return [...explicit.values()];
+  // Keep explicit ranks stable. Insert implicit captures by timestamp, using
+  // the old session slot when either timestamp is missing or they tie.
+  const slot = owners.findIndex(isLegacy);
+  const result: ImageOwner[] = [];
+  missing.sort((a, b) => a.at - b.at);
+  let cursor = 0;
+  let position = 0;
+  for (const owner of explicit.values()) {
+    let other = -Infinity;
+    if (cursor < missing.length && owner.observationId && owner.sessionId) {
+      if (owner.sessionId === sessionId) other = byId.get(owner.observationId) ?? -Infinity;
+      else {
+        const row = await kv.get<CompressedObservation>(KV.observations(owner.sessionId), owner.observationId);
+        if (row && row.sessionId === owner.sessionId && row.id === owner.observationId && imageRefsOf(row).has(path))
+          other = instant(row.timestamp);
+      }
+    }
+    while (cursor < missing.length) {
+      const { observationId, at } = missing[cursor];
+      const comparable = Number.isFinite(at) && Number.isFinite(other) && at !== other;
+      if (comparable ? at > other : position < slot) break;
+      result.push({ sessionId, observationId });
+      cursor++;
+    }
+    result.push(owner);
+    position++;
+  }
+  for (; cursor < missing.length; cursor++) result.push({ sessionId, observationId: missing[cursor].observationId });
+  return result;
 }
 
 export async function moveImageOwner(
@@ -211,13 +254,7 @@ export async function moveImageOwner(
     }
     const legacy = (o: ImageOwner) => !o.observationId && o.sessionId === session;
     if (owners.some(legacy)) {
-      const captures = await expandSessionOwner(kv, filePath, session, id, timestamp);
-      // A legacy session token fills only gaps. An explicitly indexed capture
-      // keeps its position relative to newer and older owners in other sessions.
-      const explicit = new Set(owners.filter(o => !o.sessionId || o.sessionId === session).map(o => o.observationId));
-      const missing = captures.filter(o => !explicit.has(o.observationId));
-      const expanded = owners.flatMap(o => legacy(o) ? missing : [o]);
-      owners = [...new Map(expanded.map(o => [ownerKey(o), o])).values()];
+      owners = await expandSessionOwner(kv, filePath, session, id, timestamp, owners);
     }
     const matches = (o: ImageOwner) => o.observationId === id && (!o.sessionId || o.sessionId === session);
     if (!holds?.hidden.includes(token)) {

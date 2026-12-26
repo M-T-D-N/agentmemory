@@ -1238,8 +1238,8 @@ it("R4 does not rank an unlisted old capture above a newer indexed capture on re
   expect(await search()).toEqual([expect.objectContaining({ observationId: "b" })]);
 });
 
-it("R5 preserves explicit image ranks across sessions when expanding a legacy owner", async () => {
-  const { kv, move, ref, search } = visionFixture();
+it.each(["explicit", "observation only", "session only", "both spellings"])("R6 preserves session identity and image order (%s)", async mode => {
+  const { kv, move, ref, search, call } = visionFixture();
   await kv.set(KV.sessions, "s", { ...session, observationCount: 2 });
   await kv.set(KV.sessions, "other", { ...session, id: "other" });
   for (const [sessionId, id, day] of [["s", "a", "01"], ["other", "b", "02"], ["s", "c", "03"]]) {
@@ -1247,12 +1247,17 @@ it("R5 preserves explicit image ranks across sessions when expanding a legacy ow
   }
   const older = { sessionId: "other", observationId: "b" };
   const newest = { sessionId: "s", observationId: "c" };
-  await kv.set(KV.imageEmbeddings, ref, { imageRef: ref, vector: [1], owners: [{ sessionId: "s" }, older, newest] });
+  const tail = mode === "session only" ? [] : mode === "observation only" ? [{ observationId: "c" }]
+    : mode === "both spellings" ? [newest, { observationId: "c" }] : [newest];
+  const scoped = async () => (await call("vision-search", { sessionId: "s", queryText: "test" })).results;
+  await kv.set(KV.imageEmbeddings, ref, { imageRef: ref, vector: [1], owners: [{ sessionId: "s" }, older, ...tail] });
   const hidden = await move("observation", "a");
   expect(hidden).toMatchObject({ success: true });
+  expect(await scoped()).toEqual([expect.objectContaining(newest)]);
   expect(await search()).toEqual([expect.objectContaining(newest)]);
   expect(await kv.get(KV.imageEmbeddings, ref)).toMatchObject({ owners: [older, newest] });
   expect(await move("observation", "a", hidden.fingerprint)).toMatchObject({ success: true });
+  expect(await scoped()).toEqual([expect.objectContaining(newest)]);
   expect(await search()).toEqual([expect.objectContaining(newest)]);
 });
 

@@ -128,6 +128,42 @@ describe("mem::graph-extract", () => {
     })]);
   });
 
+  it("preserves a literal file and its edges when only its decoded namesake is replayed", async () => {
+    const { kv, call, compress } = await setup();
+    const file: GraphNode = { id: "literal", name: "a&amp;b.ts", type: "file", properties: {},
+      createdAt: "2026-10-02T00:00:00.000Z", sourceObservationIds: ["shared"] };
+    await persistGraphDelta(kv, [file, { ...file, id: "main", type: "function", name: "main" }], [{
+      id: "uses-literal", sourceNodeId: "main", targetNodeId: file.id, type: "uses",
+      weight: 0.8, createdAt: file.createdAt, sourceObservationIds: ["shared"],
+    }]);
+    compress.mockResolvedValueOnce(`<entities><entity type="file" name="a&amp;b.ts" source_refs="1"/>
+      <entity type="function" name="main" source_refs="1"/></entities><relationships>
+      <relationship type="uses" source="main" target="a&amp;b.ts" source_refs="1"/></relationships>`);
+    await call("mem::graph-extract", { observations: [observation("shared", { files: ["a&b.ts"] })] });
+    expect(await kv.get(KV.graphNodes, file.id)).toEqual(file);
+    expect(await kv.get(KV.graphNameIndex, "file|a&amp;b.ts")).toBe(file.id);
+    const decoded = await kv.get<string>(KV.graphNameIndex, "file|a&b.ts");
+    expect(decoded).toBeTruthy();
+    expect(decoded).not.toBe(file.id);
+    const targets = (await kv.list<GraphEdge>(KV.graphEdges)).map(e => e.targetNodeId);
+    expect(targets.sort()).toEqual([file.id, decoded].sort());
+  });
+
+  it.each([false, true])("checks all citations before repairing a legacy spelling, shared first=%s", async sharedFirst => {
+    const { kv, call, compress } = await setup();
+    const legacy: GraphNode = { id: "legacy", name: "run&lt;A&gt;", type: "function", properties: {},
+      createdAt: "2026-10-02T00:00:00.000Z", sourceObservationIds: ["shared"] };
+    await persistGraphDelta(kv, [legacy], []);
+    const ids = sharedFirst ? ["shared", "other"] : ["other", "shared"];
+    compress.mockResolvedValueOnce(`<entities><entity type="function" name="run&lt;A&gt;" source_refs="1"/>
+      <entity type="function" name="run&lt;A&gt;" source_refs="2"/></entities><relationships></relationships>`);
+    await call("mem::graph-extract", { observations: ids.map(id => observation(id, { files: [] })) });
+    const nodes = await kv.list<GraphNode>(KV.graphNodes);
+    expect(nodes).toEqual([expect.objectContaining({ name: "run<A>", id: legacy.id })]);
+    expect(nodes[0].sourceObservationIds.slice().sort()).toEqual(["other", "shared"]);
+    expect(await kv.get(KV.graphNameIndex, "function|run&lt;A&gt;")).toBeNull();
+  });
+
   it("leaves an unrelated literal name containing an XML entity alone", async () => {
     const { kv, call, compress } = await setup();
     await persistGraphDelta(kv, [{ id: "literal", type: "concept", name: "A&amp;B", properties: {},
@@ -191,6 +227,33 @@ describe("mem::graph-extract", () => {
   });
 
   describe.each([false, true])("shared concept spelling (reverse order: %s)", reverse => {
+    it.each(["split", "joint"])("keeps each alias owner's evidence for %s declarations", async mode => {
+      const { kv, call, compress } = await setup();
+      const rows = [
+        observation("A", { files: [], concepts: ["OAuth", "oauth"] }),
+        observation("B", { files: [], concepts: ["OAUTH", "oauth"] }),
+      ];
+      if (reverse) rows.reverse();
+      const refs = mode === "split" ? ["1", "2"] : ["1,2"];
+      const aliases = refs.map(ref => `<entity type="concept" name="oauth" source_refs="${ref}">
+        <property key="ref">${ref}</property></entity>`).join("");
+      compress.mockResolvedValueOnce(`<entities>${aliases}<entity type="function" name="main" source_refs="1,2"/></entities>
+        <relationships><relationship type="uses" source="main" target="oauth" source_refs="2"/>
+        <relationship type="uses" source="main" target="oauth" source_refs="1"/>
+        <relationship type="depends_on" source="oauth" target="main" source_refs="1,2"/></relationships>`);
+      await call("mem::graph-extract", { observations: rows });
+      const concepts = (await kv.list<GraphNode>(KV.graphNodes)).filter(n => n.type === "concept");
+      expect(concepts).toHaveLength(2);
+      const edges = await kv.list<GraphEdge>(KV.graphEdges);
+      expect(edges).toHaveLength(2);
+      for (const [index, row] of rows.entries()) {
+        const node = concepts.find(n => n.name === row.concepts[0])!;
+        expect(node).toMatchObject({ sourceObservationIds: [row.id],
+          properties: { ref: mode === "split" ? String(index + 1) : "1,2" } });
+        expect(edges.find(e => e.targetNodeId === node.id)).toMatchObject({ type: "uses", sourceObservationIds: [row.id] });
+      }
+    });
+
     it.each(["1", "2", "1,2"])("resolves only the canonical owner cited by %s", async refs => {
       const { kv, call, compress } = await setup();
       const rows = [

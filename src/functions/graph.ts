@@ -408,7 +408,11 @@ function parseGraphXml(
           !observed.some(node => node.name === name && node.type === type)) malformed = true;
       return;
     }
-    if (original.name && original.name !== name) legacyNames.set(nameIndexKey(type, name), scrubRecord(original.name));
+    // File observations use literal paths. Even a shared observation
+    // cannot establish that an independently stored path was encoded.
+    if (type !== "file" && original.name && original.name !== name) {
+      legacyNames.set(nameIndexKey(type, name), scrubRecord(original.name));
+    }
     const properties: Record<string, string> = {};
     for (const match of propsBlock.matchAll(/<property\b([^<>]*)>([^<]*)<\/property\s*>/g)) {
       const key = parseAttrs(match[1])?.key;
@@ -442,30 +446,43 @@ function parseGraphXml(
   const candidates = new Map<string, Map<string, Candidate>>();
   const canonical = new Map(heuristicNodes.map(node => [node.id, node]));
   for (const node of heuristicNodes) exact.set(nameIndexKey(node.type, node.name), node);
-  // A declaration of a row-local alias can add properties without creating
-  // a second identity. A real, separately observed spelling takes priority.
-  const resolved = nodes.map(node => {
-    const key = nameIndexKey(node.type, node.name);
-    if (exact.has(key)) return node;
-    const local = aliases.filter(a => a.type === node.type && a.name === node.name &&
-      a.sourceObservationIds.some(id => node.sourceObservationIds.includes(id)));
-    const owner = local.length ? canonical.get(local[0].id) : undefined;
-    if (!owner || local.some(a => a.id !== owner.id) ||
-        !node.sourceObservationIds.every(id => local.some(a => a.sourceObservationIds.includes(id)))) return node;
-    return { ...node, name: owner.name, id: owner.id };
-  });
-  for (const [index, node] of nodes.entries()) {
-    const key = nameIndexKey(node.type, node.name);
-    if (!exact.has(key)) exact.set(key, resolved[index]);
-  }
-  for (const entry of [...observed, ...nodes]) {
-    // Exact spellings win. Otherwise aliases with distinct owners must never pool evidence.
-    const node = exact.get(nameIndexKey(entry.type, entry.name)) ?? entry;
-    const byId = candidates.get(entry.name) ?? new Map<string, Candidate>();
+  const addCandidate = (spelling: string, node: GraphNode, id: string) => {
+    const byId = candidates.get(spelling) ?? new Map<string, Candidate>();
     const candidate = byId.get(node.id) ?? { node, sources: new Set<string>() };
-    for (const id of entry.sourceObservationIds) candidate.sources.add(id);
+    candidate.sources.add(id);
     byId.set(node.id, candidate);
-    candidates.set(entry.name, byId);
+    candidates.set(spelling, byId);
+  };
+  const localOwners = new Map<string, Map<string, GraphNode>>();
+  for (const entry of observed) {
+    const key = nameIndexKey(entry.type, entry.name);
+    const owner = exact.get(key) ?? canonical.get(entry.id) ?? entry;
+    for (const id of entry.sourceObservationIds) {
+      addCandidate(entry.name, owner, id);
+      if (!exact.has(key)) {
+        const owners = localOwners.get(key) ?? new Map<string, GraphNode>();
+        owners.set(id, owner);
+        localOwners.set(key, owners);
+      }
+    }
+  }
+
+  // A model declaration can cite several observations whose aliases
+  // resolve differently. Never publish a local alias as a global spelling.
+  const declaredOwners = new Map<string, GraphNode>();
+  const resolved: GraphNode[] = [];
+  for (const node of nodes) {
+    const key = nameIndexKey(node.type, node.name);
+    const groups = new Map<string, GraphNode>();
+    for (const id of node.sourceObservationIds) {
+      const owner = exact.get(key) ?? localOwners.get(key)?.get(id) ?? declaredOwners.get(key) ?? node;
+      if (owner === node) declaredOwners.set(key, node);
+      const group = groups.get(owner.id) ?? { ...node, id: owner.id, name: owner.name, sourceObservationIds: [] };
+      group.sourceObservationIds.push(id);
+      groups.set(owner.id, group);
+      addCandidate(node.name, owner, id);
+    }
+    resolved.push(...groups.values());
   }
 
   const relationshipEnd = /\s*<\/relationship\s*>/y;
@@ -658,7 +675,15 @@ async function persistExtractedGraph(
     // endpoints to the persisted ids so edges never dangle and re-runs hit the
     // same edge-index key instead of duplicating.
     const idRemap = new Map<string, string>();
-    const batchNames = legacyNames?.size ? new Set(nodes.map(node => nameIndexKey(node.type, node.name))) : null;
+    // Decide identity before the first mention can create the decoded
+    // name. A later citation in this batch may be the one that overlaps.
+    const batchNames = new Map<string, Set<string>>();
+    if (legacyNames?.size) for (const node of nodes) {
+      const key = nameIndexKey(node.type, node.name);
+      const sources = batchNames.get(key) ?? new Set<string>();
+      for (const id of node.sourceObservationIds ?? []) sources.add(id);
+      batchNames.set(key, sources);
+    }
 
     for (const node of nodes) {
       const indexKey = nameIndexKey(node.type, node.name);
@@ -669,12 +694,12 @@ async function persistExtractedGraph(
       // evidence and no literal spelling in the batch. Never decode a
       // stored name a second time or conflate unrelated literal filenames.
       let repair: string | undefined;
-      if (legacyKey && !batchNames?.has(legacyKey)) {
+      if (legacyKey && !batchNames.has(legacyKey)) {
         const prior = await kv.get<string>(KV.graphNameIndex, legacyKey);
         if (prior && (!existingId || existingId === prior)) {
           const candidate = await kv.get<GraphNode>(KV.graphNodes, prior);
           if (candidate?.type === node.type && (candidate.name === original || candidate.name === node.name) &&
-              candidate.sourceObservationIds?.some(id => node.sourceObservationIds?.includes(id))) {
+              candidate.sourceObservationIds?.some(id => batchNames.get(indexKey)?.has(id))) {
             existingId = prior;
             repair = legacyKey;
           }

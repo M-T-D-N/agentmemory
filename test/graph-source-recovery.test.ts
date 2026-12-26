@@ -296,6 +296,31 @@ it("resumes a source cursor inside a posting page at the first unconsumed node",
   expect(next.diagnostics().sourceCursor).toBeUndefined();
 });
 
+it("visits all 129 backed owners across chunk pages, including the last owner of each page", async () => {
+  const { kv } = setup();
+  await initializeGraphIndex(kv, { status: "ready" });
+  const ids = seq(129);
+  for (const id of ["obs_seed", ...ids]) await kv.set(KV.observations("s"), id, { id, sessionId: "s", title: id });
+  await persistGraphRecords(kv, ids.flatMap(id => [
+    node(["obs_seed"], "a-" + id), node([id], "b-" + id),
+  ]), ids.map(id => ({
+    id, type: "uses" as const, weight: 1, createdAt: "2026-01-01",
+    sourceNodeId: "a-" + id, targetNodeId: "b-" + id, sourceObservationIds: [id],
+  })));
+  const graph = new GraphRetrieval(kv, undefined, () => "s");
+  const hits = new Set<string>();
+  let cursor: string | undefined;
+  for (let i = 0; i < 12; i++) {
+    const query = graph.createQuery();
+    for (const hit of await query.expandFromChunks(["obs_seed"], 1, 32, "all", cursor)) hits.add(hit.obsId);
+    cursor = query.diagnostics().sourceCursor;
+    if (!cursor) break;
+  }
+  expect(cursor).toBeUndefined();
+  expect(hits.size).toBe(129);
+  expect(hits).toEqual(new Set(ids));
+}, 30000);
+
 it("stops loading source owners when retrieval is cancelled", async () => {
   const { kv, intercept } = setup();
   await initializeGraphIndex(kv, { status: "ready" });

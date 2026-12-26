@@ -152,6 +152,12 @@ describe("Git snapshot ingestion", () => {
       await r.partition.set(KV.graphEdgeHistory, "old", r.historical);
       const { snapshot } = await r.call("mem::snapshot-create");
       await persistGraphRecords(r.kv, [{ ...node("live"), project: "p" }], []);
+      const session = { id: "session", project: "p", cwd: "/p", startedAt: timestamp, status: "completed", observationCount: 1 };
+      const live = memory("live-memory", "after capture");
+      const evidence = observation("original", "still referenced");
+      await r.kv.set(KV.sessions, session.id, session);
+      await r.kv.set(KV.observations(session.id), evidence.id, evidence);
+      await r.kv.set(KV.memories, live.id, live);
       const before = await r.kv.get(KV.graphControl, "generation");
       let written = false, injected = false;
       r.intercept(async (fn, p) => {
@@ -167,6 +173,51 @@ describe("Git snapshot ingestion", () => {
       expect(result.success).toBe(false);
       expect(await r.kv.get(KV.graphControl, "generation")).toEqual(before);
       expect(await (await projectGraph(r.kv, "p")).get(KV.graphNodes, "live")).toBeTruthy();
+      expect.soft(await r.kv.get(KV.sessions, session.id)).toEqual(session);
+      expect.soft(await r.kv.get(KV.observations(session.id), evidence.id)).toEqual(evidence);
+      expect.soft(await r.kv.get(KV.memories, live.id)).toEqual(live);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("keeps live owners when a reset wins during history staging", async () => {
+    try {
+      const r = await historyFixture();
+      await r.partition.set(KV.graphEdgeHistory, "old", r.historical);
+      const { snapshot } = await r.call("mem::snapshot-create");
+      const live = memory("live", "after capture");
+      await r.kv.set(KV.memories, live.id, live);
+      const replacement = "5bf13992-e958-47d3-8a4f-71998cb42035";
+      r.intercept(async (fn, p) => {
+        if (fn === "state::set" && p.scope.startsWith(KV.graphEdgeHistory) && p.key === "old") {
+          await r.kv.set(KV.graphControl, "generation", replacement);
+        }
+      });
+      const result = await r.call("mem::snapshot-restore", { mode: "replace", commitHash: snapshot.commitHash });
+      expect(result.success).toBe(false);
+      expect(await r.kv.get(KV.graphControl, "generation")).toBe(replacement);
+      expect(await r.kv.get(KV.memories, live.id)).toEqual(live);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it.each([KV.graphEdges, KV.graphEdgeHistory])("does not commit %s with an endpoint added after node capture", async scope => {
+    try {
+      const r = await historyFixture();
+      const { snapshot } = await r.call("mem::snapshot-create");
+      let injected = false;
+      r.intercept(async (fn, p) => {
+        if (injected || !p.scope.startsWith(scope + ":generation:project-") || !["state::list", "state::list_keys"].includes(fn)) return;
+        injected = true;
+        await r.partition.set(KV.graphNodes, "late", { ...node("late"), project: "p" });
+        await r.partition.set(scope, "new-edge", { ...edge("new-edge", "a", "late"), project: "p" });
+      });
+      const mixed = await r.call("mem::snapshot-create");
+      expect(injected).toBe(true);
+      expect(mixed).toMatchObject({ success: false, error: expect.stringMatching(/endpoint/i) });
+      expect(r.git("rev-parse", "HEAD")).toBe(snapshot.commitHash);
+      const retry = await r.call("mem::snapshot-create");
+      expect(retry.success, retry.error).toBe(true);
+      const restored = await r.call("mem::snapshot-restore", { mode: "replace", commitHash: retry.snapshot.commitHash });
+      expect(restored.success, restored.error).toBe(true);
     } finally { vi.unstubAllEnvs(); }
   });
 

@@ -48,6 +48,15 @@ describe("website OpenAPI description", () => {
     expect(mesh.responses).toHaveProperty("409");
   });
 
+  it("documents the revision guard for manual project cascades", () => {
+    const spec = JSON.parse(rendered) as Spec;
+    const schema = spec.paths["/agentmemory/cascade-update"].post.requestBody?.content["application/json"].schema;
+    expect(schema).toMatchObject({
+      required: ["supersededMemoryId"],
+      properties: { expectedRevision: { type: "string", pattern: "^[0-9a-f]{64}$", description: expect.stringMatching(/project/i) } },
+    });
+  });
+
   it("describes dependent graph source fields", () => {
     const spec = JSON.parse(rendered) as Spec;
     expect(spec.paths["/agentmemory/graph/query"].post.requestBody?.content["application/json"].schema).toMatchObject({

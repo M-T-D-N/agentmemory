@@ -620,7 +620,17 @@ function fieldTypes(field: Field): Set<JsonType> {
   return field.guarded.size > 0 ? field.guarded : field.used;
 }
 
-function fieldSchema(field: Field): Record<string, unknown> {
+function fieldSchema(field: Field, path: string, name: string): Record<string, unknown> {
+  if (path === "/agentmemory/cascade-update" && name === "expectedRevision") {
+    return {
+      type: "string", pattern: "^[0-9a-f]{64}$",
+      description: "Required in project mode. Use cascadeRevision from GET /agentmemory/memories/{id} for the superseded revision.",
+    };
+  }
+  if (path === "/agentmemory/graph/query" && name === "sourceKind") {
+    return { type: "string", enum: ["node", "edge", "observation"] };
+  }
+  if (path === "/agentmemory/graph/query" && name === "sourceId") return { type: "string", minLength: 1 };
   const types = [...fieldTypes(field)].sort();
   if (types.length === 0) return {};
   if (types.length === 1) {
@@ -865,13 +875,8 @@ export function buildOpenApi({ srcDir, readme, version }: OpenApiSource): Record
           "application/json": {
             schema: {
               type: "object",
-              properties: sortedObject([...analysis.body].map(([name, field]): [string, unknown] => [
-                name, route.path === "/agentmemory/graph/query" && name === "sourceKind"
-                  ? { type: "string", enum: ["node", "edge", "observation"] }
-                  : route.path === "/agentmemory/graph/query" && name === "sourceId"
-                    ? { type: "string", minLength: 1 }
-                    : fieldSchema(field),
-              ])),
+              properties: sortedObject([...analysis.body].map(([name, field]): [string, unknown] =>
+                [name, fieldSchema(field, route.path, name)])),
               ...(route.path === "/agentmemory/graph/query" ? {
                 dependentRequired: { sourceKind: ["sourceId"], sourceId: ["sourceKind"], sourceCursor: ["sourceKind", "sourceId"] },
               } : {}),

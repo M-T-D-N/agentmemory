@@ -57,6 +57,7 @@ import { getBoundViewerPort, getViewerSkipped } from "../viewer/server.js";
 import { MAX_FILES_UPPER_BOUND } from "../functions/replay.js";
 import { allSources, graphInputError } from "../state/graph-provenance.js";
 import { archiveGraphKey, meshGraphDelta, projectScoped, requiresGraphSyncV2 } from "../state/graph-project.js";
+import { cascadeRevision } from "../state/memory-utils.js";
 import { describeGraphNode } from "../functions/graph-node.js";
 import type { IndexedGraphQuery } from "../functions/graph-index-query.js";
 import { GRAPH_BATCH_MAX_OBSERVATIONS } from "../functions/graph-extraction.js";
@@ -3106,7 +3107,9 @@ export function registerApiTriggers(
       if (!memory) {
         return { status_code: 404, body: { error: `memory not found: ${id}` } };
       }
-      return { status_code: 200, body: { memory } };
+      return { status_code: 200, body: {
+        memory, ...(projectScoped() && memory.isLatest === false ? { cascadeRevision: cascadeRevision(memory) } : {}),
+      } };
     },
   );
   sdk.registerTrigger({
@@ -4417,7 +4420,14 @@ export function registerApiTriggers(
     if (!body?.supersededMemoryId || typeof body.supersededMemoryId !== "string") {
       return { status_code: 400, body: { error: "supersededMemoryId is required" } };
     }
-    const result = await sdk.trigger({ function_id: "mem::cascade-update", payload: { supersededMemoryId: body.supersededMemoryId } });
+    if ((projectScoped() || body.expectedRevision !== undefined) &&
+        (typeof body.expectedRevision !== "string" || !/^[0-9a-f]{64}$/.test(body.expectedRevision))) {
+      return { status_code: 400, body: { error: "Use the superseded memory's cascadeRevision as expectedRevision" } };
+    }
+    const result = await sdk.trigger({ function_id: "mem::cascade-update", payload: {
+      supersededMemoryId: body.supersededMemoryId,
+      ...(body.expectedRevision !== undefined ? { expectedRevision: body.expectedRevision } : {}),
+    } });
     return { status_code: 200, body: result };
   });
   sdk.registerTrigger({ type: "http", function_id: "api::cascade-update", config: { api_path: "/agentmemory/cascade-update", http_method: "POST" } });

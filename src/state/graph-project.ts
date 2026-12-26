@@ -15,17 +15,24 @@ export function projectKey(project?: string): string {
   return Buffer.byteLength(project) + ":" + project + ":";
 }
 
+const partitionPrefix = (project?: string) => "project-" + digest(projectKey(project)) + "-";
+
+export function sameGraphPartition(generation: string | null, project?: string) {
+  if (projectScoped()) return typeof generation === "string" && generation.startsWith(partitionPrefix(project));
+  return generation === null || (typeof generation === "string" && !generation.startsWith("project-"));
+}
+
 // Reuse the existing generation view for every physical key, including
 // posting roots, graph journals and the snapshot. No fallback to legacy rows.
 export async function pinProjectGraph(state: StateKV, project?: string): Promise<StateKV> {
   if (!projectScoped()) return pinGraphState(state);
-  const prefix = projectKey(project);
+  const prefix = partitionPrefix(project);
   const current = await getGraphGeneration(state);
   if (current?.startsWith("project-")) {
-    if (!current.startsWith("project-" + digest(prefix) + "-")) throw Error("Mixed graph projects");
+    if (!current.startsWith(prefix)) throw Error("Mixed graph projects");
     return state;
   }
-  return pinGraphStateGeneration(state, "project-" + digest(prefix) + "-" + (current ?? "legacy"));
+  return pinGraphStateGeneration(state, prefix + (current ?? "legacy"));
 }
 
 export async function recoverProjectGraph(partition: StateKV): Promise<void> {
@@ -61,7 +68,7 @@ export async function writeGraph(state: StateKV, nodes: GraphNode[], edges: Grap
   const kv = await validateProject(state, nodes, edges);
   if (!projectScoped()) return kv;
   const project = (nodes[0]?.project ?? edges[0]?.project)!;
-  const root = (await getGraphGeneration(kv))!.slice(("project-" + digest(projectKey(project)) + "-").length);
+  const root = (await getGraphGeneration(kv))!.slice(partitionPrefix(project).length);
   const key = "partition:" + root + ":" + digest(projectKey(project));
   const registered = await kv.get<string>(KV.graphControl, key);
   if (registered == null) await kv.set(KV.graphControl, key, project);
@@ -79,7 +86,7 @@ function directoryPrefix(generation: string | null) {
 export async function isRegisteredPartition(kv: StateKV, project: string): Promise<boolean> {
   const generation = await getGraphGeneration(kv);
   const hash = digest(projectKey(project));
-  const prefix = "project-" + hash + "-";
+  const prefix = partitionPrefix(project);
   if (!generation?.startsWith(prefix)) throw Error("Unexpected project generation");
   return await kv.get(KV.graphControl, "partition:" + generation.slice(prefix.length) + ":" + hash) != null;
 }

@@ -1,5 +1,5 @@
 import { expandSources, protectedSources, querySourcePage } from "../state/graph-provenance.js";
-import { pinProjectGraph, projectScoped, recoverProjectGraph } from "../state/graph-project.js";
+import { pinProjectGraph, projectScoped, recoverProjectGraph, sameGraphPartition } from "../state/graph-project.js";
 import { createHash } from "node:crypto";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { withReentrantKeyedLock } from "../state/keyed-mutex.js";
@@ -74,20 +74,28 @@ export function registerCascadeFunction(sdk: IIIClient, state: StateKV): void {
       const progressKey = cascadeProgressKey(data.supersededMemoryId);
       const generation = await getGraphGeneration(kv);
       const sourceFingerprint = createHash("sha256").update(JSON.stringify(sourceIds)).digest("hex");
-      const matchesCheckpoint = (cp: GraphCascadeProgress | null) =>
-        cp?.schema === 1 && cp.generation === generation && cp.sourceFingerprint === sourceFingerprint &&
-        (cp.expectedRevision === undefined || cp.expectedRevision === revision);
+      const matchesCheckpoint = (cp: GraphCascadeProgress | null) => {
+        if (cp?.schema !== 1 || cp.sourceFingerprint !== sourceFingerprint) return false;
+        if (cp.generation === generation) return cp.expectedRevision === undefined || cp.expectedRevision === revision;
+        // A replacement may preserve the supersession but not the old index
+        // positions. Only a revision-bound obligation can cross generations.
+        return superseded.isLatest === false && cp.expectedRevision === revision &&
+          cp.supersededMemoryId === superseded.id && sameGraphPartition(cp.generation, superseded.project);
+      };
       const expired = {
         success: false, graphDeferred: true, progressSaved: false, retryable: false,
         graphReason: "Deferred cascade expired or belongs to a different graph generation or memory revision.",
       };
       const isCurrentGeneration = async () => generationMatches(generation, await getGraphGeneration(state));
+      const memoryLock = `mem:memory:${data.supersededMemoryId}`;
+      const ownsRevision = async () => {
+        const current = await kv.get<Memory>(KV.memories, data.supersededMemoryId);
+        return current && cascadeRevision(current) === revision;
+      };
       // The progress key is shared across generations. Serialize the check
       // and mutation with graph reset and snapshot generation replacement.
       const mutateProgress = async (offset: number, reason?: string) => {
-        if (!await isCurrentGeneration()) return false;
-        const current = await kv.get<Memory>(KV.memories, data.supersededMemoryId);
-        if (!current || cascadeRevision(current) !== revision) return false;
+        if (!await isCurrentGeneration() || !await ownsRevision()) return false;
         if (reason === undefined) await kv.delete(KV.graphControl, progressKey);
         else await kv.set<GraphCascadeProgress>(KV.graphControl, progressKey, {
           schema: 1, generation, sourceFingerprint, expectedRevision: revision, offset, reason,
@@ -97,7 +105,7 @@ export function registerCascadeFunction(sdk: IIIClient, state: StateKV): void {
       };
       // A merge import can change memory ownership without rotating the graph.
       const updateProgress = (offset: number, reason?: string) =>
-        withReentrantKeyedLock(`mem:memory:${data.supersededMemoryId}`, () =>
+        withReentrantKeyedLock(memoryLock, () =>
           withReentrantKeyedLock("graph:persist", () => mutateProgress(offset, reason)));
       let pending: GraphCascadeProgress | null;
       try {
@@ -121,7 +129,7 @@ export function registerCascadeFunction(sdk: IIIClient, state: StateKV): void {
       const matches = matchesCheckpoint(pending);
       if (data.replay && !matches) return expired;
       if (obsIds.size > 0) {
-        let offset = matches && pending && Number.isSafeInteger(pending.offset) && pending.offset >= 0 &&
+        let offset = matches && pending && pending.generation === generation && Number.isSafeInteger(pending.offset) && pending.offset >= 0 &&
           pending.offset < sourceIds.length ? pending.offset : 0;
         // The immutable posting position survives our own stale writes. A
         // restarted invocation revalidates the observation from its beginning.
@@ -178,20 +186,27 @@ export function registerCascadeFunction(sdk: IIIClient, state: StateKV): void {
                 graphReason = "Graph changed during cascade discovery; retry cascade-update.";
               } else {
                 const now = new Date().toISOString();
-                for (const { kind, id } of candidates.values()) {
-                  const changed = await mutateIndexedGraphRecord(kv, kind, id, async (latest) => {
-                    if (!latest || latest.stale) return undefined;
-                    const sources = (await expandSources(kv, latest)).sourceObservationIds ?? [];
-                    if (!sources.some(sourceId => obsIds.has(sourceId))) return undefined;
-                    return { ...latest, stale: true, ...(kind === "node" ? { updatedAt: now } : {}) };
-                  });
-                  if (!changed) continue;
-                  if (kind === "node") flaggedNodes++; else flaggedEdges++;
-                  await safeAudit(kv, "consolidate", "mem::cascade-update", [id], {
-                    resourceType: kind === "node" ? "GraphNode" : "GraphEdge",
-                    change: "marked stale from superseded memory", supersededMemoryId: data.supersededMemoryId,
-                  });
-                }
+                // Discovery runs without the memory lock. Verify its owner
+                // again while committing this bounded batch of stale flags.
+                const owned = await withReentrantKeyedLock(memoryLock, async () => {
+                  if (!await isCurrentGeneration() || !await ownsRevision()) return false;
+                  for (const { kind, id } of candidates.values()) {
+                    const changed = await mutateIndexedGraphRecord(kv, kind, id, async (latest) => {
+                      if (!latest || latest.stale) return undefined;
+                      const sources = (await expandSources(kv, latest)).sourceObservationIds ?? [];
+                      if (!sources.some(sourceId => obsIds.has(sourceId))) return undefined;
+                      return { ...latest, stale: true, ...(kind === "node" ? { updatedAt: now } : {}) };
+                    });
+                    if (!changed) continue;
+                    if (kind === "node") flaggedNodes++; else flaggedEdges++;
+                    await safeAudit(kv, "consolidate", "mem::cascade-update", [id], {
+                      resourceType: kind === "node" ? "GraphNode" : "GraphEdge",
+                      change: "marked stale from superseded memory", supersededMemoryId: data.supersededMemoryId,
+                    });
+                  }
+                  return true;
+                });
+                if (!owned) return expired;
                 offset = nextOffset;
                 const advanced = !!nextResume?.cursor && nextResume.cursor !== resume?.cursor;
                 resume = nextResume;

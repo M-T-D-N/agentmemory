@@ -1,6 +1,6 @@
 import { archiveGraphKey, collectGraphRows, projectScoped } from "../state/graph-project.js";
 import { allSources, protectedSources, exportGraphSources } from "../state/graph-provenance.js";
-import { pinGraphState } from "../state/graph-generation.js";
+import { pinGraphState, prepareGraphGeneration } from "../state/graph-generation.js";
 import { persistGraphRecords, validateGraphImport } from "../state/graph-ingestion.js";
 import { loadAgentScope, MAX_IMPORT_OBS_PER_SESSION } from "../config.js";
 import type { IIIClient } from "iii-sdk";
@@ -521,7 +521,6 @@ export function createImporter(
         graphScope: importData.graphScope,
         replace: strategy === "replace",
         preserveHistory: !!snapshot || importData.graphProvenance === "all",
-        stageProjectHistory: snapshot?.stageProjectHistory,
       } as const;
       try {
         if (strategy === "replace" && ((projectScoped() && (!snapshot || importData.graphScope !== "project")) || await protectedSources(kv) && !allSources())) {
@@ -566,6 +565,30 @@ export function createImporter(
           if (!planned.success) return planned;
         }
         return { success: true };
+      }
+
+      const nodes = importData.graphNodes ?? [];
+      const edges = importData.graphEdges ?? [];
+      let publishGraph = () => persistGraphRecords(kv, nodes, edges, graphOptions);
+      let graphCurrent: (() => Promise<boolean>) | undefined;
+      const stageHistory = snapshot?.stageProjectHistory;
+      if (graphOptions.replace && graphOptions.graphScope === "project" && stageHistory) {
+        // History depends on the new endpoints. Verify both in the private
+        // generation before removing any sessions, memories or observations.
+        try {
+          const staged = await prepareGraphGeneration(kv, async fresh => {
+            const counts = await persistGraphRecords(fresh, nodes, edges, { ...graphOptions, replace: false });
+            await stageHistory(fresh);
+            return counts;
+          });
+          graphCurrent = staged.current;
+          publishGraph = () => withKeyedLock("graph:persist", async () => {
+            if (!await staged.publish()) throw Error("Graph generation changed during snapshot replacement");
+            return staged.result;
+          });
+        } catch (error) {
+          return { success: false, error: error instanceof Error ? error.message : String(error) };
+        }
       }
 
       const writtenSessions: string[] = [];
@@ -689,6 +712,9 @@ export function createImporter(
               success: false as const,
               error: `records (${unsaved}) were saved or changed while the restore was starting. Nothing was changed. End the active sessions, then try again.`,
             };
+          }
+          if (graphCurrent && !await graphCurrent()) {
+            return { success: false as const, error: "Graph generation changed during snapshot preparation. Nothing was replaced." };
           }
           for (const rows of [memories, ...obsBySession.map(({ obs }) => obs)]) {
             for (const row of rows) snapshot?.removed?.push(row);
@@ -838,7 +864,7 @@ export function createImporter(
         );
 
         if (strategy === "replace" || importData.graphNodes || importData.graphEdges) {
-          const graph = await persistGraphRecords(kv, importData.graphNodes ?? [], importData.graphEdges ?? [], graphOptions);
+          const graph = await publishGraph();
           stats.skipped += graph.nodesSkipped + graph.edgesSkipped;
         }
         if (importData.semanticMemories) {

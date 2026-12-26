@@ -1310,6 +1310,11 @@
               "schema": {
                 "type": "object",
                 "properties": {
+                  "expectedRevision": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "Required in project mode. Use cascadeRevision from GET /agentmemory/memories/{id} for the superseded revision."
+                  },
                   "supersededMemoryId": {
                     "type": "string"
                   }

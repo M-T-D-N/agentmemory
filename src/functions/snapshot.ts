@@ -339,6 +339,21 @@ export function registerSnapshotFunction(
         const projectEdgeHistory = projectScoped()
           ? (await collectGraphRows<GraphEdge & { globalGraph?: true }>(kv, KV.graphEdgeHistory)).filter(row => !row.globalGraph)
           : undefined;
+        if (projectEdgeHistory) {
+          // Writers may add endpoints after the node scan. A replacement
+          // cannot borrow them from the generation it is about to retire.
+          const endpoints = new Set(graphNodes.map(archiveGraphKey));
+          for (const rows of [graphEdges, projectEdgeHistory]) {
+            for (const edge of rows) {
+              if ("globalGraph" in edge && edge.globalGraph) continue;
+              for (const id of [edge.sourceNodeId, edge.targetNodeId]) {
+                if (!endpoints.has(archiveGraphKey({ project: edge.project, id }))) {
+                  throw Error("Missing project endpoint in snapshot. Retry after graph writes finish.");
+                }
+              }
+            }
+          }
+        }
         records[KV.imageEmbeddings] = Object.fromEntries(
           Object.entries(records[KV.imageEmbeddings] ?? {}).filter(([ref]) => Object.hasOwn(imageRefs, ref)),
         );

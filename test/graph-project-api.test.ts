@@ -401,6 +401,87 @@ it("never posts scoped rows or advances sync when a legacy receiver lacks projec
   } finally { vi.unstubAllGlobals(); }
 });
 
+it("binds an HTTP project cascade to the superseded revision read by the operator", async () => {
+  const { kv, call, trigger } = fixture();
+  const run = (body: object) => call("api::cascade-update", { headers: {}, body: { supersededMemoryId: "m", ...body } });
+  expect(await run({})).toMatchObject({ status_code: 200 }); // existing global clients
+  trigger.mockClear();
+  vi.stubEnv("AGENTMEMORY_GRAPH_SCOPE", "project");
+  const memory = { id: "m", project: "p", createdAt: "2026-01-01", updatedAt: "2026-01-02", version: 1,
+    isLatest: false, sourceObservationIds: ["a"] };
+  await kv.set(KV.memories, "m", memory);
+  for (const bad of [undefined, "", 7, ["x"], "z".repeat(64)]) {
+    expect(await run({ expectedRevision: bad })).toMatchObject({ status_code: 400 });
+  }
+  expect(trigger).not.toHaveBeenCalled();
+  const detail = await call("api::memory-by-id", { headers: {}, path_params: { id: "m" } }) as { body: { cascadeRevision: string } };
+  const expectedRevision = detail.body.cascadeRevision;
+  expect(expectedRevision).toMatch(/^[a-f0-9]{64}$/);
+  await kv.set(KV.memories, "m", { ...memory, project: "q" });
+  expect(await run({ expectedRevision, replay: true })).toMatchObject({ status_code: 200 });
+  const payload = { supersededMemoryId: "m", expectedRevision };
+  expect(trigger).toHaveBeenCalledWith({ function_id: "mem::cascade-update", payload });
+  expect(await call("mem::cascade-update", payload)).toMatchObject({ skipped: true, retryable: false });
+  await kv.set(KV.memories, "m", memory);
+  await persistGraphRecords(kv, [{ ...node("p"), sourceObservationIds: ["a"] }], []);
+  expect(await call("mem::cascade-update", payload)).toMatchObject({ flagged: { nodes: 1 } });
+});
+
+it("does not flag live evidence if the memory changes while discovering cascade targets", async () => {
+  vi.stubEnv("AGENTMEMORY_GRAPH_SCOPE", "project");
+  const { kv, call, intercept } = fixture();
+  const old = { id: "m", project: "p", createdAt: "2026-01-01", updatedAt: "2026-03-01", version: 1,
+    isLatest: false, sourceObservationIds: ["x"] };
+  const { cascadeRevision } = await import("../src/state/memory-utils.js");
+  await kv.set(KV.memories, old.id, old);
+  await persistGraphRecords(kv, [{ ...node("p"), sourceObservationIds: ["x"] }], []);
+  let changed = false;
+  intercept(async (fn, p) => {
+    if (!changed && fn === "state::get" && p.scope === KV.graphControl && p.key.startsWith("cascade:")) {
+      changed = true;
+      await kv.set(KV.memories, old.id, { ...old, version: 2, isLatest: true });
+    }
+  });
+  const result = await call("mem::cascade-update", { supersededMemoryId: old.id, expectedRevision: cascadeRevision(old) });
+  expect(changed).toBe(true);
+  expect((await (await projectGraph(kv, "p")).get<GraphNode>(KV.graphNodes, "same"))?.stale).not.toBe(true);
+  expect(result).toMatchObject({ retryable: false });
+});
+
+it.each(["global", "project"])("restarts only the same superseded revision at offset zero after %s replacement", async scope => {
+  const { kv, call, intercept } = fixture();
+  vi.stubEnv("AGENTMEMORY_GRAPH_SCOPE", scope);
+  const old = { id: "m", project: "p", createdAt: "2026-01-01", updatedAt: "2026-01-02", version: 1,
+    isLatest: false, sourceObservationIds: ["first", "second"] };
+  await kv.set(KV.memories, "m", old);
+  const run = (replay: boolean) => call("mem::cascade-update", { supersededMemoryId: "m", replay });
+  expect(await run(false)).toMatchObject({ graphDeferred: true, progressSaved: true });
+  const key = (await kv.listKeys(KV.graphControl)).find(k => k.startsWith("cascade:"))!;
+  const cp = (await kv.get<import("../src/types.js").GraphCascadeProgress>(KV.graphControl, key))!;
+  await kv.set(KV.graphControl, key, { ...cp, offset: 1 });
+  await persistGraphRecords(kv, [{ ...node("p"), sourceObservationIds: ["first"] }], [], {
+    replace: true, ...(scope === "project" ? { graphScope: "project" } : {}),
+  });
+  const partition = await projectGraph(kv, "p");
+  for (const replacement of [{ ...old, version: 2 }, { ...old, isLatest: true }, { ...old, project: "q" }]) {
+    await kv.set(KV.memories, "m", replacement);
+    expect(await run(true)).toMatchObject({ retryable: false, graphDeferred: true });
+    expect((await partition.get<GraphNode>(KV.graphNodes, "same"))?.stale).not.toBe(true);
+  }
+  await kv.set(KV.memories, "m", old);
+  let fail = true;
+  intercept(async (fn, p) => {
+    if (fail && fn === "state::get" && p.scope === KV.graphControl && p.key === key) {
+      fail = false;
+      throw Error("busy");
+    }
+  });
+  expect(await run(true)).toMatchObject({ retryable: true, graphDeferred: true, progressSaved: true });
+  expect(await run(true)).toMatchObject({ graphDeferred: false, flagged: { nodes: 1 } });
+  expect(await kv.get(KV.graphControl, key)).toBeNull();
+  expect(await run(true)).toMatchObject({ retryable: false });
+});
+
 it("R17 C7 skips delayed invalidation when the superseded revision has been replaced", async () => {
   const { kv, call } = fixture();
   vi.stubEnv("AGENTMEMORY_GRAPH_SCOPE", "project");

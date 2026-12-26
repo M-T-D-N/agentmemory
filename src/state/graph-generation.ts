@@ -130,16 +130,28 @@ export async function resetGraphGeneration(kv: StateKV, snapshot: unknown): Prom
   await kv.set(CONTROL_SCOPE, CONTROL_KEY, id);
 }
 
-export async function replaceGraphGeneration<T>(kv: StateKV, initialize: (fresh: StateKV) => Promise<T>): Promise<T> {
+/** Build an isolated replacement without holding the graph lock across owner writes. */
+export async function prepareGraphGeneration<T>(kv: StateKV, initialize: (fresh: StateKV) => Promise<T>) {
   const pinnedState = await pinGraphState(kv);
   const { target, id: previous } = views.get(pinnedState)!;
   const id = randomUUID();
   const fresh = graphView(target, id);
   await initializeGraphIndex(fresh, { status: "ready" });
   const result = await initialize(fresh);
-  // A delayed import cannot replace a reset that happened after it was pinned.
-  if (await generation(target) === previous) {
-    await target.set(CONTROL_SCOPE, CONTROL_KEY, id);
-  }
-  return result;
+  const current = async () => await generation(target) === previous;
+  return {
+    result, current,
+    async publish() {
+      // A delayed import cannot replace a reset that happened after it was pinned.
+      if (!await current()) return false;
+      await target.set(CONTROL_SCOPE, CONTROL_KEY, id);
+      return true;
+    },
+  };
+}
+
+export async function replaceGraphGeneration<T>(kv: StateKV, initialize: (fresh: StateKV) => Promise<T>): Promise<T> {
+  const staged = await prepareGraphGeneration(kv, initialize);
+  await staged.publish();
+  return staged.result;
 }

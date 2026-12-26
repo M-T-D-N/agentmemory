@@ -16,6 +16,8 @@ With `SNAPSHOT_ENABLED=true`, `POST /agentmemory/snapshot/create` commits the st
 
 With `AGENTMEMORY_RETAIN_TURN_TEXT=true`, the same commit also holds the scrubbed text in `turn-text/<sha256>.txt`. Restrict access to the repository and its backups. Forgetting a turn in the live store leaves copies in earlier commits, and restoring an earlier commit can bring that text back. Check your retention policy before restoring or sharing a snapshot.
 
+When draining a pre-upgrade Codex prompt, the worker saves its content-based event ID with the observation. If an older observation has only a clipped preview and no such ID, a matching prefix cannot prove a replay. Capture returns a retryable error and reconciliation leaves its cursor in place. Keep the original input until you can verify the observation against a complete backup.
+
 Before downgrading to a worker without Codex turn support, stop capture and check for pending events. Keep the current store with a compatible worker and use a pre-upgrade backup on the older worker. It cannot see the new inbox or record a deletion fence for pending turns. A returning worker checks session ownership on capacity retries, but cannot reconstruct an old worker's complete deletion history.
 
 `POST /agentmemory/snapshot/restore` takes a `commitHash` and a `mode`:

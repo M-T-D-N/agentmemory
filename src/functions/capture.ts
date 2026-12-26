@@ -18,11 +18,11 @@ import {
 } from "../capture/event-record.js";
 import { CaptureVectors } from "../capture/vector-receipts.js";
 import { getEmbeddingProvider, getVectorIndex } from "./search.js";
-import { createObservationSource, readTurnText, sourcePromptCut, TURN_TEXT_LIMIT, validTurnText } from "./observation-source.js";
+import { readTurnText, sourcePromptCut, TURN_TEXT_LIMIT, validTurnText } from "./observation-source.js";
 import { restoreIndexEntries } from "./observe.js";
 import { SESSION_OWNER_ERROR, sessionOwnerConflict } from "./session-owner.js";
-import { claimBackfillPrompt, isBackfillPrompt, matchesLivePrompt, prunePromptLedgers, sameSubmittedPrompt } from "../capture/prompt-ledger.js";
-import { scrubRecord, stripPrivateData } from "./privacy.js";
+import { claimBackfillPrompt, isBackfillPrompt, prunePromptLedgers, sameSubmittedPrompt } from "../capture/prompt-ledger.js";
+import { scrubImportText, scrubRecord, stripPrivateData } from "./privacy.js";
 import { runtimeConfigPath } from "../cli/engine-launch.js";
 import { captureDurableAfterMs, engineStateConfigPaths } from "../cli/engine-config.js";
 import {
@@ -355,6 +355,8 @@ export function registerCaptureFunctions(
       rec.observationId === "obs_turn_" + rec.key.slice(4) && captureKey(project, sessionId, binding.eventId) === key;
   }
 
+  const ambiguousPrompt = new Error("Cannot verify clipped legacy prompt");
+
   // Before follow-ups, one key identified every user message in the turn.
   // An expired receipt must not cause a second observation on replay.
   async function priorTurnPrompt(project: string, sessionId: string, prior: string, key: string, input: unknown) {
@@ -368,28 +370,33 @@ export function registerCaptureFunctions(
     const binding = bind(input);
     if (!binding?.legacyEventId || captureKey(project, sessionId, binding.legacyEventId) !== prior ||
         captureKey(project, sessionId, binding.eventId) !== key) return;
-    const prompt = stripPrivateData(input);
-    if (row.turnText) {
-      // Missing pages stop an exact replay. They must not veto a different
-      // follow-up just because it shares the old turn-wide address.
-      const exact = validTurnText(row, prompt);
-      const text = await readTurnText(kv, row).catch(error => {
-        if (exact) throw error;
-        return undefined;
-      });
-      if (text && bind(text)?.eventId === binding.eventId) return row;
-      return;
-    }
     const source = row.source;
-    if (source?.userPrompt && !source.truncated) return bind(source.userPrompt)?.eventId === binding.eventId ? row : undefined;
-    const recorded = await matchesLivePrompt(kv, sessionId, prompt, id);
-    if (recorded !== undefined) return recorded ? row : undefined;
-    if (!source?.userPrompt || !sameSubmittedPrompt(prompt, source.userPrompt, { backfill: false, stored: true })) return;
-    const candidate = createObservationSource({
-      id, sessionId, timestamp: row.timestamp, hookType: "prompt_submit", userPrompt: prompt, raw: {},
-      executionAgentId: source.executionAgentId, executionAgentType: source.executionAgentType,
-    });
-    if (candidate.originalBytes === source.originalBytes) return row;
+    const preview = source?.userPrompt;
+    const alias = row.codexTurn.promptEventId;
+    const recorded = typeof alias === "string" && /^evc_[a-f0-9]{32}$/.test(alias) ? alias : undefined;
+    if (row.turnText) {
+      try {
+        return bind(await readTurnText(kv, row))?.eventId === binding.eventId ? row : undefined;
+      } catch (error) {
+        // The page checksum covers raw bytes. Equivalent CRLF/NFC replays
+        // still require repair before the original can be acknowledged.
+        if (validTurnText(row, stripPrivateData(input)) || recorded === binding.eventId) throw error;
+        if (recorded) return;
+        if (preview && validTurnText(row, preview)) {
+          if (bind(preview)?.eventId === binding.eventId) throw error;
+          return;
+        }
+      }
+    } else {
+      if (preview && !source.truncated) return bind(preview)?.eventId === binding.eventId ? row : undefined;
+      if (recorded) return recorded === binding.eventId ? row : undefined;
+    }
+    // Pre-upgrade previews may rule out a match. Neither their byte count
+    // nor a whitespace-folded ledger proves that the unseen suffix matches.
+    const prefix = scrubImportText(preview?.split("…", 1)[0] ?? "").trim();
+    const prompt = scrubImportText(input).trim();
+    if (prefix && !prompt.startsWith(prefix) && !prefix.startsWith(prompt)) return;
+    throw ambiguousPrompt;
   }
 
   async function legacyPromptCapture(payload: HookPayload, key: string) {
@@ -548,7 +555,9 @@ export function registerCaptureFunctions(
         const pending = await queuedRecord(prior);
         if (pending && queuedPriorPrompt(pending, key)) return duplicate(pending.status, pending.observationId);
         const data = payload.data as Record<string, unknown>;
-        const stored = await priorTurnPrompt(payload.project, payload.sessionId, prior, key, data.prompt ?? data.userPrompt).catch(() => null);
+        const stored = await priorTurnPrompt(payload.project, payload.sessionId, prior, key, data.prompt ?? data.userPrompt)
+          .catch(error => error === ambiguousPrompt ? ambiguousPrompt : null);
+        if (stored instanceof Error) return { status: "rejected", eventId, error: stored.message, retryable: true };
         if (stored === null) return { status: "rejected", eventId, error: "Incomplete turn text", retryable: true };
         if (stored) return duplicate("completed", stored.id, () => restoreIndexEntries(stored, kv).catch(() => {}));
       }

@@ -14,6 +14,7 @@ import { codexTurnsEnabled, MAX_IMPORT_OBS_PER_SESSION, getAgentId, getEnvVar, g
 import { buildSyntheticCompression } from "./compress-synthetic.js";
 import { wasForgotten, isCaptureKey, clearDeletedTurnPages, markCaptureEventDeleted } from "../capture/event-record.js";
 import { claimBackfillPrompt, isBackfillPrompt, recordLivePrompt } from "../capture/prompt-ledger.js";
+import { codexEvent, legacyTurnPromptId } from "../capture/event-id.js";
 import { getEmbeddingProvider, getSearchIndex, getVectorIndex, scheduleIndexSave, vectorIndexAddGuarded, vectorIndexRemove } from "./search.js";
 import { unindexObservationSession } from "../state/obs-index.js";
 import { safeAudit } from "./audit.js";
@@ -410,7 +411,18 @@ export function registerObserveFunction(
         const plannedIds = new Set(plannedVictims.map((o) => o.id));
         const unbudgeted = buildSyntheticCompression(raw);
         const synthetic = budgetLiveObservationSource(unbudgeted, existing.filter((o) => !plannedIds.has(o?.id)));
-        if (payload.codexTurn) synthetic.codexTurn = payload.codexTurn;
+        if (payload.codexTurn) {
+          const turn = payload.codexTurn;
+          synthetic.codexTurn = turn;
+          // Old inbox records have a turn-wide address. Save the canonical
+          // content address before the source is clipped or the ledger expires.
+          if (turn.role === "user" && submittedPrompt &&
+              payload.eventId === legacyTurnPromptId(payload.project, payload.sessionId, turn.turnId)) {
+            const binding = codexEvent(payload.project, payload.sessionId, payload.hookType,
+              { turn_id: turn.turnId, prompt: retained ?? submittedPrompt });
+            if (binding) synthetic.codexTurn = { ...turn, promptEventId: binding.eventId };
+          }
+        }
         if (retained) retained = await writeTurnText(kv, synthetic, retained);
         let autoCompress = isAutoCompressEnabled() && compressionRaw(synthetic) !== null;
         if (autoCompress) synthetic.compression = pendingCompression();

@@ -94,6 +94,10 @@ export function codexHost(host: Record<string, unknown>) {
     ["turn_id", "turnId", "thread_id", "threadId", "phase"].some(key => key in host);
 }
 
+export function legacyTurnPromptId(project: string, sessionId: string, turnId: string) {
+  return "evc_" + digest([JSON.stringify([project, sessionId, turnId, "user", "prompt_submit"])]);
+}
+
 /** Multiple user messages can share a turn. The final answer still has a single address. */
 export function codexEvent(project: string, sessionId: string, event: string, host: Record<string, unknown>) {
   const turnId = hostScalar(host, ["turn_id", "turnId"]);
@@ -106,7 +110,7 @@ export function codexEvent(project: string, sessionId: string, event: string, ho
   if (typeof content !== "string" || !content.trim()) return;
   const role = event === "stop" ? "assistant" : "user";
   const identity = [project, sessionId, turnId, role, event];
-  const legacyEventId = role === "user" ? "evc_" + digest([JSON.stringify(identity)]) : undefined;
+  const legacyEventId = role === "user" ? legacyTurnPromptId(project, sessionId, turnId) : undefined;
   if (role === "user") identity.push(digest([scrubImportText(content).trim()]));
   const eventId = "evc_" + digest([JSON.stringify(identity)]);
   return { eventId, legacyEventId, turn: { turnId, role, event } };

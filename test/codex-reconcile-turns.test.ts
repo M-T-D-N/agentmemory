@@ -161,6 +161,74 @@ it("recognizes a clipped replay after its receipt and live ledger expire", async
   expect(await send(text + " more")).toMatchObject({ status: "accepted" });
 });
 
+it("keeps equal-length changes beyond the saved preview after the ledger expires", async () => {
+  const prefix = "word ".repeat(6000);
+  const { kv, publish, send, observationId, rec } = legacyPrompt(prefix + "one");
+  await publish();
+  await kv.delete(captureEventScope(rec.key), rec.key);
+  for (const key of await kv.listKeys(KV.capturePrompts)) await kv.delete(KV.capturePrompts, key);
+  expect(await send(prefix + "two")).toMatchObject({ status: "accepted", state: "completed" });
+  expect(await send()).toMatchObject({ status: "duplicate", observationId });
+  expect(await send(prefix + "two")).toMatchObject({ status: "duplicate" });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+});
+
+it.each(["\t", "  "])("preserves indentation changes beyond a clipped prompt, indentation=%j", async indent => {
+  const prefix = "text ".repeat(6000);
+  const { kv, publish, send, observationId } = legacyPrompt(prefix + "\n code()");
+  await publish();
+  expect(await send(prefix + "\n" + indent + "code()")).toMatchObject({ status: "accepted" });
+  expect(await send(prefix + "\r\n code()")).toMatchObject({ status: "duplicate", observationId });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+});
+
+it.each([true, false])("keeps canonical replays retryable when retained pages are damaged, upgraded=%s", async upgraded => {
+  const { kv, publish, send, observationId } = legacyPrompt("café\r\n    next", true);
+  await publish();
+  if (!upgraded) {
+    const row = (await kv.get<CompressedObservation>(KV.observations("s"), observationId))!;
+    await kv.set(KV.observations("s"), observationId, {
+      ...row, codexTurn: { turnId: "a", role: "user", event: "prompt_submit" },
+    });
+  }
+  const scope = KV.turnText("s", observationId);
+  await kv.delete(scope, (await kv.listKeys(scope))[0]!);
+  expect(await send("cafe\u0301\n    next")).toMatchObject({ status: "rejected", retryable: true });
+  expect(await send("unrelated")).toMatchObject({ status: "accepted" });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+});
+
+it("does not guess the identity of an old clipped prompt from its prefix, size or whitespace ledger", async () => {
+  const prefix = "word ".repeat(6000);
+  const { kv, publish, send, observationId } = legacyPrompt(prefix + " x");
+  await publish();
+  const row = (await kv.get<CompressedObservation>(KV.observations("s"), observationId))!;
+  expect(row.source?.truncated).toBe(true);
+  await kv.set(KV.observations("s"), observationId, {
+    ...row, codexTurn: { turnId: "a", role: "user", event: "prompt_submit" },
+  });
+  expect(await send(prefix + "\tx")).toMatchObject({
+    status: "rejected", retryable: true, error: "Cannot verify clipped legacy prompt",
+  });
+  for (const key of await kv.listKeys(KV.capturePrompts)) await kv.delete(KV.capturePrompts, key);
+  expect(await send(prefix + " y")).toMatchObject({ status: "rejected", retryable: true });
+  expect(await send("unrelated")).toMatchObject({ status: "accepted" });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+});
+
+it("persists the address of a clipped legacy inbox retry before the prompt ledger is pruned", async () => {
+  const prefix = "word ".repeat(6000);
+  const { sdk, kv, rec, send, observationId } = legacyPrompt(prefix + "one");
+  await kv.set(KV.captureCodexInbox, rec.key, rec);
+  await sdk.trigger("mem::capture-retry", { key: rec.key });
+  const row = await kv.get<CompressedObservation>(KV.observations("s"), observationId);
+  expect(row?.source?.truncated).toBe(true);
+  expect(await kv.get(KV.captureCodexInbox, rec.key)).toBeNull();
+  for (const key of await kv.listKeys(KV.capturePrompts)) await kv.delete(KV.capturePrompts, key);
+  expect(await send()).toMatchObject({ status: "duplicate", observationId });
+  expect(await send(prefix + "two")).toMatchObject({ status: "accepted" });
+});
+
 it("uses the original ledger when the session budget clips the legacy source further", async () => {
   const text = "same sentence. ".repeat(2000) + "end";
   const { kv, publish, send, observationId } = legacyPrompt(text);

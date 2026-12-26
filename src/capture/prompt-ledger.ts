@@ -95,16 +95,6 @@ export async function recordLivePrompt(kv: StateKV, sessionId: string, prompt: s
   await save(kv, ledger);
 }
 
-// A retained ledger entry can disambiguate two different long inputs with
-// identical previews. An expired entry provides no evidence either way.
-export async function matchesLivePrompt(kv: StateKV, sessionId: string, prompt: string, ref: string) {
-  const key = promptContentKey(prompt);
-  const { prompts } = await load(kv, sessionId);
-  if (key && prompts[key]?.live.includes(ref)) return true;
-  if (Object.values(prompts).some(entry => entry.live.includes(ref))) return false;
-  return undefined;
-}
-
 export async function claimBackfillPrompt(kv: StateKV, sessionId: string, prompt: string, ref: string): Promise<boolean> {
   const key = promptContentKey(prompt);
   if (!key) return false;

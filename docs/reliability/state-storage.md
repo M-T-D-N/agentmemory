@@ -2,6 +2,10 @@
 
 AgentMemory stores sessions, observations, memories and related records in a file-backed key-value store by default. Redis is an optional backend. `agentmemory status` and the viewer's Health page report the active backend and whether it responds, without exposing its connection URL.
 
+## Graph extraction across versions
+
+Before upgrading a store that uses model-based graph extraction, save a backup with extraction paused. A verified observation can repair an XML-escaped name in place, keeping the original node ID and links. Older workers may recreate the escaped spelling as a second node on the next extraction. To downgrade after a repair, stop the writer and restore the pre-upgrade backup before re-enabling extraction. Reinstalling the newer version does not combine duplicate nodes.
+
 ## File storage
 
 The default store holds records in memory and periodically writes them to `state_store.db` under the selected data directory. CLI and Docker deployments use a two-second save interval. `AGENTMEMORY_STATE_SAVE_INTERVAL_MS` changes that interval, from 100 to 3,600,000 milliseconds.

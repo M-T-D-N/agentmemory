@@ -13,7 +13,7 @@ import {
 } from "../src/functions/graph-extraction.js";
 import { GRAPH_BUILD_BUDGET_MS, persistGraphDelta, registerGraphFunction, type GraphBuildResult, type GraphExtractResult } from "../src/functions/graph.js";
 import { registerEventTriggers } from "../src/triggers/events.js";
-import { persistGraphRecords } from "../src/state/graph-ingestion.js";
+import { persistGraphRecords, resolveGraphName } from "../src/state/graph-ingestion.js";
 import { initializeGraphIndex } from "../src/state/graph-retrieval-index.js";
 import { KV } from "../src/state/schema.js";
 import type { CompressedObservation, GraphCoverage, GraphEdge, GraphNode, GraphQueryResult, GraphSnapshot } from "../src/types.js";
@@ -106,6 +106,7 @@ describe("mem::graph-extract", () => {
   it.each(["stale", "missing", "renamed", "wrong type", "legacy", "plain"])(
     "R14 reuses the last live name member behind a %s lookup", async lookup => {
       const { kv, call, compress } = await setup();
+      await kv.set(KV.observations("s1"), "a", observation("a", { files: [] }));
       const legacy: GraphNode = { id: "legacy", name: "A&amp;B", type: "concept", properties: {},
         sourceObservationIds: ["a"], createdAt: "2026-10-02" };
       const winner = { ...legacy, id: "winner", name: lookup === "legacy" ? legacy.name : "A&B" };
@@ -140,6 +141,7 @@ describe("mem::graph-extract", () => {
 
   it.each(["stale", "missing", "renamed", "live"])("R13 checks a %s decoded lookup before binding a legacy name", async lookup => {
     const { kv, call, compress } = await setup();
+    await kv.set(KV.observations("s1"), "a", observation("a", { files: [] }));
     const legacy: GraphNode = { id: "legacy", name: "A&amp;B", type: "concept", properties: {},
       sourceObservationIds: ["a"], createdAt: "2026-10-02" };
     const decoded = { ...legacy, id: "decoded", name: lookup === "renamed" ? "other" : "A&B", stale: lookup === "stale" };
@@ -174,6 +176,7 @@ describe("mem::graph-extract", () => {
 
   it.each([5, 9])("R12 repairs one name alongside a %i MiB overview without losing its sample", async mib => {
     const { kv, call, compress, intercept } = await setup();
+    await kv.set(KV.observations("s1"), "a", observation("a", { files: [] }));
     const legacy: GraphNode = { id: "legacy", name: "A&amp;B", type: "concept", properties: {},
       sourceObservationIds: ["a"], createdAt: "2026-10-02" };
     const padding = "x".repeat(mib * 1024 * 1024);
@@ -218,6 +221,7 @@ describe("mem::graph-extract", () => {
 
   it.each(["node", "retire", "snapshot"])("recovers an interrupted name repair before a plain writer at %s", async step => {
     const { kv, call, compress, intercept, store } = await setup();
+    await kv.set(KV.observations("s1"), "a", observation("a", { files: [] }));
     const original: GraphNode = { id: "old", type: "concept", name: "A&amp;B", properties: {},
       createdAt: "2026-09-01T00:00:00.000Z", sourceObservationIds: ["a"] };
     await persistGraphRecords(kv, [original, { ...original, id: "next", name: "next" }], [{
@@ -314,8 +318,46 @@ describe("mem::graph-extract", () => {
     expect(prompts()).toHaveLength(1);
   });
 
+  it("keeps the repaired name owner on removal of another member", async () => {
+    const { kv } = await setup();
+    const rows: GraphNode[] = ["a", "b", "c"].map(id => ({
+      id, name: "shared", type: "concept", createdAt: "2026-01-01", properties: {}, sourceObservationIds: [id],
+    }));
+    await persistGraphRecords(kv, rows, []);
+    await kv.set(KV.graphNodes, "c", { ...rows[2], stale: true });
+    expect((await resolveGraphName(kv, "concept", "shared"))?.id).toBe("b");
+    await persistGraphRecords(kv, [{ ...rows[0], name: "moved" }], []);
+    expect(await kv.get(KV.graphNameIndex, "concept|shared")).toBe("b");
+  });
+
+  it.each(["missing", "different"])("does not rename a legacy node from %s stored evidence", async mode => {
+    const { call, kv, compress, add } = await setup();
+    const row = observation("a", { files: [] });
+    if (mode === "different") await add("s1", [{ ...row, narrative: "different" }]);
+    const legacy: GraphNode = { id: "old", type: "concept", name: "A&amp;B", createdAt: "2026-01-01",
+      sourceObservationIds: ["a"], properties: {} };
+    await persistGraphDelta(kv, [legacy], []);
+    compress.mockResolvedValueOnce(answer(legacy.name));
+    await call("mem::graph-extract", { observations: [row] });
+    expect(await kv.get(KV.graphNodes, "old")).toEqual(legacy);
+    expect(await kv.get(KV.graphNameIndex, "concept|A&amp;B")).toBe("old");
+  });
+
+  it("reports a partially discarded relationship and leaves model coverage retryable", async () => {
+    const { call, kv, compress, add } = await setup();
+    await add("s1", [observation("a", { files: [], concepts: ["OAuth", "oauth"] }),
+      observation("b", { files: [], concepts: ["OAUTH", "oauth"] })]);
+    compress.mockResolvedValueOnce(`<entities><entity type="function" name="main" source_refs="1,2"/></entities>
+      <relationships><relationship type="uses" source="main" target="oauth" source_refs="1,2"/></relationships>`);
+    expect(await call("mem::graph-build", {})).toMatchObject({ partialModelBatches: 1, failedBatches: 1 });
+    expect(await kv.list(KV.graphEdges)).toHaveLength(0);
+    const coverage = await kv.get<GraphCoverage>(KV.graphCoverage, "s1");
+    expect(coverage?.observations.a).toMatchObject({ failures: 1 });
+  });
+
   it("reuses a legacy escaped node and its edges when the same observation is extracted again", async () => {
     const { kv, call, compress } = await setup();
+    await kv.set(KV.observations("s1"), "a", observation("a", { files: [] }));
     const createdAt = "2026-10-02T00:00:00.000Z";
     const legacy: GraphNode = { id: "legacy", type: "function", name: "run&lt;A&amp;B&gt;", createdAt,
       properties: { retained: "yes" }, sourceObservationIds: ["before", "a"] };
@@ -362,6 +404,7 @@ describe("mem::graph-extract", () => {
 
   it.each([false, true])("checks all citations before repairing a legacy spelling, shared first=%s", async sharedFirst => {
     const { kv, call, compress } = await setup();
+    await kv.set(KV.observations("s1"), "shared", observation("shared", { files: [] }));
     const legacy: GraphNode = { id: "legacy", name: "run&lt;A&gt;", type: "function", properties: {},
       createdAt: "2026-10-02T00:00:00.000Z", sourceObservationIds: ["shared"] };
     await persistGraphDelta(kv, [legacy], []);
@@ -434,6 +477,7 @@ describe("mem::graph-extract", () => {
 
   it.each([false, true])("repairs only the unclaimed spelling despite another literal, literal first=%s", async literalFirst => {
     const { kv, call, compress } = await setup();
+    await kv.set(KV.observations("s1"), "a", observation("a", { files: [] }));
     const legacy: GraphNode = { id: "old", name: "A&amp;B&apos;s", type: "concept", properties: {},
       createdAt: "2026-10-02T00:00:00.000Z", sourceObservationIds: ["a"] };
     const literal = { ...legacy, id: "literal", name: "A&amp;B's", sourceObservationIds: ["b"] };
@@ -629,9 +673,13 @@ describe("mem::graph-extract", () => {
     compress.mockResolvedValueOnce(`<entities><entity type="function" name="main" source_refs="${refs}"/>
       <entity type="function" name="auth" source_refs="1"/><entity type="file" name="auth"/></entities>
       <relationships><relationship type="uses" source="${source}" target="${target}" source_refs="1,2"/></relationships>`);
-    expect(await call("mem::graph-extract", { sessionId: "s1" })).toMatchObject({ llm: true, failedBatches: 0 });
+    const result = await call("mem::graph-extract", { sessionId: "s1" });
     const edges = await kv.list<GraphEdge>(KV.graphEdges);
-    if (refs === "1,2") return expect(edges).toEqual([]);
+    if (refs === "1,2") {
+      expect(result).toMatchObject({ partialModelBatches: 1, failedBatches: 1 });
+      return expect(edges).toEqual([]);
+    }
+    expect(result).toMatchObject({ llm: true, failedBatches: 0 });
     const nodes = (await kv.list<GraphNode>(KV.graphNodes)).filter(n => n.type === "function");
     expect(edges).toEqual([expect.objectContaining({
       sourceNodeId: nodes.find(n => n.name === source)!.id,

@@ -115,12 +115,16 @@ export function batchForGraphPrompt(
   return batches;
 }
 
+export function graphInputText(observation: CompressedObservation): string {
+  return JSON.stringify([
+    observation.type, observation.title, observation.narrative,
+    observation.concepts ?? [], observation.files ?? [],
+  ]);
+}
+
 function textFingerprint(observation: CompressedObservation): string {
   return createHash("sha256")
-    .update(JSON.stringify([
-      observation.type, observation.title, observation.narrative,
-      observation.concepts ?? [], observation.files ?? [],
-    ]))
+    .update(graphInputText(observation))
     .digest("hex")
     .slice(0, 12);
 }

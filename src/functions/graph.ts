@@ -21,6 +21,7 @@ import { answerBlocks, answerText, blankComments, decodeXmlText } from "../promp
 import { withinDeadline, withLlmDeadline } from "../providers/_fetch.js";
 import {
   batchForGraphPrompt,
+  graphInputText,
   batchWithoutPrompt,
   graphWork,
   markGraphCoverage,
@@ -540,7 +541,11 @@ function parseGraphXml(
       }
       if (ambiguous) break;
     }
-    if (!pair || ambiguous || pair.source.id === pair.target.id) continue;
+    if (ambiguous) {
+      malformed = true;
+      continue;
+    }
+    if (!pair || pair.source.id === pair.target.id) continue;
     const { source: sourceNode, target: targetNode, shared } = pair;
     edges.push({
       id: generateId("ge"),
@@ -676,6 +681,7 @@ async function persistExtractedGraph(
   rawNodes: GraphNode[],
   rawEdges: GraphEdge[],
   legacyNames?: LegacySpellings,
+  observations: readonly CompressedObservation[] = [],
 ): Promise<{ newNodeCount: number; newEdgeCount: number }> {
   kv = await pinGraphState(kv);
   const nodes = rawNodes.map((node) => scrubRecord(node));
@@ -697,6 +703,23 @@ async function persistExtractedGraph(
     // same edge-index key instead of duplicating.
     const idRemap = new Map<string, string>();
 
+    // A caller can provide observations inline. Only a stored observation
+    // with the same graph input may authorize changing an existing identity.
+    const verified = new Map<string, boolean>();
+    async function sharesStoredSource(candidate: GraphNode, sources: Set<string>) {
+      for (const row of observations) {
+        if (!sources.has(row.id) || !candidate.sourceObservationIds?.includes(row.id) ||
+            typeof row.sessionId !== "string" || !row.sessionId) continue;
+        if (!verified.has(row.id)) {
+          const saved = await kv.get<CompressedObservation>(KV.observations(row.sessionId), row.id);
+          verified.set(row.id, !!saved && saved.id === row.id && saved.sessionId === row.sessionId &&
+            graphInputText(withCleanFields(saved)) === graphInputText(row));
+        }
+        if (verified.get(row.id)) return true;
+      }
+      return false;
+    }
+
     for (const node of nodes) {
       const indexKey = nameIndexKey(node.type, node.name);
       let existing = await resolveGraphName(kv, node.type, node.name, legacyResetAt);
@@ -711,7 +734,7 @@ async function persistExtractedGraph(
         const candidate = await resolveGraphName(kv, node.type, legacy.spelling, legacyResetAt, node.name);
         if (candidate && (!existing || existing.id === candidate.id) &&
             (candidate.name === node.name || !candidate.literalName) &&
-            candidate.sourceObservationIds?.some(id => legacy.sources.has(id))) {
+            await sharesStoredSource(candidate, legacy.sources)) {
           existing = candidate;
           repair = legacyKey;
         }
@@ -1110,7 +1133,7 @@ export function registerGraphFunction(
     // These names are already decoded or came directly from observations.
     // Remember the distinction only where another decode could change one.
     for (const node of nodes) if (decodeXmlText(node.name) !== node.name) node.literalName = true;
-    const { newNodeCount, newEdgeCount } = await persistExtractedGraph(kv, nodes, edges, legacyNames);
+    const { newNodeCount, newEdgeCount } = await persistExtractedGraph(kv, nodes, edges, legacyNames, observations);
     await recordAudit(kv, "observe", "mem::graph-extract", obsIds, {
       nodesExtracted: counts.nodes,
       edgesExtracted: counts.edges,

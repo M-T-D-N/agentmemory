@@ -154,7 +154,10 @@ export async function persistGraphRecords(
           }
           if (add && scope === KV.graphNameIndex) members.push(id);
           set(KV.graphMembership, memberKey, members.length ? { ids: members } : null);
-          set(scope, key, members.at(-1) ?? null);
+          // A read can repair the pointer without rewriting older membership
+          // lists. Removing a different member must keep that live selection.
+          const keepOwner = scope === KV.graphNameIndex && !add && canonical && canonical !== id;
+          set(scope, key, keepOwner ? canonical : members.at(-1) ?? null);
         };
         const updateAdjacency = async (edge: GraphEdge, add: boolean) => {
           for (const id of new Set([edge.sourceNodeId, edge.targetNodeId])) {

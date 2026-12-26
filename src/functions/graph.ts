@@ -536,7 +536,13 @@ function parseGraphXml(
       for (const to of targets) {
         const shared = sourceObservationIds.filter(id => from.sources.has(id) && to.sources.has(id));
         if (!shared.length) continue;
-        if (pair) { ambiguous = true; break; }
+        if (pair) {
+          // Multiple aliases can each refer back to themselves. No possible
+          // edge is lost in that case, so a model retry would be pointless.
+          if (pair.source.id === pair.target.id && from.node.id === to.node.id) continue;
+          ambiguous = true;
+          break;
+        }
         pair = { source: from.node, target: to.node, shared };
       }
       if (ambiguous) break;

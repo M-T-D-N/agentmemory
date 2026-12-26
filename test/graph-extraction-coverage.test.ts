@@ -343,6 +343,18 @@ describe("mem::graph-extract", () => {
     expect(await kv.get(KV.graphNameIndex, "concept|A&amp;B")).toBe("old");
   });
 
+  it("does not schedule model retries when every cited pair is a self-link", async () => {
+    const { call, kv, compress, add } = await setup();
+    await add("s1", [observation("a", { files: [], concepts: ["OAuth", "oauth"] }),
+      observation("b", { files: [], concepts: ["OAUTH", "oauth"] })]);
+    compress.mockResolvedValueOnce(`<entities></entities>
+      <relationships><relationship type="uses" source="oauth" target="oauth" source_refs="1,2"/></relationships>`);
+    expect(await call("mem::graph-build", {})).toMatchObject({ failedBatches: 0 });
+    expect(await kv.list(KV.graphEdges)).toHaveLength(0);
+    await call("mem::graph-build", {});
+    expect(compress).toHaveBeenCalledTimes(1);
+  });
+
   it("reports a partially discarded relationship and leaves model coverage retryable", async () => {
     const { call, kv, compress, add } = await setup();
     await add("s1", [observation("a", { files: [], concepts: ["OAuth", "oauth"] }),

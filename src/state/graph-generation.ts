@@ -176,10 +176,12 @@ export async function prepareGraphGeneration<T>(kv: StateKV, initialize: (fresh:
   replacements.set(target, pending);
   pending.add(id);
   let finished = false;
+  let discarding = false;
   async function discard() {
     pending.delete(id);
     if (finished) return;
-    finished = true;
+    // A partial cleanup is retryable, but this generation can never be published.
+    discarding = true;
     // Drop retrieval controls first so deleting canonical rows cannot
     // regenerate posting lists in the generation being discarded.
     const control = (scope: string) => Number(scope.startsWith(KV.graphRetrievalControl + ":generation:"));
@@ -189,6 +191,7 @@ export async function prepareGraphGeneration<T>(kv: StateKV, initialize: (fresh:
       }
       for (const key of stage.controlKeys) await target.delete(CONTROL_SCOPE, key);
     });
+    finished = true;
   }
   const result = await staging.run(stage, async () => {
     try {
@@ -209,7 +212,7 @@ export async function prepareGraphGeneration<T>(kv: StateKV, initialize: (fresh:
     result, current, discard,
     async publish() {
       // A delayed import cannot replace a reset that happened after it was pinned.
-      if (!await current() || finished) return false;
+      if (!await current() || finished || discarding) return false;
       // A lost acknowledgement may mean the pointer is already live.
       finished = true;
       try {

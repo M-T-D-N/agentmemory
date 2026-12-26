@@ -461,7 +461,7 @@ describe("Git snapshot ingestion", () => {
           throw Error("verification unavailable");
         }
       });
-      expect(await r.restore()).toMatchObject({ success: false });
+      expect(await r.restore()).toMatchObject({ success: false, error: expect.stringContaining("verification unavailable") });
       expect(await r.partition.get(KV.graphEdgeHistory, "old")).toEqual(previous);
     } finally { vi.unstubAllEnvs(); }
   });

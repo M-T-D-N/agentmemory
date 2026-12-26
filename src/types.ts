@@ -1149,6 +1149,8 @@ export interface MeshPeer {
   url: string;
   name: string;
   lastSyncAt?: string;
+  /** Prior cutoffs retained while the corresponding graph collection is omitted. */
+  graphCheckpoints?: Partial<Record<`${"push" | "pull"}:graph:${"nodes" | "edges"}`, string>>;
   status: "connected" | "disconnected" | "syncing" | "error";
   sharedScopes: string[];
   syncFilter?: { project?: string };

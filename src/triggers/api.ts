@@ -2519,10 +2519,14 @@ export function registerApiTriggers(
     async (req: HttpRequest): Promise<Response> => {
       const authErr = checkAuth(req, secret);
       if (authErr) return authErr;
+      const project = req.query_params?.["project"];
+      if (graphInputError({ project }) || (projectScoped() && !project)) {
+        return { status_code: 400, body: { error: "Invalid or missing graph project" } };
+      }
       try {
         const result = await sdk.trigger({
           function_id: "mem::graph-snapshot-rebuild",
-          payload: typeof req.query_params?.["project"] === "string" ? { project: req.query_params["project"] } : {},
+          payload: typeof project === "string" ? { project } : {},
         });
         return { status_code: 200, body: result };
       } catch {
@@ -2667,7 +2671,10 @@ export function registerApiTriggers(
     async (req: HttpRequest<{ path?: string; cwd?: string; project?: string }>): Promise<Response> => {
       const authErr = checkAuth(req, secret);
       if (authErr) return authErr;
-      const { path, cwd } = req.body ?? {};
+      const { path, cwd, project } = req.body ?? {};
+      if (graphInputError({ project }) || (projectScoped() && !project)) {
+        return { status_code: 400, body: { error: "Invalid or missing graph project" } };
+      }
       if (
         (path !== undefined && typeof path !== "string") ||
         (cwd !== undefined && typeof cwd !== "string")

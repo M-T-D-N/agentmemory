@@ -127,14 +127,17 @@ export async function describeGraphNode(
   const projects = [...new Set(sessions.map((session) => session.project).filter((project): project is string => !!project))].sort();
   const sourceSet = new Set(observationIds);
   const basename = node.name.split(/[\/\\]/).filter(Boolean).at(-1) ?? node.name;
-  for (const hit of index.search(`${node.name} ${basename.replace(/\.[^.]+$/, "")}`, MAX_MEMORIES, "memory")) {
+  // Older indexes lack project metadata. Verify those candidates against
+  // canonical rows within the existing read budget before limiting results.
+  const candidates = project ? reader.remainingReads : MAX_MEMORIES;
+  for (const hit of index.search(`${node.name} ${basename.replace(/\.[^.]+$/, "")}`, candidates, "memory", index.scopeFilter(project))) {
+    if (memories.length >= MAX_MEMORIES || reader.exhausted) break;
     if (memories.some((memory) => memory.id === hit.obsId)) continue;
     const memory = await reader.read<Memory>(KV.memories, hit.obsId);
     if (!memory || memory.isLatest === false || (project && memory.project !== project)) continue;
     const viaObservation = (memory.sourceObservationIds ?? []).some((id) => sourceSet.has(id));
     if (!viaObservation && !matchesName(memory.concepts, node.name) && !matchesName(memory.files, node.name)) continue;
     memories.push({ id: memory.id, title: memory.title, type: memory.type, project: memory.project, via: viaObservation ? "observation" : "name" });
-    if (memories.length >= MAX_MEMORIES) break;
   }
   const props = node.properties ?? {};
   const structural = typeof props.source === "string"

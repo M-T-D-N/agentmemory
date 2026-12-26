@@ -14,6 +14,20 @@ const node = (ids: string[], id = "n", project?: string): GraphNode => ({
   type: "file", name: id, id, properties: {}, createdAt: "2026-01-01", sourceObservationIds: ids, project,
 });
 const seq = (n: number) => Array.from({ length: n }, (_, i) => "obs_" + (i + 1));
+it("R26 emits a canonical inline owner only once after unpublished paged postings", async () => {
+  const { kv } = createGraphIndexState();
+  await initializeGraphIndex(kv, { status: "ready" });
+  const row = node(["shared"]);
+  await persistGraphRecords(kv, [row], []);
+  vi.stubEnv("AGENTMEMORY_GRAPH_PROVENANCE", "all");
+  // Reverse postings succeeded, but the canonical batch never committed.
+  await storeSources(kv, row);
+  expect(await kv.get(KV.graphNodes, row.id)).not.toHaveProperty("sourceRef");
+  const result = await queryGraphIndex(kv, { sourceKind: "observation", sourceId: "shared" });
+  expect(result.sourceOwners).toEqual([{ kind: "node", id: row.id }]);
+  expect(result.partial).not.toBe(true);
+});
+
 const setup = () => {
   vi.stubEnv("AGENTMEMORY_GRAPH_PROVENANCE", "all");
   return createGraphIndexState();

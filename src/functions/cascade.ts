@@ -60,7 +60,7 @@ export function registerCascadeFunction(sdk: IIIClient, state: StateKV): void {
         return { success: false, graphDeferred: true, retryable: false, graphReason: "Graph project is required" };
       }
       const partitioned = projectScoped();
-      const root = kv;
+      let root = kv;
       if (partitioned) kv = await pinProjectGraph(kv, superseded.project);
       let flaggedNodes = 0;
       let flaggedEdges = 0;
@@ -73,7 +73,7 @@ export function registerCascadeFunction(sdk: IIIClient, state: StateKV): void {
       let graphTruncated = false;
       let progressSaved = true;
       const progressKey = cascadeProgressKey(data.supersededMemoryId);
-      const generation = await getGraphGeneration(kv);
+      let generation = await getGraphGeneration(kv);
       const sourceFingerprint = createHash("sha256").update(JSON.stringify(sourceIds)).digest("hex");
       const matchesCheckpoint = async (cp: GraphCascadeProgress | null) => {
         if (cp?.schema !== 1 || cp.sourceFingerprint !== sourceFingerprint) return false;
@@ -149,6 +149,36 @@ export function registerCascadeFunction(sdk: IIIClient, state: StateKV): void {
       if (obsIds.size > 0) {
         let offset = matches && pending && pending.generation === generation && Number.isSafeInteger(pending.offset) && pending.offset >= 0 &&
           pending.offset < sourceIds.length ? pending.offset : 0;
+        // A fire-and-forget invalidation has no caller to retry it. Record the
+        // revision before discovery so publication during the first batch
+        // leaves the successor a replayable obligation at offset zero.
+        if (!matches && superseded.isLatest === false) {
+          try {
+            const admitted = await withReentrantKeyedLock(memoryLock, () =>
+              withReentrantKeyedLock("graph:persist", async () => {
+                if (!await isCurrentGeneration()) {
+                  // No graph work has run yet. Re-pin after ordinary publication,
+                  // but never carry an old invalidation through an explicit reset.
+                  const current = await pinGraphState(state);
+                  if (await cascadeReset(root) !== await cascadeReset(current) || !await ownsRevision()) return false;
+                  root = current;
+                  kv = partitioned ? await pinProjectGraph(current, superseded.project) : current;
+                  generation = await getGraphGeneration(kv);
+                  const other = await kv.get<GraphCascadeProgress>(KV.graphControl, progressKey);
+                  if (other?.generation === generation) return matchesCheckpoint(other);
+                }
+                return mutateProgress(0, "Graph invalidation started.");
+              }));
+            if (!admitted) {
+              if (!await ownsRevision()) return expired;
+              return { success: false, graphDeferred: true, retryable: true, progressSaved: false,
+                graphReason: "Graph generation changed before invalidation. Retry on the published graph." };
+            }
+          } catch {
+            return { success: false, graphDeferred: true, retryable: true, progressSaved: false,
+              graphReason: "Cannot save graph invalidation. Retry after storage recovery." };
+          }
+        }
         // The immutable posting position survives our own stale writes. A
         // restarted invocation revalidates the observation from its beginning.
         let resume: { observation: number; build: string; cursor?: string } | undefined;
@@ -224,7 +254,11 @@ export function registerCascadeFunction(sdk: IIIClient, state: StateKV): void {
                   }
                   return true;
                 });
-                if (!owned) return expired;
+                if (!owned) {
+                  if (!await ownsRevision()) return expired;
+                  return { success: false, graphDeferred: true, retryable: true, progressSaved: false,
+                    graphReason: "Graph generation changed during cascade discovery. Retry on the published graph." };
+                }
                 offset = nextOffset;
                 const advanced = !!nextResume?.cursor && nextResume.cursor !== resume?.cursor;
                 resume = nextResume;
@@ -247,7 +281,11 @@ export function registerCascadeFunction(sdk: IIIClient, state: StateKV): void {
           }
           try {
             progressSaved = await updateProgress(offset, graphDeferred ? graphReason ?? "Graph cascade deferred." : undefined);
-            if (!progressSaved) continueBatches = false;
+            if (!progressSaved) {
+              continueBatches = false;
+              graphDeferred = true;
+              graphReason = "Graph generation or memory revision changed before saving progress. Retry on the published graph.";
+            }
           } catch { continueBatches = false; progressSaved = false; graphDeferred = true; graphReason = "Graph cascade progress could not be saved; retry after storage recovery."; }
           if (continueBatches) await yieldToEventLoop();
         }

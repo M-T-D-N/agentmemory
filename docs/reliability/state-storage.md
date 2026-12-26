@@ -29,7 +29,9 @@ Pause graph writers while making a project snapshot. If a new edge or history en
 
 In project mode, read the superseded memory with `GET /agentmemory/memories/{id}`. Check its project and version and retain the returned `cascadeRevision`. Send that value as `expectedRevision` with `supersededMemoryId` to `POST /agentmemory/cascade-update`. If the revision changed, the retry skips invalidation. A deferred retry for the same superseded revision starts again from the first source after graph replacement.
 
-Treat the Mesh bearer as access to all registered graph partitions and their exported evidence. A project filter limits what a sync requests. It does not restrict what a bearer holder can request. Share it only with peers trusted for that data. With a single sync checkpoint, a transfer containing revisions, bounds or closures that require `graphSync=v2` stops before advancing the checkpoint on an incompatible peer. Upgrade that peer or omit graph collections from its sync.
+Treat the Mesh bearer as access to all registered graph partitions and their exported evidence. A project filter limits what a sync requests. It does not restrict what a bearer holder can request. Share it only with peers trusted for that data.
+
+When a transfer requires `graphSync=v2` for revisions, bounds or closures, an incompatible peer stops the transfer before the sync checkpoint advances. Upgrade the peer and retry. To keep other collections moving during an upgrade, omit graph collections temporarily. This worker saves the prior cutoff for each omitted graph collection and direction. Re-enable the graph scopes after the upgrade to catch up without replaying unrelated memories. If an older worker already advanced its shared checkpoint while omitting the graph, backfill the graph from a backup or export that covers the gap before resuming incremental sync.
 
 ### Workspace recovery
 

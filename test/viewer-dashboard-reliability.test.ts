@@ -6,6 +6,33 @@ import { upstreamTimeoutMs } from "../src/viewer/server.js";
 
 const viewer = readFileSync("src/viewer/index.html", "utf-8");
 
+it("R26 labels discovered test counts without claiming a passing run", () => {
+  for (const file of ["README.md", "READMEs/README.hu-HU.md", "READMEs/README.es-ES.md",
+    "assets/tags/stat-tests.svg", "assets/tags/light/stat-tests.svg"]) {
+    const text = readFileSync(file, "utf8");
+    const label = file.endsWith(".svg") ? text : text.match(/stat-tests\.svg" alt="([^"]+)"/)?.[1];
+    expect(label).toBeTruthy();
+    expect(label).not.toMatch(/passing|sikeres|superados/i);
+  }
+});
+
+it("R26 keeps the graph project input open while Enter confirms IME composition", () => {
+  const marker = "projectInput.addEventListener('keydown', ";
+  const start = viewer.indexOf(marker);
+  expect(start).toBeGreaterThan(0);
+  const body = viewer.slice(start + marker.length, viewer.indexOf("});", start) + 1);
+  const visited: string[] = [];
+  const keydown = runInNewContext("(" + body + ")", {
+    projectInput: { value: "프로젝트" }, URL,
+    window: { location: { href: "http://localhost/", assign: (href: string) => visited.push(href) } },
+  });
+  keydown({ key: "Enter", isComposing: true });
+  expect(visited).toEqual([]);
+  keydown({ key: "Enter", isComposing: false });
+  expect(visited).toHaveLength(1);
+  expect(new URL(visited[0]).searchParams.get("project")).toBe("프로젝트");
+});
+
 function extractFunction(name: string): string {
   const start = viewer.indexOf(`function ${name}(`);
   if (start < 0) throw new Error(`function ${name} not found in viewer`);

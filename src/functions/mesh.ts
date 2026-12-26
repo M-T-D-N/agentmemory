@@ -62,6 +62,38 @@ async function isAllowedUrl(urlStr: string): Promise<boolean> {
 
 const MESH_PULL_PAGE_LIMIT = 500;
 
+const graphCollections = ["graph:nodes", "graph:edges"] as const;
+const isGraphCollection = (scope: string) => scope === "graph:nodes" || scope === "graph:edges";
+const cutoff = (stamp: string) => Date.parse(stamp) || 0;
+
+// Graph nodes and edges may need a joint replay for endpoint dependencies.
+// An older graph cursor must never rewind unrelated memories.
+function graphSince(peer: MeshPeer, direction: "push" | "pull", scopes: string[]) {
+  let since = peer.lastSyncAt ?? "";
+  for (const scope of graphCollections) {
+    const saved = peer.graphCheckpoints?.[`${direction}:${scope}`];
+    if (saved !== undefined && scopes.includes(scope) && cutoff(saved) < cutoff(since)) since = saved;
+  }
+  return since;
+}
+
+function advancePeer(peer: MeshPeer, direction: "push" | "pull" | "both", scopes: string[], started: string) {
+  const saved = { ...peer.graphCheckpoints };
+  for (const side of ["push", "pull"] as const) {
+    for (const scope of graphCollections) {
+      const key = `${side}:${scope}` as const;
+      if (!peer.syncFilter?.project && (direction === "both" || direction === side) && scopes.includes(scope)) {
+        delete saved[key];
+      } else {
+        saved[key] ??= peer.lastSyncAt ?? "";
+      }
+    }
+  }
+  if (Object.keys(saved).length) peer.graphCheckpoints = saved;
+  else delete peer.graphCheckpoints;
+  peer.lastSyncAt = started;
+}
+
 const DEFAULT_SHARED_SCOPES = [
   "memories",
   "actions",
@@ -243,9 +275,8 @@ export function registerMeshFunction(
 
           const syncStartedAt = new Date().toISOString();
           if (direction === "push" || direction === "both") {
-            const parsed = peer.lastSyncAt ? Date.parse(peer.lastSyncAt) : 0;
-            const sinceTime = Number.isFinite(parsed) ? parsed : 0;
-            const pushData = await collectSyncData(kv, scopes, sinceTime, peer.syncFilter);
+            const sinceTime = cutoff(graphSince(peer, "push", scopes));
+            const pushData = await collectSyncData(kv, scopes, cutoff(peer.lastSyncAt ?? ""), peer.syncFilter, sinceTime);
             try {
               const needsFull = pushData.graphProvenance === "all";
               const needsV2 = requiresGraphSyncV2(pushData.graphNodes, pushData.graphEdges, sinceTime);
@@ -285,16 +316,21 @@ export function registerMeshFunction(
           if (direction === "pull" || direction === "both") {
             try {
               // A project-filtered peer does not share graph collections.
-              const pullScopes = peer.syncFilter?.project
-                ? scopes.filter(scope => scope !== "graph:nodes" && scope !== "graph:edges")
-                : scopes;
+              const since = peer.lastSyncAt ?? "";
+              const graphStart = peer.syncFilter?.project ? since : graphSince(peer, "pull", scopes);
+              const requests = graphStart === since ? [{ since, scopes }] : [
+                { since: graphStart, scopes: scopes.filter(isGraphCollection) },
+                { since, scopes: scopes.filter(scope => !isGraphCollection(scope)) },
+              ].filter(request => request.scopes.length);
               let cursor: string | undefined;
               let pulled = 0;
               let failed = false;
               let pages = 0;
-              for (;;) {
+              while (requests.length) {
+                const request = requests[0];
+                const pullScopes = peer.syncFilter?.project ? request.scopes.filter(scope => !isGraphCollection(scope)) : request.scopes;
                 const response = await fetch(
-                  `${peer.url}/agentmemory/mesh/export?since=${peer.lastSyncAt || ""}${partitionedGraph() ? "&graphProtocol=project-v1" : ""}${allSources() ? "&provenance=all" : ""}&graphSync=v2&limit=${MESH_PULL_PAGE_LIMIT}&collections=${encodeURIComponent(scopes.join(","))}${peer.syncFilter?.project ? `&project=${encodeURIComponent(peer.syncFilter.project)}` : ""}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`,
+                  `${peer.url}/agentmemory/mesh/export?since=${request.since}${partitionedGraph() ? "&graphProtocol=project-v1" : ""}${allSources() ? "&provenance=all" : ""}&graphSync=v2&limit=${MESH_PULL_PAGE_LIMIT}&collections=${encodeURIComponent(request.scopes.join(","))}${peer.syncFilter?.project ? `&project=${encodeURIComponent(peer.syncFilter.project)}` : ""}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`,
                   {
                     headers: {
                       Authorization: `Bearer ${meshAuthToken}`,
@@ -318,8 +354,8 @@ export function registerMeshFunction(
                   break;
                 }
                 cursor = next;
-                if (!cursor) break;
-                if (pages >= 10000) {
+                if (!cursor) requests.shift();
+                if (requests.length && pages >= 10000) {
                   result.errors.push("pull failed: page limit reached");
                   failed = true;
                   break;
@@ -335,7 +371,7 @@ export function registerMeshFunction(
 
           peer.status = result.errors.length > 0 ? "error" : "connected";
           if (result.errors.length === 0) {
-            peer.lastSyncAt = syncStartedAt;
+            advancePeer(peer, direction, scopes, syncStartedAt);
           }
         } catch (err) {
           peer.status = "disconnected";
@@ -434,6 +470,7 @@ async function collectSyncData(
   scopes: string[],
   sinceTime: number,
   syncFilter?: { project?: string },
+  graphSinceTime = sinceTime,
 ): Promise<MeshSyncPayload> {
   const result: MeshSyncPayload = {};
 
@@ -472,7 +509,7 @@ async function collectSyncData(
 
   const nodes = scopes.includes("graph:nodes"), edges = scopes.includes("graph:edges");
   if (!projectScoped && (nodes || edges)) {
-    const delta = await meshGraphDelta(kv, sinceTime, nodes, edges);
+    const delta = await meshGraphDelta(kv, graphSinceTime, nodes, edges);
     if ([...delta.graphNodes, ...delta.graphEdges].some(row => row.sourceObservationIds?.length > 32)) result.graphProvenance = "all";
     if (nodes) result.graphNodes = delta.graphNodes;
     if (edges) result.graphEdges = delta.graphEdges;

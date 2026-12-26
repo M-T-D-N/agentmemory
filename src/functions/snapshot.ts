@@ -150,7 +150,7 @@ async function restoreProjectHistory(root: StateKV, archive: SnapshotArchive) {
       } catch (cause) {
         if (previous) await partition.set(KV.graphEdgeHistory, edge.id, previous);
         else await partition.delete(KV.graphEdgeHistory, edge.id);
-        throw Error("Failed to restore project edge history", { cause });
+        throw cause;
       }
       await plan.reclaim?.();
     };

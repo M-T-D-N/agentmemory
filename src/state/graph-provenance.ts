@@ -424,7 +424,9 @@ export async function querySourcePage(
           if (!row || row.stale || ("isLatest" in row && row.isLatest === false)) { sourcePage = 0; continue; }
           if (row.id !== owner.id || kind(row) !== owner.kind) throw new InvalidSource("Graph source owner mismatch");
           const ref = row.sourceRef;
-          let member = !ref && row.sourceObservationIds.includes(id);
+          // Reverse postings can outlive a failed publication. Only a
+          // committed paged owner belongs here. Inline records use the index.
+          let member = false;
           if (ref) {
             if (ref.address !== address(row) || !Number.isSafeInteger(ref.pages) || ref.pages < 0 ||
                 (sourcePage && sourcePage >= ref.pages)) throw new InvalidSource("Invalid graph source owner");

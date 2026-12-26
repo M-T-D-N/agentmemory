@@ -38,6 +38,43 @@ function fixture(secret?: string) {
   return { kv, call, intercept, trigger: sdk.trigger, sdk };
 }
 
+it.each(["graph-snapshot-rebuild", "graph-import-graphify"])("R26 validates %s project before dispatch", async route => {
+  const { call, trigger } = fixture();
+  vi.stubEnv("AGENTMEMORY_GRAPH_SCOPE", "project");
+  const send = (project: unknown) => call("api::" + route, { headers: {}, query_params: { project }, body: { project } });
+  for (const project of [undefined, " p", ["p"], 1, ""]) {
+    expect.soft(await send(project)).toMatchObject({ status_code: 400 });
+  }
+  expect(trigger).not.toHaveBeenCalled();
+  expect(await send("p")).toMatchObject({ status_code: 200 });
+  expect(trigger).toHaveBeenCalledWith(expect.objectContaining({ payload: { project: "p" } }));
+});
+
+it.each(["current", "untagged"])("R26 scopes %s memory candidates before the graph node detail limit", async indexMode => {
+  const { kv, call } = fixture();
+  const { getSearchIndex } = await import("../src/functions/search.js");
+  const { memoryToObservation } = await import("../src/state/memory-utils.js");
+  const index = getSearchIndex();
+  vi.stubEnv("AGENTMEMORY_GRAPH_SCOPE", "project");
+  const name = "ScopedWidget";
+  await persistGraphRecords(kv, [{ ...node("p"), name }], []);
+  index.clear();
+  try {
+    for (let i = 0; i < 27; i++) {
+      const id = "m" + i;
+      const project = i === 26 ? "p" : "q";
+      const memory = { id, project, isLatest: true, concepts: [name], files: [], createdAt: "2026-01-01",
+        title: name, type: "decision", content: i === 26 ? "one" : name.repeat(2) + " " + name };
+      await kv.set(KV.memories, id, memory);
+      index.add(memoryToObservation(memory as Parameters<typeof memoryToObservation>[0]), "memory",
+        indexMode === "current" ? project : undefined);
+    }
+    expect(index.search(name, 25, "memory").map(m => m.obsId)).not.toContain("m26");
+    expect(await call("api::graph-node", { headers: {}, query_params: { id: "same", project: "p" } }))
+      .toMatchObject({ status_code: 200, body: { provenance: { memories: [{ id: "m26", project: "p" }] } } });
+  } finally { index.clear(); }
+});
+
 it("archives global and scoped rows with equal ids and restores them separately", async () => {
   const source = fixture();
   await persistGraphRecords(source.kv, [node()], []);
@@ -356,6 +393,39 @@ it.each(["closed", "closedAt", "bound", "legacy", "edgeEvidence", "nodeEvidence"
   },
 );
 
+it.each(["push", "pull"])("R26 backfills omitted graph scopes on %s without rewinding memories", async direction => {
+  const local = fixture("peer"), remote = fixture("peer");
+  const [source, target] = direction === "push" ? [local, remote] : [remote, local];
+  const edge = { id: "e", type: "uses", sourceNodeId: "same", targetNodeId: "b", weight: 1,
+    createdAt: "2026-02-01", updatedAt: "2026-03-01", sourceObservationIds: [] };
+  await persistGraphRecords(target.kv, [], [edge]);
+  await persistGraphRecords(source.kv, [], [{ ...edge, isLatest: false, closedAt: "2026-03-05", supersededBy: "next" }]);
+  await source.kv.set(KV.memories, "early", { id: "early", title: "remember", content: "example",
+    files: [], concepts: [], createdAt: "2026-03-04", updatedAt: "2026-03-05" });
+  const lastSyncAt = "2026-03-03";
+  await local.kv.set(KV.mesh, "peer", { id: "peer", url: "https://8.8.8.8", sharedScopes: ["memories", "graph:edges"], lastSyncAt });
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    if (init.method === "POST") return Response.json(await remote.call("mem::mesh-receive", JSON.parse(String(init.body))));
+    const query_params = Object.fromEntries(new URL(url).searchParams);
+    const result = await remote.call("api::mesh-export", { headers: { authorization: "Bearer peer" }, query_params }) as { body: object; status_code: number };
+    return Response.json(result.body, { status: result.status_code });
+  });
+  const sync = (scopes?: string[]) => local.call("mem::mesh-sync", { peerId: "peer", direction, scopes });
+  try {
+    expect(await sync(["memories"])).toMatchObject({ results: [{ errors: [] }] });
+    expect(await target.kv.get(KV.memories, "early")).not.toBeNull();
+    expect(await local.kv.get(KV.mesh, "peer")).not.toMatchObject({ lastSyncAt });
+    await target.kv.delete(KV.memories, "early");
+    expect(await sync(["graph:nodes"])).toMatchObject({ results: [{ errors: [] }] });
+    expect(await sync()).toMatchObject({ results: [{ errors: [] }] });
+    expect(await target.kv.get(KV.graphEdges, "e")).toMatchObject({ isLatest: false, supersededBy: "next" });
+    expect(await target.kv.get(KV.memories, "early")).toBeNull();
+  } finally {
+    vi.unstubAllGlobals();
+    (await import("../src/functions/search.js")).getSearchIndex().remove("early");
+  }
+});
+
 it.each(["push", "pull"])("R15-F03 negotiates v2 global bounded %s between current peers", async direction => {
   const local = fixture("peer"), remote = fixture("peer");
   const [source, target] = direction === "push" ? [local, remote] : [remote, local];
@@ -481,6 +551,86 @@ it.each(["global", "project"])("restarts only the same superseded revision at of
   expect(await run(true)).toMatchObject({ graphDeferred: false, flagged: { nodes: 1 } });
   expect(await kv.get(KV.graphControl, key)).toBeNull();
   expect(await run(true)).toMatchObject({ retryable: false });
+});
+
+it("R26 admits a fresh invalidation even when replacement wins the initial checkpoint read", async () => {
+  const { kv, call, intercept } = fixture();
+  vi.stubEnv("AGENTMEMORY_GRAPH_SCOPE", "project");
+  const memory = { id: "m", project: "p", version: 1, isLatest: false, sourceObservationIds: ["obs"] };
+  const row = { ...node("p"), sourceObservationIds: ["obs"] };
+  const { cascadeRevision } = await import("../src/state/memory-utils.js");
+  await kv.set(KV.memories, "m", memory);
+  const staged = await prepareGraphGeneration(kv, fresh =>
+    persistGraphRecords(fresh, [row], [], { graphScope: "project" }));
+  let published = false;
+  intercept(async (fn, p) => {
+    if (!published && fn === "state::get" && p.scope === KV.graphControl && p.key.startsWith("cascade:")) {
+      published = true;
+      await staged.publish();
+    }
+  });
+  try {
+    await call("mem::cascade-update", { supersededMemoryId: "m", expectedRevision: cascadeRevision(memory) });
+    expect(published).toBe(true);
+    const active = await projectGraph(kv, "p");
+    expect(await active.get(KV.graphNodes, row.id)).toMatchObject({ stale: true });
+    expect((await kv.listKeys(KV.graphControl)).filter(k => k.startsWith("cascade:"))).toEqual([]);
+  } finally { intercept(); await staged.discard(); }
+});
+
+it.each([1, 66])("R26 retains the first invalidation on replacement after a batch of %i sources", async count => {
+  const { kv, call, intercept } = fixture();
+  vi.stubEnv("AGENTMEMORY_GRAPH_SCOPE", "project");
+  const obs = Array.from({ length: count }, (_, i) => "obs-" + i);
+  const memory = { id: "m", project: "p", version: 1, isLatest: false, sourceObservationIds: obs };
+  const row = { ...node("p"), sourceObservationIds: [obs[0]] };
+  const { cascadeRevision } = await import("../src/state/memory-utils.js");
+  await kv.set(KV.memories, "m", memory);
+  await persistGraphRecords(kv, [row], []);
+  const staged = await prepareGraphGeneration(kv, fresh =>
+    persistGraphRecords(fresh, [row], [], { graphScope: "project" }));
+  let published = false;
+  intercept(async (fn, p) => {
+    if (!published && fn === "state::set" && p.scope.startsWith(KV.graphNodes) && p.key === row.id) {
+      published = true;
+      await staged.publish();
+    }
+  });
+  try {
+    const result = await call("mem::cascade-update", { supersededMemoryId: "m", expectedRevision: cascadeRevision(memory) });
+    expect(published).toBe(true);
+    expect.soft(result).toMatchObject({ graphDeferred: true, retryable: true, progressSaved: false });
+    const keys = (await kv.listKeys(KV.graphControl)).filter(k => k.startsWith("cascade:"));
+    expect(keys).toHaveLength(1);
+    expect(await kv.get(KV.graphControl, keys[0])).toMatchObject({ offset: 0, expectedRevision: cascadeRevision(memory) });
+    const active = await projectGraph(kv, "p");
+    expect(await active.get(KV.graphNodes, row.id)).not.toMatchObject({ stale: true });
+    expect(await call("mem::cascade-update", { supersededMemoryId: "m", replay: true }))
+      .toMatchObject({ graphDeferred: false, flagged: { nodes: 1 } });
+    expect(await active.get(KV.graphNodes, row.id)).toMatchObject({ stale: true });
+    expect(await kv.get(KV.graphControl, keys[0])).toBeNull();
+  } finally { intercept(); await staged.discard(); }
+});
+
+it.each(["list", "delete"])("R26 retries a failed staging cleanup (%s) without permitting publication", async fault => {
+  const { kv, intercept } = fixture();
+  const staged = await prepareGraphGeneration(kv, async fresh => {
+    await fresh.set(KV.graphNodes, "same", node());
+    return fresh;
+  });
+  let failed = false;
+  intercept(async (fn, p) => {
+    if (!failed && p.scope?.startsWith(KV.graphNodes) && (fault === "list" ? fn.includes("list") : fn === "state::delete")) {
+      failed = true;
+      throw Error("cleanup unavailable");
+    }
+  });
+  await expect(staged.discard()).rejects.toThrow("cleanup unavailable");
+  intercept();
+  expect(await staged.publish()).toBe(false);
+  await staged.discard();
+  expect(await staged.result.listKeys(KV.graphNodes)).toEqual([]);
+  expect(await kv.get(KV.graphControl, "generation")).toBeNull();
 });
 
 it.each(["publish", "discard"])("retains deferred invalidation during project staging until %s", async finish => {

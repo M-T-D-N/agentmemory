@@ -103,23 +103,26 @@ const URL_CREDENTIALS_RE = /(?<=\b[a-z][a-z0-9+.-]*:\/\/)[^\s/?#@:"'<>]*:[^\s/?#
 function stripImportData(input) {
 	return redactSecrets(redactPrivateBlocks(input), true);
 }
-function scrubImportText(text) {
-	return stripImportData(text.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "").normalize("NFC"));
+function normalizeImportText(text) {
+	return text.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "").normalize("NFC");
 }
-function redactSecrets(input, importing) {
+function scrubImportText(text) {
+	return stripImportData(normalizeImportText(text));
+}
+function redactSecrets(input, importing, tagQualified = false) {
 	let text = input;
 	for (let pass = 0; pass < 4; pass++) {
-		const clean = redactPass(text, importing);
+		const clean = redactPass(text, importing, tagQualified);
 		if (clean === text) return clean;
 		text = clean;
 	}
 	return "[REDACTED_SECRET]";
 }
-function redactPass(input, importing) {
+function redactPass(input, importing, tagQualified) {
 	let result = input.replace(new RegExp(PRIVATE_KEY_BLOCK_RE.source, PRIVATE_KEY_BLOCK_RE.flags), "[REDACTED_SECRET]");
 	result = result.replace(new RegExp(URL_CREDENTIALS_RE.source, URL_CREDENTIALS_RE.flags), "[REDACTED_SECRET]@");
 	result = result.replace(JSON_CREDENTIAL_RE, "$1[REDACTED_SECRET]\"");
-	if (importing) result = result.replace(/\b(?:[\w-]{1,64}[_-])?(?:password|passwd|api[_-]?key|token|secret|credential|auth(?:orization)?)[ \t]*[:=][ \t]*(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|(?:Bearer|Basic)\s+[^\s,;]+|[^\s,;]+)/gi, "[REDACTED_SECRET]").replace(/\b(?:Bearer|Basic)\s+[a-z0-9._~+\/=-]{8,}/gi, "[REDACTED_SECRET]");
+	if (importing) result = result.replace(/\b([\w-]{1,64}[_-])?(?:password|passwd|api[_-]?key|token|secret|credential|auth(?:orization)?)[ \t]*[:=][ \t]*(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|(?:Bearer|Basic)\s+[^\s,;]+|[^\s,;]+)/gi, (_match, qualifier) => tagQualified && qualifier ? "[REDACTED_SECRET\0]" : "[REDACTED_SECRET]").replace(/\b(?:Bearer|Basic)\s+[a-z0-9._~+\/=-]{8,}/gi, "[REDACTED_SECRET]");
 	for (const source of SECRET_PATTERN_SOURCES) {
 		const pattern = new RegExp(source.source, source.flags);
 		result = result.replace(pattern, "[REDACTED_SECRET]");

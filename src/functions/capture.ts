@@ -357,18 +357,32 @@ export function registerCaptureFunctions(
 
   const ambiguousPrompt = new Error("Cannot verify clipped legacy prompt");
 
+  // A bare word is not evidence for an arbitrary credential namespace.
+  // Only remove a qualifier if its separator is actually visible.
+  function clippedCredential(cut: string) {
+    if (/^(?:Bearer|Basic)\s+\S*$/i.test(cut)) return true;
+    const label = cut.toLowerCase().replace(/[ \t]*[:=]$/, "");
+    const names = ["password", "passwd", "apikey", "api_key", "api-key", "token",
+      "secret", "credential", "authorization", "bearer", "basic"];
+    const tail = label.replace(/^[\w-]{1,64}[_-]/, "");
+    return names.some(name => name.startsWith(label) || name.startsWith(tail));
+  }
+
   // In a pre-scrubbed hook replay, an old cut can end within the field
   // name or retain punctuation that a stricter scrub now hides. Compare
   // the rest of the visible text, even across several adjacent fields.
-  function maskedPrefix(preview: string, prompt: string) {
+  function maskedPrefix(preview: string, prompt: string, qualifiedMasks: unknown) {
     const mask = "[REDACTED_SECRET]";
-    let i = 0, j = 0;
+    let i = 0, j = 0, ordinal = 0;
     while (i < preview.length) {
       if (prompt.startsWith(mask, j)) {
         if (!preview.startsWith(mask, i)) {
           const cut = preview.slice(i);
-          return mask.startsWith(cut) || /^(?:[\w.-]+[ \t]*[:=]?|(?:Bearer|Basic)\s+\S*)$/i.test(cut);
+          return mask.startsWith(cut) || clippedCredential(cut) ||
+            (Array.isArray(qualifiedMasks) && qualifiedMasks.length <= 4096 &&
+              qualifiedMasks.includes(ordinal) && /^[\w-]{1,64}$/.test(cut));
         }
+        ordinal++;
         i += mask.length;
         j += mask.length;
         if (j === prompt.length || /[\s,;]/.test(prompt[j])) {
@@ -381,12 +395,12 @@ export function registerCaptureFunctions(
 
   // A historical prefix can disprove a replay, never prove one. Check
   // the live prefix first because clipping can split a masked field.
-  function matchesPreview(input: string, preview: string) {
+  function matchesPreview(input: string, preview: string, qualifiedMasks: unknown) {
     if (stripPrivateData(input).startsWith(preview)) return true;
     const prefix = scrubImportText(preview).trim().normalize("NFD");
     const prompt = scrubImportText(input).trim().normalize("NFD");
     if (prompt.startsWith(prefix)) return true;
-    if (input.includes("[REDACTED_SECRET]") && maskedPrefix(prefix, prompt)) return true;
+    if (input.includes("[REDACTED_SECRET]") && maskedPrefix(prefix, prompt, qualifiedMasks)) return true;
     // Canonical ordering may insert later marks before the last visible
     // mark. Those already visible must still occur in the same order.
     const marks = /(?<!\p{M})\p{M}+$/u.exec(prefix);
@@ -402,7 +416,9 @@ export function registerCaptureFunctions(
 
   // Before follow-ups, one key identified every user message in the turn.
   // An expired receipt must not cause a second observation on replay.
-  async function priorTurnPrompt(project: string, sessionId: string, prior: string, key: string, input: unknown) {
+  async function priorTurnPrompt(
+    project: string, sessionId: string, prior: string, key: string, input: unknown, qualifiedMasks?: unknown,
+  ) {
     if (typeof input !== "string") return;
     const id = "obs_turn_" + prior.slice(4);
     const row = await kv.get<CompressedObservation>(KV.observations(sessionId), id);
@@ -439,7 +455,12 @@ export function registerCaptureFunctions(
     // Only retained previews splice their tail onto the first 2000 code
     // units. The split can drop a dangling surrogate at the join.
     const visible = row.turnText ? preview?.slice(0, 1999) : preview;
-    if (visible && !guardedRecovery.matchesPreview(key, visible) && !matchesPreview(input, visible)) return;
+    if (visible && !guardedRecovery.matchesPreview(key, visible) && !matchesPreview(input, visible, qualifiedMasks)) {
+      // A session budget can cut the source before a custom key's
+      // separator. A longer matching excerpt can rule out a safe insert,
+      // but never authorizes acknowledging an unseen suffix.
+      if (!row.narrative?.startsWith(visible) || bind(row.narrative)?.eventId !== binding.eventId) return;
+    }
     throw ambiguousPrompt;
   }
 
@@ -609,7 +630,7 @@ export function registerCaptureFunctions(
         const pending = await queuedRecord(prior);
         if (pending && queuedPriorPrompt(pending, key)) return duplicate(pending.status, pending.observationId);
         const data = payload.data as Record<string, unknown>;
-        const stored = await priorTurnPrompt(payload.project, payload.sessionId, prior, key, data.prompt ?? data.userPrompt)
+        const stored = await priorTurnPrompt(payload.project, payload.sessionId, prior, key, data.prompt ?? data.userPrompt, data.qualifiedMasks)
           .catch(error => error === ambiguousPrompt ? ambiguousPrompt : null);
         if (stored instanceof Error) return { status: "rejected", eventId, error: stored.message, retryable: true };
         if (stored === null) return { status: "rejected", eventId, error: "Incomplete turn text", retryable: true };
@@ -622,6 +643,10 @@ export function registerCaptureFunctions(
       const fence = await kv.get<ForgetFence>(KV.captureSessionForgotten, payload.sessionId);
       const acceptedAt = Math.max(Date.now(), (fence?.forgottenAtMs ?? 0) + 1);
       const { eventId: _ignoredEventId, observationId: _ignoredObservationId, captureKey: _ignoredCaptureKey, ...cleanPayload } = payload;
+      if (prior) {
+        const { qualifiedMasks: _previewHint, ...data } = payload.data as Record<string, unknown>;
+        cleanPayload.data = data;
+      }
       const rec: InboxRecord = {
         ...(input.recovery ? { recovery: true } : {}),
         ...(turn ? { codexTurn: true } : {}),

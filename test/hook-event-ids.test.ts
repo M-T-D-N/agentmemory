@@ -159,6 +159,22 @@ describe("hook event ids for distinct events under one prompt", () => {
     expect(a.eventId).not.toBe(b.eventId);
   });
 
+  it("sends mask positions without disclosing credential labels or changing the prompt id", async () => {
+    env.AGENTMEMORY_CODEX_TURNS = "true";
+    try {
+      const prompt = (text: string) => ({ ...turn, hook_event_name: "UserPromptSubmit", turn_id: "codex", prompt: text });
+      const original = await send("prompt-submit.mjs", prompt("inspect password=one then sample_token=canary"));
+      const clean = "inspect [REDACTED_SECRET] then [REDACTED_SECRET]";
+      expect(original.data).toEqual({ turn_id: "codex", prompt: clean, qualifiedMasks: [1] });
+      expect(JSON.stringify(original)).not.toMatch(/sample_token|canary|\\u0000/);
+      const replay = await send("prompt-submit.mjs", prompt(clean));
+      expect(original.eventId).toBeTruthy();
+      expect(replay.eventId).toBe(original.eventId);
+    } finally {
+      delete env.AGENTMEMORY_CODEX_TURNS;
+    }
+  });
+
   it("gives two different prompts submitted under one prompt id different ids and keeps a redelivery stable", async () => {
     const prompt = (text: string) => ({ ...turn, hook_event_name: "UserPromptSubmit", permission_mode: "default", prompt: text });
     const first = await send("prompt-submit.mjs", prompt("Refactor the parser module."));

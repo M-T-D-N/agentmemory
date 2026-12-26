@@ -62,21 +62,42 @@ export function stripImportData(input: string): string {
   return redactSecrets(redactPrivateBlocks(input), true);
 }
 
+function normalizeImportText(text: string): string {
+  return text.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "").normalize("NFC");
+}
+
 export function scrubImportText(text: string): string {
-  const normalized = text.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "").normalize("NFC");
-  return stripImportData(normalized);
+  return stripImportData(normalizeImportText(text));
+}
+
+// A legacy source can end before the separator in a custom credential
+// label. Send only the relevant mask ordinals, never labels or values.
+// NUL cannot survive normalization and is removed before serialization.
+export function scrubHookPrompt(text: string): { prompt: string; qualifiedMasks?: number[] } {
+  const tagged = redactSecrets(redactPrivateBlocks(normalizeImportText(text)), true, true);
+  if (!tagged.includes("\0")) return { prompt: tagged };
+  const qualifiedMasks: number[] = [];
+  let index = 0;
+  for (const marker of tagged.matchAll(/\[REDACTED_SECRET(\0?)\]/g)) {
+    // Even the shortest credential takes more than four bytes in the
+    // 16 KiB source preview. Nothing beyond it can affect this decision.
+    if (index >= 4096) break;
+    if (marker[1]) qualifiedMasks.push(index);
+    index++;
+  }
+  return { prompt: tagged.replaceAll("\0", ""), qualifiedMasks };
 }
 
 export function stripSecrets(input: string): string {
   return redactSecrets(input, false);
 }
 
-function redactSecrets(input: string, importing: boolean): string {
+function redactSecrets(input: string, importing: boolean, tagQualified = false): string {
   // Masking one value can expose a word boundary for the next. The hook,
   // worker and importer must agree even when the hook already scrubbed it.
   let text = input;
   for (let pass = 0; pass < 4; pass++) {
-    const clean = redactPass(text, importing);
+    const clean = redactPass(text, importing, tagQualified);
     if (clean === text) return clean;
     text = clean;
   }
@@ -84,15 +105,15 @@ function redactSecrets(input: string, importing: boolean): string {
   return "[REDACTED_SECRET]";
 }
 
-function redactPass(input: string, importing: boolean): string {
+function redactPass(input: string, importing: boolean, tagQualified: boolean): string {
   let result = input.replace(new RegExp(PRIVATE_KEY_BLOCK_RE.source, PRIVATE_KEY_BLOCK_RE.flags), "[REDACTED_SECRET]");
   result = result.replace(new RegExp(URL_CREDENTIALS_RE.source, URL_CREDENTIALS_RE.flags), "[REDACTED_SECRET]@");
   result = result.replace(JSON_CREDENTIAL_RE, '$1[REDACTED_SECRET]"');
   if (importing) {
     // Match the complete value before the general token patterns can mask just its prefix.
     result = result.replace(
-      /\b(?:[\w-]{1,64}[_-])?(?:password|passwd|api[_-]?key|token|secret|credential|auth(?:orization)?)[ \t]*[:=][ \t]*(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|(?:Bearer|Basic)\s+[^\s,;]+|[^\s,;]+)/gi,
-      "[REDACTED_SECRET]",
+      /\b([\w-]{1,64}[_-])?(?:password|passwd|api[_-]?key|token|secret|credential|auth(?:orization)?)[ \t]*[:=][ \t]*(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|(?:Bearer|Basic)\s+[^\s,;]+|[^\s,;]+)/gi,
+      (_match, qualifier: string | undefined) => tagQualified && qualifier ? "[REDACTED_SECRET\0]" : "[REDACTED_SECRET]",
     ).replace(/\b(?:Bearer|Basic)\s+[a-z0-9._~+\/=-]{8,}/gi, "[REDACTED_SECRET]");
   }
   for (const source of SECRET_PATTERN_SOURCES) {

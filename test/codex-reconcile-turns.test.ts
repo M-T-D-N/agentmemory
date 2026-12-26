@@ -10,7 +10,7 @@ import { captureKey, codexEvent } from "../src/capture/event-id.js";
 import { captureEventScope, guardedRecovery } from "../src/capture/event-record.js";
 import type { CompressedObservation, HookPayload } from "../src/types.js";
 import { registerObserveFunction } from "../src/functions/observe.js";
-import { scrubImportText, stripPrivateData } from "../src/functions/privacy.js";
+import { scrubHookPrompt, scrubImportText, stripPrivateData } from "../src/functions/privacy.js";
 import { getSearchIndex } from "../src/functions/search.js";
 import { withKeyedLock } from "../src/state/keyed-mutex.js";
 import { KV } from "../src/state/schema.js";
@@ -116,8 +116,8 @@ function legacyPrompt(prompt: string, retained = false) {
     await sdk.trigger("mem::observe", { ...rec.payload, eventId, captureKey: key, observationId });
     await kv.set(captureEventScope(key), key, { ...header, completedAt: time });
   };
-  const send = (text = prompt) => sdk.trigger("mem::capture", {
-    payload: { ...payload, data: { turn_id: "a", prompt: text } },
+  const send = (text = prompt, hints?: number[]) => sdk.trigger("mem::capture", {
+    payload: { ...payload, data: { turn_id: "a", prompt: text, ...(hints && { qualifiedMasks: hints }) } },
   }) as Promise<CaptureResult>;
   const recover = async () => {
     writeFileSync(options().path, line("session_meta", { id: "s" }) +
@@ -304,6 +304,46 @@ it.each([
   expect(await send(scrubImportText(input))).toMatchObject({ status: "rejected", retryable: true });
   expect(await kv.listKeys(KV.observations("s"))).toHaveLength(1);
   expect(await send("other [REDACTED_SECRET]")).toMatchObject({ status: "accepted" });
+});
+
+it.each(["actual", "unrelated", "README", "notes.txt", "authored", "next-step"])(
+  "accepts a pre-scrubbed follow-up that replaces the ordinary last word %s", async word => {
+    const prefix = "look here ";
+    const { send, kv } = await clippedBeforeUpgrade(prefix + word + " after", prefix + word);
+    const next = scrubImportText(prefix + "password=canary now");
+    expect(await send(next)).toMatchObject({ status: "accepted" });
+    expect(await send(next)).toMatchObject({ status: "duplicate" });
+    expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+  },
+);
+
+it.each(["demo", "HOST-", "host_pw", "demo_pass", "API-KE", "secret", "Basi", "autho"])(
+  "defers an exact masked replay with a clipped credential label %s", async cut => {
+    const labels: Record<string, string> = {
+      demo: "demo_password=value", "HOST-": "HOST-token=value", host_pw: "host_pw_credential=example",
+      demo_pass: "demo_passwd=example", "API-KE": "API-KEY=example", secret: "secret=example",
+      Basi: "Basic xxxxxxxx", autho: "authorization: token",
+    };
+    const text = "look " + labels[cut] + " now";
+    const { send, recover, kv } = await clippedBeforeUpgrade(text, "look " + cut);
+    expect(await send(scrubImportText(text))).toMatchObject({ status: "rejected", retryable: true });
+    await expect(recover()).rejects.toThrow("Codex capture refused");
+    expect(await kv.listKeys(KV.observations("s"))).toHaveLength(1);
+  },
+);
+
+it("distinguishes a qualified credential cut from an ordinary word on long masked hook replays", async () => {
+  const intro = "long ".repeat(190) + "\n";
+  const raw = intro + "team_password=example after";
+  const { send, kv } = await clippedBeforeUpgrade(raw, intro + "tea");
+  const replay = scrubHookPrompt(raw);
+  expect(replay).toEqual({ prompt: scrubImportText(raw), qualifiedMasks: [0] });
+  expect(JSON.stringify(replay)).not.toMatch(/team|example|\\u0000/);
+  expect(await send(replay.prompt, replay.qualifiedMasks)).toMatchObject({ status: "rejected", retryable: true });
+  const other = scrubHookPrompt(intro + "password=canary after team_token=other");
+  expect(other.qualifiedMasks).toEqual([1]);
+  expect(await send(other.prompt, other.qualifiedMasks)).toMatchObject({ status: "accepted" });
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
 });
 
 it("accepts a change after a complete redaction marker in the visible prefix", async () => {

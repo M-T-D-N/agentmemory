@@ -95,16 +95,16 @@ function scrubImportText(text) {
 }
 function scrubHookPrompt(text) {
 	const tagged = redactSecrets(redactPrivateBlocks(normalizeImportText(text)), true, true);
-	if (!tagged.includes("\0")) return { prompt: tagged };
+	if (!tagged.includes("[REDACTED_SECRET")) return { prompt: tagged };
 	let maskKinds = "";
 	for (const marker of tagged.matchAll(/\[REDACTED_SECRET(?:\0([qbs]))?\]/g)) {
 		if (maskKinds.length === 4096) break;
 		maskKinds += marker[1] ?? "?";
 	}
-	return {
+	return maskKinds ? {
 		prompt: tagged.replace(/\0[qbs]/g, ""),
 		maskKinds
-	};
+	} : { prompt: tagged };
 }
 function redactSecrets(input, importing, classify = false) {
 	let text = input;

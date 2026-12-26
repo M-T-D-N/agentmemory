@@ -72,11 +72,11 @@ export function scrubImportText(text: string): string {
 
 // A clipped legacy source can end inside a credential name. Give the
 // receiver one character per mask in the preview: qualified (q), bare (b),
-// already scrubbed by the legacy path (s), or unknown (a literal mask).
+// already scrubbed by the legacy path (s), or a literal placeholder (?).
 // Never send field names or values.
 export function scrubHookPrompt(text: string): { prompt: string; maskKinds?: string } {
   const tagged = redactSecrets(redactPrivateBlocks(normalizeImportText(text)), true, true);
-  if (!tagged.includes("\0")) return { prompt: tagged };
+  if (!tagged.includes("[REDACTED_SECRET")) return { prompt: tagged };
   let maskKinds = "";
   for (const marker of tagged.matchAll(/\[REDACTED_SECRET(?:\0([qbs]))?\]/g)) {
     // Even the shortest field takes more than four bytes in a 16 KiB preview.
@@ -84,7 +84,7 @@ export function scrubHookPrompt(text: string): { prompt: string; maskKinds?: str
     maskKinds += marker[1] ?? "?";
   }
   // Normalization removed user-supplied NULs before redaction.
-  return { prompt: tagged.replace(/\0[qbs]/g, ""), maskKinds };
+  return maskKinds ? { prompt: tagged.replace(/\0[qbs]/g, ""), maskKinds } : { prompt: tagged };
 }
 
 export function stripSecrets(input: string): string {

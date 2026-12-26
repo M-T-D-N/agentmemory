@@ -414,6 +414,31 @@ it.each(["[", "[REDACTED_SEC", "[REDACTED_SECRET]", "[REDACTED_SECRET] plus"])(
   },
 );
 
+it.each(["APP_[", "APP_[REDACTED_SECRET] same", "token=", "[REDACTED_SECRET]!"])(
+  "keeps literal placeholders distinct from clipped legacy text %s", async cut => {
+    const intro = "long ".repeat(190) + "\n";
+    const { send, kv } = await clippedBeforeUpgrade(intro + cut + " original", intro + cut);
+    const next = scrubHookPrompt(intro + "[REDACTED_SECRET] same context");
+    expect(await send(next.prompt, next.maskKinds)).toMatchObject({ status: "accepted" });
+    expect(await send(next.prompt, next.maskKinds)).toMatchObject({ status: "duplicate" });
+    expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+  },
+);
+
+it("reconciles a literal placeholder after a clipped legacy qualifier", async () => {
+  const intro = "long ".repeat(190) + "\n";
+  const { sdk, kv } = await clippedBeforeUpgrade(intro + "APP_TOKEN=" + "x".repeat(32) + " first part",
+    intro + "APP_[REDACTED_SECRET] first");
+  writeFileSync(options().path, line("session_meta", { id: "s" }) +
+    line("event_msg", { type: "user_message", turn_id: "a", message: intro + "[REDACTED_SECRET] first part" }));
+  const invoke = vi.fn(async (name: string, payload: unknown) => sdk.trigger(name, payload));
+  const result = await reconcileTurns({ ...options(), dryRun: false }, {
+    withExclusionGuard: async (_, work) => work(), invoke, save: async () => {},
+  });
+  expect(result.confirmed).toBe(1);
+  expect(await kv.listKeys(KV.observations("s"))).toHaveLength(2);
+});
+
 it("still compares content after a partially masked qualified field", async () => {
   const intro = "long ".repeat(190) + "\n";
   const field = intro + "APP_TOKEN=" + "x".repeat(32);

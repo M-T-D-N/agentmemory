@@ -389,9 +389,18 @@ export function registerCaptureFunctions(
     let i = 0, j = 0, ordinal = 0;
     while (i < preview.length) {
       if (prompt.startsWith(mask, j)) {
+        const kind = typeof maskKinds === "string" && maskKinds.length <= 4096 ? maskKinds[ordinal] : undefined;
+        // A literal placeholder cannot absorb a qualifier, a clipped field
+        // name or trailing punctuation. Older senders can lack hints.
+        if (kind === "?") {
+          if (!preview.startsWith(mask, i)) return mask.startsWith(preview.slice(i));
+          ordinal++;
+          i += mask.length;
+          j += mask.length;
+          continue;
+        }
         if (!preview.startsWith(mask, i)) {
           const cut = preview.slice(i);
-          const kind = typeof maskKinds === "string" && maskKinds.length <= 4096 ? maskKinds[ordinal] : undefined;
           // The old scrubber could leave APP_ before a masked TOKEN value.
           // Align the masks, then continue comparing the visible suffix.
           if (kind !== "s" && kind !== "b") {

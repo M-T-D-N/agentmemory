@@ -170,7 +170,7 @@ describe("hook event ids for distinct events under one prompt", () => {
       const replay = await send("prompt-submit.mjs", prompt(clean));
       expect(original.eventId).toBeTruthy();
       expect(replay.eventId).toBe(original.eventId);
-      expect(replay.data).not.toHaveProperty("maskKinds");
+      expect(replay.data).toEqual({ turn_id: "codex", prompt: clean, maskKinds: "??" });
       const bare = await send("prompt-submit.mjs", prompt("inspect password=canary"));
       expect(bare.data).toEqual({ turn_id: "codex", prompt: "inspect [REDACTED_SECRET]", maskKinds: "b" });
       const standalone = await send("prompt-submit.mjs", prompt("inspect sk-" + "x".repeat(25)));

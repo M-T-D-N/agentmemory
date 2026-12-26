@@ -221,6 +221,47 @@ describe("mem::graph-extract", () => {
     expect(decoded).not.toBe(literal.id);
   });
 
+  it.each([false, true])("repairs only the unclaimed spelling despite another literal, literal first=%s", async literalFirst => {
+    const { kv, call, compress } = await setup();
+    const legacy: GraphNode = { id: "old", name: "A&amp;B&apos;s", type: "concept", properties: {},
+      createdAt: "2026-10-02T00:00:00.000Z", sourceObservationIds: ["a"] };
+    const literal = { ...legacy, id: "literal", name: "A&amp;B's", sourceObservationIds: ["b"] };
+    await persistGraphDelta(kv, [legacy, literal], [{ id: "old-edge", sourceNodeId: legacy.id,
+      targetNodeId: literal.id, type: "uses", weight: 1, createdAt: legacy.createdAt, sourceObservationIds: ["a"] }]);
+    const entities = [
+      '<entity type="concept" name="A&amp;B&apos;s" source_refs="1"/>',
+      '<entity type="concept" name="A&amp;amp;B&apos;s" source_refs="2"/>',
+    ];
+    if (literalFirst) entities.reverse();
+    compress.mockResolvedValueOnce(`<entities>${entities.join("")}</entities><relationships></relationships>`);
+    await call("mem::graph-extract", { observations: ["a", "b"].map(id => observation(id, { files: [] })) });
+    expect(await kv.get(KV.graphNameIndex, "concept|A&B's")).toBe(legacy.id);
+    expect(await kv.get(KV.graphNameIndex, "concept|" + legacy.name)).toBeNull();
+    expect(await kv.get(KV.graphNameIndex, "concept|" + literal.name)).toBe(literal.id);
+    expect(await kv.get(KV.graphNodes, literal.id)).toMatchObject({ name: literal.name, literalName: true });
+    expect(await kv.list(KV.graphNodes)).toHaveLength(2);
+    expect(await kv.get(KV.graphEdges, "old-edge")).toMatchObject({ sourceNodeId: legacy.id, targetNodeId: literal.id });
+  });
+
+  it.each([false, true])("protects a literal claim on the exact old spelling, literal first=%s", async literalFirst => {
+    const { kv, call, compress } = await setup();
+    const literal: GraphNode = { id: "old", name: "A&amp;B", type: "concept", properties: {},
+      createdAt: "2026-10-02T00:00:00.000Z", sourceObservationIds: ["a"] };
+    await persistGraphDelta(kv, [literal], []);
+    const entities = [
+      '<entity type="concept" name="A&amp;B" source_refs="1"/>',
+      '<entity type="concept" name="A&amp;amp;B" source_refs="2"/>',
+    ];
+    if (literalFirst) entities.reverse();
+    compress.mockResolvedValueOnce(`<entities>${entities.join("")}</entities><relationships></relationships>`);
+    await call("mem::graph-extract", { observations: ["a", "b"].map(id => observation(id, { files: [] })) });
+    expect(await kv.get(KV.graphNameIndex, "concept|" + literal.name)).toBe(literal.id);
+    expect(await kv.get(KV.graphNodes, literal.id)).toMatchObject({ name: literal.name, literalName: true });
+    const decoded = await kv.get<string>(KV.graphNameIndex, "concept|A&B");
+    expect(decoded).toBeTruthy();
+    expect(decoded).not.toBe(literal.id);
+  });
+
   it("leaves an unrelated literal name containing an XML entity alone", async () => {
     const { kv, call, compress } = await setup();
     await persistGraphDelta(kv, [{ id: "literal", type: "concept", name: "A&amp;B", properties: {},

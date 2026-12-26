@@ -555,11 +555,14 @@ function parseGraphXml(
     });
   }
 
-  // Heuristics, aliases and model literals can veto a repair but never
-  // contribute evidence to one. Only the XML spelling's own refs qualify.
+  // Only a literal claim on the exact old spelling can veto its repair.
+  // Several distinct literals can decode to the same destination.
   for (const entry of [...observed, ...nodes]) {
     const decoded = decodeXmlText(entry.name);
-    if (decoded !== entry.name) legacyNames.delete(nameIndexKey(entry.type, decoded));
+    if (decoded === entry.name) continue;
+    const key = nameIndexKey(entry.type, decoded);
+    const candidate = legacyNames.get(key);
+    if (candidate && candidate.spelling === scrubRecord(entry.name)) legacyNames.delete(key);
   }
   return { nodes: resolved, edges, malformed, legacyNames };
 }

@@ -27,8 +27,9 @@ export function recallOptions(value: unknown): RecallOptions {
 export function restricted(o?: RecallOptions) {
   return !!((o?.sourceKind && o.sourceKind !== "all") || (o?.author && o.author !== "any"));
 }
-export type Origin = "question" | "answer" | "derived";
-export function origin(row: CompressedObservation | Memory): Origin {
+type SourceKind = "question" | "answer" | "derived";
+export type Origin = SourceKind | "narration";
+export function indexedOrigin(row: CompressedObservation | Memory): Origin {
   if ("content" in row) return "derived";
   const turn = row.codexTurn;
   if (turn) {
@@ -41,19 +42,25 @@ export function origin(row: CompressedObservation | Memory): Origin {
     return "question";
   if (source?.hookType === "stop" && source.assistantResponse && !source.userPrompt) {
     // Older JSONL imports used stop for both tool narration and final text.
-    if (source.assistantPhase === "intermediate" ||
-        (row.origin?.channel === "import" && row.origin.detail === "jsonl" && source.assistantPhase !== "final"))
+    if (source.assistantPhase === "intermediate") return "narration";
+    if (row.origin?.channel === "import" && row.origin.detail === "jsonl" && source.assistantPhase !== "final")
       return "derived";
     return "answer";
   }
   return "derived";
 }
+function sourceKind(kind: Origin): SourceKind {
+  return kind === "narration" ? "derived" : kind;
+}
+export function origin(row: CompressedObservation | Memory): SourceKind {
+  return sourceKind(indexedOrigin(row));
+}
 export function acceptsOrigin(kind: Origin, o?: RecallOptions) {
-  const author = kind === "question" ? "user" : kind === "answer" ? "assistant" : "unknown";
+  const author = kind === "question" ? "user" : kind === "answer" || kind === "narration" ? "assistant" : "unknown";
   return (
-    (!o?.sourceKind || o.sourceKind === "all" || kind === o.sourceKind) &&
+    (!o?.sourceKind || o.sourceKind === "all" || sourceKind(kind) === o.sourceKind) &&
     (!o?.author || o.author === "any" || o.author === author)
   );
 }
 export const matchesRecall = (row: CompressedObservation | Memory, o?: RecallOptions) =>
-  !restricted(o) || acceptsOrigin(origin(row), o);
+  !restricted(o) || acceptsOrigin(indexedOrigin(row), o);

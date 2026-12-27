@@ -143,7 +143,13 @@ export function parseJsonlText(text: string, fallbackSessionId?: string): Parsed
   let lastTs = "";
 
   const observations: RawObservation[] = [];
-  let lastReply: RawObservation | undefined;
+  // One assistant response may span several JSONL records. A tool boundary
+  // classifies the whole pending text run, not just its last fragment.
+  const pendingReply: RawObservation[] = [];
+  const finishReply = (tool: boolean) => {
+    if (tool) for (const part of pendingReply) part.assistantPhase = "intermediate";
+    pendingReply.length = 0;
+  };
 
   for (const [index, entry] of entries.entries()) {
     let produced = 0;
@@ -162,8 +168,7 @@ export function parseJsonlText(text: string, fallbackSessionId?: string): Parsed
 
     if (entry.type === "user" && role === "user") {
       const toolResults = extractToolResults(content);
-      if (toolResults.length && lastReply) lastReply.assistantPhase = "intermediate";
-      lastReply = undefined;
+      finishReply(toolResults.length > 0);
       if (toolResults.length > 0) {
         for (const result of toolResults) {
           observations.push({
@@ -193,19 +198,21 @@ export function parseJsonlText(text: string, fallbackSessionId?: string): Parsed
     } else if (entry.type === "assistant" && role === "assistant") {
       const text = toText(content);
       const tools = extractToolUses(content);
-      if (lastReply && (text.trim() || tools.length)) lastReply.assistantPhase = "intermediate";
       if (text.trim().length > 0) {
-        lastReply = {
+        const reply: RawObservation = {
           id: nextId(),
           sessionId: sessionId || "imported",
           timestamp: ts,
           hookType: "stop" as HookType,
           assistantResponse: text,
-          assistantPhase: tools.length || entry.message?.stop_reason === "tool_use" ? "intermediate" : "final",
+          assistantPhase: "final",
           raw: entry,
         };
-        observations.push(lastReply);
+        observations.push(reply);
+        pendingReply.push(reply);
       }
+      if (tools.length || entry.message?.stop_reason === "tool_use") finishReply(true);
+      else if (entry.message?.stop_reason === "end_turn") finishReply(false);
       for (const tool of tools) {
         observations.push({
           id: nextId(),

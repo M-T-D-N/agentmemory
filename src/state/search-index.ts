@@ -6,7 +6,7 @@ import { segmentCjk, hasCjk } from "./cjk-segmenter.js";
 
 import { KV } from "./schema.js";
 import type { StateKV } from "./kv.js";
-import { origin, acceptsOrigin, restricted, type RecallOptions, type Origin } from "./recall-filter.js";
+import { indexedOrigin, acceptsOrigin, restricted, type RecallOptions, type Origin } from "./recall-filter.js";
 
 interface IndexEntry {
   origin?: Origin;
@@ -184,7 +184,7 @@ export class SearchIndex {
     }
 
     this.entries.set(obs.id, {
-      origin: origin(obs),
+      origin: indexedOrigin(obs),
       obsId: obs.id,
       sessionId: obs.sessionId,
       termCount,
@@ -285,7 +285,7 @@ export class SearchIndex {
         if (entry !== this.entries.get(id)) return;
         this.legacyOrigins.delete(id);
         if (entry.layer === "observation" && (row?.id !== id || row.sessionId !== entry.sessionId)) return;
-        entry.origin = row ? origin(row) : "derived";
+        entry.origin = row ? indexedOrigin(row) : "derived";
       })());
       if (batch.length === 16) { await Promise.all(batch); batch = []; }
     }

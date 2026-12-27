@@ -3,7 +3,7 @@ import { mockSdk, mockKV, currentAuditScope } from "./helpers/mocks.js";
 import { parseJsonlText } from "../src/replay/jsonl-parser.js";
 import { buildSyntheticCompression } from "../src/functions/compress-synthetic.js";
 import { registerLessonsFunctions } from "../src/functions/lessons.js";
-import { origin } from "../src/state/recall-filter.js";
+import { origin, matchesRecall } from "../src/state/recall-filter.js";
 import { KV } from "../src/state/schema.js";
 import { registerSearchFunction, getSearchIndex, setHybridRanker } from "../src/functions/search.js";
 import { registerSmartSearchFunction } from "../src/functions/smart-search.js";
@@ -62,6 +62,23 @@ it.each(["same", "later"])("excludes tool narration from answers when a tool app
     message: { role: "assistant", content } })).join("\n");
   const stops = parseJsonlText(input).observations.filter(o => o.hookType === "stop");
   expect(stops.map(o => origin(buildSyntheticCompression(o)))).toEqual(["derived", "answer"]);
+  const narration = buildSyntheticCompression(stops[0]);
+  expect(matchesRecall(narration, { author: "assistant" })).toBe(true);
+  expect(matchesRecall(narration, { author: "unknown" })).toBe(false);
+  expect(matchesRecall(narration, { sourceKind: "answer" })).toBe(false);
+  idx.add(narration);
+  expect(idx.search("Checking", 5, "all", idx.scopeFilter(undefined, undefined, { author: "assistant" })).map(hit => hit.obsId)).toContain(narration.id);
+});
+
+it.each([true, false])("groups consecutive assistant fragments before a tool boundary (%s)", usesTool => {
+  const content = ["left", "right"].map(text => [{ type: "text", text }]);
+  const messages: unknown[] = [...content];
+  if (usesTool) messages.push([{ type: "tool_use", id: "ref", name: "Read", input: {} }]);
+  const input = messages.map(content => JSON.stringify({ type: "assistant", sessionId: "s",
+    message: { role: "assistant", content } })).join("\n");
+  const stops = parseJsonlText(input).observations.filter(o => o.hookType === "stop");
+  expect(stops.map(o => matchesRecall(buildSyntheticCompression(o), { sourceKind: "answer" })))
+    .toEqual([!usesTool, !usesTool]);
 });
 
 it("does not audit lesson queries inside read-only smart search", async () => {

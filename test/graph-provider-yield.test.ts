@@ -1099,6 +1099,38 @@ it.each(["age", "cap", "mixed", "reused", "edit", "lost ack", "refused", "lost s
   },
 );
 
+it.each(["age","cap-other-first","cap-expired-first"])(
+  "rejects a retired graph proof after the owner expires (%s)", async phase => {
+    const {f,worker,evict}=await pausedFixture();
+    const scope=KV.observations(f.id), other=KV.observations("other");
+    const session=await f.kv.get<Session>(KV.sessions,f.id);
+    const rows=summaryObservations(await f.kv.list<CompressedObservation>(scope));
+    registerSummarizeFunction(worker.sdk as never,f.kv,{...provider(),name:"noop"});
+    await f.kv.set(KV.summaries,f.id,{sessionId:f.id,observationCount:rows.length,
+      coveredFingerprint:summaryFingerprint(session!,rows)});
+    await f.add("other","c");
+    await f.kv.set(other,"c",{...await f.kv.get<object>(other,"c"),importance:phase==="cap-other-first"?1:5});
+    await f.kv.set(KV.config,"eviction",{maxObservationsPerProject:2,
+      ...(phase==="age" && {lowImportanceMaxDays:-1,lowImportanceThreshold:4})});
+    expect(await evict({dryRun:true})).toMatchObject({staleSessions:1,
+      lowImportanceObs:phase==="age"?2:0,capEvictions:phase==="age"?0:1});
+    const list=f.kv.list.bind(f.kv);
+    let reset=false;
+    f.kv.list=async<T=unknown>(key:string)=>{
+      if(!reset && key===(phase==="age"?scope:other) && !isKeyedLockHeld("graph:persist") && !await f.live()){
+        reset=true;
+        await worker.handlers.get("mem::graph-reset")!({});
+      }
+      return list<T>(key);
+    };
+    const stats=await evict({});
+    expect(reset).toBe(true);
+    expect(stats).toMatchObject({staleSessions:1,lowImportanceObs:0,capEvictions:0});
+    expect(await list(scope)).toHaveLength(2);
+    expect(await list(other)).toHaveLength(1);
+  },
+);
+
 it.each([true,false])("checks the paused age batch just once (dry %s)",async dryRun=>{
   const {f,evict}=await pausedFixture();
   await f.kv.set(KV.config,"eviction",{lowImportanceMaxDays:-1,lowImportanceThreshold:4});

@@ -171,12 +171,15 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
               const generation = await getGraphGeneration(kv);
               for (const id of ids) {
                 const proof = paused.get(id)!;
+                // Expiring the session retires its owner, not the generation
+                // check on the observations still contributing to this sweep.
+                if (proof.generation !== generation) return null;
                 const owner = await kv.get<Session>(KV.sessions, id);
                 // Expiry in this sweep retired the grant and removed the owner.
                 // Still verify every input and reject a reused session ID.
                 if (proof.expired) {
                   if (owner !== null) return null;
-                } else if (proof.generation !== generation || !owner || owner.graphInstanceId !== proof.owner ||
+                } else if (!owner || owner.graphInstanceId !== proof.owner ||
                     sessionRevision(owner) !== proof.revision || await graphGrantPending(kv, owner)) return null;
                 const rows = await retentionRows(id);
                 if (rows.length !== proof.rows.size || rows.some(row => proof.rows.get(row.id) !== version(row))) return null;

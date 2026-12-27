@@ -6,7 +6,7 @@ import { pinGraphState } from "../src/state/graph-generation.js";
 import { foregroundDeferred, withGraphYield } from "../src/providers/graph-yield.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createGraphIndexState } from "./helpers/graph-index-state.js";
-import { KV } from "../src/state/schema.js";
+import { KV, type SingleFrameScope } from "../src/state/schema.js";
 import { initializeGraphIndex } from "../src/state/graph-retrieval-index.js";
 import { registerGraphFunction } from "../src/functions/graph.js";
 import { registerEvictFunction } from "../src/functions/evict.js";
@@ -570,7 +570,7 @@ it.each(["input","reset","during preparation"])("holds invalidated graph-only re
   if(reason==="during preparation"){
     const list=f.kv.list.bind(f.kv);
     let resetOnce=true;
-    f.kv.list=async<T = unknown>(scope: string)=>{
+    f.kv.list=async<T = unknown>(scope: SingleFrameScope)=>{
       if(resetOnce && scope===KV.observations(f.id)){
         resetOnce=false;
         await reset();
@@ -745,7 +745,7 @@ it.each(["initial", "sessions", "final", "expired final"])("bounds the %s build 
         ++seen === (phase === "initial" ? 1 : phase.endsWith("final") ? 2 : 0)) return stall();
     return get<T>(scope,key);
   };
-  f.kv.list = async <T=unknown>(scope:string) => {
+  f.kv.list = async <T=unknown>(scope: SingleFrameScope) => {
     if (scope === KV.sessions && phase === "sessions") return stall();
     if (scope === KV.sessions && phase === "expired final") vi.setSystemTime(Date.now()+51);
     return list<T>(scope);
@@ -1182,7 +1182,7 @@ it.each(["offline", "partial", "reused", "reset"])("retries expired graph cleanu
     if (s===KV.sessions && k===f.id) expired=true;
     return result;
   };
-  f.kv.list=async<T=unknown>(key:string)=>{
+  f.kv.list=async<T=unknown>(key: SingleFrameScope)=>{
     if (expired && key===scope && reason!=="partial") throw Error("offline");
     return list<T>(key);
   };
@@ -1231,7 +1231,7 @@ it.each(["age", "cap", "mixed", "reused", "edit", "lost ack", "refused", "lost s
     let expired=false;
     let reads=0;
     const list=f.kv.list.bind(f.kv);
-    f.kv.list=async<T=unknown>(key:string)=>{
+    f.kv.list=async<T=unknown>(key: SingleFrameScope)=>{
       if(expired && key===scope){
         reads++;
         if((reason==="lost scan" && reads===1) || (reason==="lost check" && reads===2)) throw Error("offline");
@@ -1275,7 +1275,7 @@ it.each(["age","cap-other-first","cap-expired-first"])(
       lowImportanceObs:phase==="age"?2:0,capEvictions:phase==="age"?0:1});
     const list=f.kv.list.bind(f.kv);
     let reset=false;
-    f.kv.list=async<T=unknown>(key:string)=>{
+    f.kv.list=async<T=unknown>(key: SingleFrameScope)=>{
       if(!reset && key===(phase==="age"?scope:other) && !isKeyedLockHeld("graph:persist") && !await f.live()){
         reset=true;
         await worker.handlers.get("mem::graph-reset")!({});
@@ -1295,7 +1295,7 @@ it.each([true,false])("checks the paused age batch just once (dry %s)",async dry
   await f.kv.set(KV.config,"eviction",{lowImportanceMaxDays:-1,lowImportanceThreshold:4});
   const list=f.kv.list.bind(f.kv);
   let reads=0;
-  f.kv.list=async<T=unknown>(scope:string)=>{
+  f.kv.list=async<T=unknown>(scope: SingleFrameScope)=>{
     if(scope===KV.observations(f.id) && isKeyedLockHeld("graph:persist")) reads++;
     return list<T>(scope);
   };
@@ -1309,7 +1309,7 @@ it.each([true,false])("isolates a failed paused cap check (dry %s)",async dryRun
   await f.kv.set(KV.sessions,"ok",{id:"ok",project:"different"});
   await f.add("ok","x","y");
   const list=f.kv.list.bind(f.kv);
-  f.kv.list=async<T=unknown>(scope:string)=>{
+  f.kv.list=async<T=unknown>(scope: SingleFrameScope)=>{
     if(scope===KV.observations(f.id) && isKeyedLockHeld("graph:persist")) throw Error("paused read");
     return list<T>(scope);
   };
@@ -1343,7 +1343,7 @@ it.each([true,false].flatMap(pruned => [true,false].flatMap(dryRun =>
   await f.kv.set(other,"c",{...await f.kv.get<object>(other,"c"),importance});
   const list=f.kv.list.bind(f.kv);
   let reset=true;
-  f.kv.list=async<T = unknown>(scope:string)=>{
+  f.kv.list=async<T = unknown>(scope: SingleFrameScope)=>{
     if(reset && scope===other){
       reset=false;
       const scope=KV.observations(f.id);
@@ -1619,7 +1619,7 @@ it.each([true,false])("rechecks non-victim grants after reading cap contributors
   await f.kv.set(KV.config,"eviction",{maxObservationsPerProject:1});
   const list=f.kv.list.bind(f.kv);
   let added=false;
-  f.kv.list=async<T=unknown>(key:string)=>{
+  f.kv.list=async<T=unknown>(key: SingleFrameScope)=>{
     const rows=await list<T>(key);
     if(key===KV.observations("late")&&!added){
       added=true;

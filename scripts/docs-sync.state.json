@@ -20,19 +20,19 @@
       "12"
     ],
     "tests": [
-      "7700+"
+      "7900+"
     ],
     "functions": [
       "329"
     ],
     "sourceFiles": [
-      "310"
+      "311"
     ],
     "loc": [
       "77000"
     ],
     "kvScopes": [
-      "70"
+      "72"
     ],
     "defaultTools": [
       "48"

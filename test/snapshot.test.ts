@@ -299,6 +299,46 @@ describe("Snapshot Functions", () => {
     expect(Array.isArray(result.snapshots)).toBe(true);
   });
 
+  it.each([false,true])("can replace unrelated data and undo it without stranding an observation archive (visible rename %s)", async visible => {
+    const { registerRememberFunction } = await import("../src/functions/remember.js");
+    registerRememberFunction(sdk as never,kv as never);
+    const move = (fingerprint?:string) => sdk.trigger("mem::archive", {
+      entityType:"observation", project:"test", sessionId:"ses_1", id:"held",
+      action:fingerprint ? "restore" : "archive", requestId:fingerprint ? "show" : "hide", fingerprint,
+    }) as Promise<{success:boolean;fingerprint:string}>;
+    const bucket = KV.observations("ses_1");
+    if (visible) await kv.set(bucket,"rename",{id:"rename",sessionId:"ses_1",title:"session_updated",
+      timestamp:"2026-01-01",facts:[],files:[],concepts:[],narrative:"rename",
+      source:{hookType:"session_updated",originalBytes:48,truncated:false,payload:{title:"Revise the billing report"}}});
+    await kv.set(bucket,"held",{id:"held",sessionId:"ses_1",title:"hidden"});
+    const hidden = await move();
+    expect(hidden.success).toBe(true);
+    const state = () => vi.mocked(writeFileSync).mock.calls.filter(([path])=>String(path).endsWith("state.json")).at(-1)![1] as string;
+    expect(await sdk.trigger("mem::snapshot-create",{})).toMatchObject({success:true});
+    const target = JSON.parse(state());
+    if (!visible) {
+      target.sessions = [];
+      target.observations = {};
+      target.counts.sessions = 0;
+    }
+    target.memories = [];
+    target.counts.memories = 0;
+    const replace = async (data:string) => {
+      snapshotContent.mockReturnValueOnce(data).mockImplementationOnce(state);
+      const result = await sdk.trigger("mem::snapshot-restore",{commitHash:"abc1234",mode:"replace",force:true});
+      expect(result,JSON.stringify(result)).toMatchObject({success:true});
+    };
+    await replace(JSON.stringify(target));
+    expect(await kv.get(KV.memories,"mem_1")).toBeNull();
+    expect(await kv.get(bucket,"held")).toBeNull();
+    await replace(state());
+    expect(await kv.get(KV.sessions,"ses_1")).not.toHaveProperty("title");
+    expect(await kv.get(KV.memories,"mem_1")).toMatchObject({id:"mem_1"});
+    expect(await kv.get(bucket,"held")).toBeNull();
+    expect(await move(hidden.fingerprint)).toMatchObject({success:true});
+    expect(await kv.get(bucket,"held")).toMatchObject({title:"hidden"});
+  });
+
   it("snapshot-restore requires commitHash", async () => {
     const result = (await sdk.trigger("mem::snapshot-restore", {})) as {
       success: boolean;
@@ -307,6 +347,40 @@ describe("Snapshot Functions", () => {
 
     expect(result.success).toBe(false);
     expect(result.error).toContain("commitHash");
+  });
+
+  it.each(["merge","replace"])("blocks an excluded snapshot before %s writes", async mode => {
+    const { registerRememberFunction } = await import("../src/functions/remember.js");
+    registerRememberFunction(sdk as never,kv as never);
+    vi.stubEnv("AGENTMEMORY_REPLAY_GUARD","true");
+    try {
+      const session={id:"s",project:"p"};
+      await kv.set(KV.sessions,"s",session);
+      expect(await sdk.trigger("mem::forget",{sessionId:"s"})).toMatchObject({success:true,deleted:1});
+      expect(await kv.get(KV.lifecycle,"active")).toBe(true);
+      snapshotContent.mockReturnValueOnce(JSON.stringify({version:"0.9.40",sessions:[session],
+        observations:{},memories:[{id:"companion"}]}));
+      const set=vi.spyOn(kv,"set");
+      expect(await sdk.trigger("mem::snapshot-restore",{commitHash:"abc1234",mode,force:true}))
+        .toMatchObject({success:false,error:"replay_blocked"});
+      expect(set).not.toHaveBeenCalled();
+      expect(await kv.get(KV.sessions,"s")).toBeNull();
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it.each(["archive","forget"])("R1-A blocks unscoped %s on restore", async action=>{
+    const {registerRememberFunction}=await import("../src/functions/remember.js");
+    registerRememberFunction(sdk as never,kv as never);
+    vi.stubEnv("AGENTMEMORY_REPLAY_GUARD","true");
+    try {
+      const row={id:"m",content:"original",isLatest:true};
+      await kv.set(KV.memories,"m",row);
+      const result=action==="archive"?await sdk.trigger("mem::archive",{entityType:"memory",action,project:"global",id:"m",requestId:"hide"}):await sdk.trigger("mem::forget",{project:"global",memoryId:"m"});
+      expect(result).toMatchObject({success:true});
+      snapshotContent.mockReturnValueOnce(JSON.stringify({version:"0.9.40",sessions:[],observations:{},memories:[row]}));
+      expect(await sdk.trigger("mem::snapshot-restore",{commitHash:"abc1234",mode:"merge"})).toMatchObject({success:false,error:"replay_blocked"});
+      expect(await kv.get(KV.memories,"m")).toBeNull();
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it("snapshot-restore loads state from commit", async () => {

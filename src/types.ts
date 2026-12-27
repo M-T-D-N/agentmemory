@@ -178,7 +178,13 @@ export interface Memory {
   recurrence?: number;
   parentId?: string;
   supersedes?: string[];
+  /** Stable link namespace when a previously unscoped row is assigned a project. */
+  linkScope?: string;
+  /** Explicit owner of an ancestor adopted across an otherwise compatible scope. */
+  supersededProjects?: Record<string, string>;
   relatedIds?: string[];
+  /** A cached link may outlive its original endpoint or be inherited on evolve. */
+  relatedProjects?: Record<string, string>;
   sourceObservationIds?: string[];
   consolidationKeys?: Record<string, string>;
   isLatest: boolean;
@@ -362,6 +368,8 @@ export interface MemoryRelation {
   type: "supersedes" | "extends" | "derives" | "contradicts" | "related";
   sourceId: string;
   targetId: string;
+  sourceProject?: string;
+  targetProject?: string;
   createdAt: string;
   confidence?: number;
 }
@@ -804,6 +812,9 @@ export interface AuditEntry {
     | "compress"
     | "remember"
     | "forget"
+    | "archive"
+    | "restore"
+    | "repair"
     | "evolve"
     | "consolidate"
     | "share"
@@ -1218,3 +1229,23 @@ export interface StateScope {
 }
 
 export type StateScopeKey = keyof StateScope;
+
+export interface ArchiveManifest {
+  project: string;
+  generation: string | null;
+  fingerprint: string;
+  op: string;
+  input: string;
+  phase: "moving" | "hidden" | "restoring";
+  rows: Array<{
+    scope: string; id: string; hash: string; mask?: unknown;
+    /** A null identity records a missing endpoint in a partial import. */
+    endpoints?: Array<{ id: string; project: string; identity: string | null }>;
+    /** Existing relationships that legitimately shared the active index key. */
+    parallelEdges?: string[];
+    /** Later members of the same directed key, including its canonical owner. */
+    edgeFollowers?: string[];
+    parallelNodes?: string[];
+    nodeFollowers?: string[];
+  }>;
+}

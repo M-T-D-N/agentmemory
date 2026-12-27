@@ -259,6 +259,30 @@ describe("rebuildKeywordIndex", () => {
     expect(getSearchIndex().has("mem_b")).toBe(true);
   });
 
+  it.each(["one","both","successor","intermediate"])("rechecks version identity during a queued repair (%s)", async changed => {
+    const kv = mockKV();
+    const base = { project:"q", type:"fact", title:"Deploy", content:"Smoke suite", concepts:[], files:[],
+      sessionIds:[], strength:5, version:1, createdAt:"2026-09-01T00:00:00Z", updatedAt:"2026-09-01T00:00:00Z", isLatest:true };
+    await kv.set("mem:memories","mem_prev",{...base,id:"mem_prev"});
+    const transitive = changed === "intermediate";
+    if (transitive) await kv.set("mem:memories","mem_mid",{...base,id:"mem_mid",supersedes:["mem_prev"],isLatest:false});
+    await kv.set("mem:memories","mem_next",{...base,id:"mem_next",supersedes:[transitive?"mem_mid":"mem_prev"],version:2});
+    let release!: () => void;
+    const held = withKeyedLock("mem:remember", () => new Promise<void>(resolve => { release = resolve; }));
+    try {
+      await rebuildKeywordIndex(kv as never);
+      expect(getSearchIndex().has("mem_prev")).toBe(false);
+      if (changed==="one" || changed==="both") await kv.set("mem:memories","mem_prev",{...base,id:"mem_prev",project:"p"});
+      if (changed==="both") await kv.set("mem:memories","mem_next",{...base,id:"mem_next",project:"p",supersedes:["mem_prev"]});
+      if (changed==="successor") await kv.set("mem:memories","mem_next",{...base,id:"mem_next"});
+      if (transitive) await kv.delete("mem:memories","mem_mid");
+    } finally { release(); }
+    await held;
+    await vi.waitFor(() => expect(getSearchIndex().has("mem_prev")).toBe(true));
+    const project = changed==="successor" || transitive ? "q" : "p";
+    expect(await kv.get<Memory>("mem:memories","mem_prev")).toMatchObject({project,isLatest:true});
+  });
+
   it("indexes the older version again when its successor is gone before the repair runs", async () => {
     const kv = mockKV();
     const base = { type: "fact", concepts: [], files: [], sessionIds: [], strength: 5, version: 1, createdAt: "2026-09-01T00:00:00.000Z", updatedAt: "2026-09-01T00:00:00.000Z", isLatest: true };

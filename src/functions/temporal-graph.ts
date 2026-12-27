@@ -1,7 +1,7 @@
 import { createGraphIndexReader, graphEdgeLookupKey, normalizeGraphIndexText } from "../state/graph-retrieval-index.js";
 import { persistGraphRecords } from "../state/graph-ingestion.js";
 import { readIndexedEntity } from "./graph-index-temporal.js";
-import { pinGraphState } from "../state/graph-generation.js";
+import { assertGraphWritable, pinGraphState } from "../state/graph-generation.js";
 import type { IIIClient } from "iii-sdk";
 import type {
   GraphNode,
@@ -196,6 +196,7 @@ export function registerTemporalGraphFunctions(
         const { nodes, edges } = parseTemporalGraphXml(response, obsIds);
 
         await withKeyedLock("graph:persist", async () => {
+          await assertGraphWritable(kv);
           const idRemap = new Map<string, string>();
           for (const node of nodes) {
             const reader = await createGraphIndexReader(kv);

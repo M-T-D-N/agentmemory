@@ -3,6 +3,7 @@ import { join, resolve, sep } from "node:path";
 import { existsSync } from "node:fs";
 import { mkdir, writeFile, unlink, utimes, stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
+import { withKeyedLock } from "../state/keyed-mutex.js";
 
 export const IMAGES_DIR = join(homedir(), ".agentmemory", "images");
 
@@ -22,7 +23,10 @@ function contentHash(data: string): string {
   return createHash("sha256").update(data).digest("hex");
 }
 
-export async function saveImageToDisk(base64Data: string): Promise<{ filePath: string; bytesWritten: number }> {
+export async function saveImageToDisk(
+  base64Data: string,
+  claim?: (filePath: string) => Promise<void>,
+): Promise<{ filePath: string; bytesWritten: number }> {
   if (!base64Data) return { filePath: "", bytesWritten: 0 };
 
   if (!existsSync(IMAGES_DIR)) {
@@ -48,32 +52,30 @@ export async function saveImageToDisk(base64Data: string): Promise<{ filePath: s
   const hash = contentHash(cleanBase64);
   const filePath = join(IMAGES_DIR, `${hash}.${ext}`);
 
-  if (existsSync(filePath)) {
-    return { filePath, bytesWritten: 0 };
-  }
-
-  const buffer = Buffer.from(cleanBase64, "base64");
-  await writeFile(filePath, buffer);
-
-  const s = await stat(filePath);
-
-  return { filePath, bytesWritten: s.size };
+  // A pending last-owner release must never run between save and claim.
+  return withKeyedLock(`imgRef:${filePath}`, async () => {
+    let bytesWritten = 0;
+    if (!existsSync(filePath)) {
+      const buffer = Buffer.from(cleanBase64, "base64");
+      await writeFile(filePath, buffer);
+      bytesWritten = buffer.length;
+    }
+    await claim?.(filePath);
+    return { filePath, bytesWritten };
+  });
 }
 
 export async function deleteImage(filePath: string | undefined): Promise<{ deletedBytes: number }> {
   if (!filePath) return { deletedBytes: 0 };
   if (!isManagedImagePath(filePath)) return { deletedBytes: 0 };
   try {
-    if (existsSync(filePath)) {
-      const s = await stat(filePath);
-      const size = s.size;
-      await unlink(filePath);
-      return { deletedBytes: size };
-    }
+    const { size } = await stat(filePath);
+    await unlink(filePath);
+    return { deletedBytes: size };
   } catch (err) {
-    console.error("[agentmemory] Failed to delete image context:", err);
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    return { deletedBytes: 0 };
   }
-  return { deletedBytes: 0 };
 }
 
 /** Touch an image file to update its mtime (marking it as recently used for LRU eviction) */

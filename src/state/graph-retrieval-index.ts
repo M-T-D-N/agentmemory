@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { GraphEdge, GraphNode, GraphSnapshot, GraphRetrievalIndexControl, GraphRetrievalIndexRecord } from "../types.js";
 import type { StateKV } from "./kv.js";
-import { getGraphGeneration, pinGraphState, pinGraphStateGeneration } from "./graph-generation.js";
+import { assertGraphWritable, getGraphGeneration, pinGraphState, pinGraphStateGeneration } from "./graph-generation.js";
 import { ensureGraphConsistency, noteGraphSnapshotWrite, withoutGraphRecovery } from "./graph-consistency.js";
 import { isKeyedLockHeld, withKeyedLock } from "./keyed-mutex.js";
 import { KV } from "./schema.js";
@@ -380,6 +380,7 @@ export async function reconcileGraphIndexRecord(state: StateKV, kind: GraphIndex
 export async function mutateIndexedGraphRecord(state: StateKV, kind: GraphIndexRecordKind, id: string, transform: (row: GraphNode | GraphEdge | null) => GraphNode | GraphEdge | null | undefined): Promise<boolean> {
   const kv = await pinGraphState(state);
   return graphLock(() => lock(kv, async () => {
+    await assertGraphWritable(kv);
     const control = await getGraphIndexStatus(kv);
     if (!control || control.status !== "ready" || control.pending || control.batchPending) throw new GraphIndexError("Graph index is unavailable; retry the graph mutation after recovery");
     const scope = kind === "node" ? KV.graphNodes : kind === "edge" ? KV.graphEdges : KV.graphEdgeHistory;

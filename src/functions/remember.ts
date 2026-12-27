@@ -1,12 +1,14 @@
 import { TriggerAction, type IIIClient } from "iii-sdk";
 import { cancelForgottenCaptures, clearDeletedTurnPages, drainDeletedTurnPages, markCaptureEventDeleted } from "../capture/event-record.js";
+import { guardedForget, type ForgetInput } from "./guarded-forget.js";
+import { registerArchive } from "./archive.js";
 import type { Memory, Session } from "../types.js";
 import { KV, generateId, jaccardSimilarity } from "../state/schema.js";
 import { StateKV, collectAll } from "../state/kv.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { removeSessionFromProjectIndex } from "../state/session-index.js";
 import { unindexObservationSession } from "../state/obs-index.js";
-import { memoryToObservation, observationEmbedText, sharesMemoryScope, writeSuccessor } from "../state/memory-utils.js";
+import { bindMemoryLinks, memoryToObservation, observationEmbedText, predecessorProjects, sharesMemoryScope, writeSuccessor } from "../state/memory-utils.js";
 import { deleteAccessLog } from "./access-tracker.js";
 import { deleteFacetsForTargets } from "./facets.js";
 import { recordAudit } from "./audit.js";
@@ -136,7 +138,7 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
           if (similarity > 0.7) {
             supersededId = existing.id;
             supersededVersion = existing.version ?? 1;
-            supersededMemory = existing;
+            supersededMemory = await bindMemoryLinks(kv, existing);
             break;
           }
           if (
@@ -162,6 +164,7 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
           ...(supersededMemory ? { recurrence: (supersededMemory.recurrence ?? 1) + 1 } : {}),
           parentId: supersededId,
           supersedes: supersededId ? [supersededId] : [],
+          ...(supersededMemory && predecessorProjects(supersededMemory, false)),
           sourceObservationIds: (data.sourceObservationIds || []).filter(
             (id): id is string => typeof id === "string" && id.length > 0,
           ),
@@ -255,7 +258,10 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
     },
   );
 
-  sdk.registerFunction("mem::forget",
+  registerArchive(sdk,kv);
+  sdk.registerFunction("mem::forget-plan", (input:ForgetInput) =>
+    guardedForget(sdk,kv,{...input,dryRun:true}, async () => { throw Error("preview only"); }));
+  sdk.registerFunction("mem::forget", (input:ForgetInput) => guardedForget(sdk,kv,input,
     async (data: {
       sessionId?: string;
       observationIds?: string[];
@@ -481,6 +487,6 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
         cleanupFailed: cleanupFailures.length,
         cleanupFailures: cleanupFailures.length > 0 ? cleanupFailures : undefined,
       };
-    },
+    }),
   );
 }

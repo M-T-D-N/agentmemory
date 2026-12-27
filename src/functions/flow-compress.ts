@@ -2,7 +2,7 @@ import type { IIIClient } from "iii-sdk";
 import { collectAll, type StateKV } from "../state/kv.js";
 import { KV, generateId } from "../state/schema.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
-import { sharesMemoryScope, supersededAt } from "../state/memory-utils.js";
+import { bindMemoryLinks, predecessorProjects, sharesMemoryScope, supersededAt } from "../state/memory-utils.js";
 import type { Action, ActionEdge, Memory, RoutineRun, MemoryProvider } from "../types.js";
 import { getAgentId } from "../config.js";
 import { logger } from "../logger.js";
@@ -133,7 +133,7 @@ export function registerFlowCompressFunction(
           const ts = new Date().toISOString();
           const scope = { project, agentId };
           const memories = await collectAll<FlowMemory>(kv, KV.memories);
-          const previous = memories.find((m) =>
+          const match = memories.find((m) =>
             m.isLatest !== false &&
             m.metadata?.flowCompressed === true &&
             Array.isArray(m.metadata.actionIds) &&
@@ -141,6 +141,7 @@ export function registerFlowCompressFunction(
             sharesMemoryScope(m, scope) &&
             (m.project || undefined) === project,
           );
+          const previous = match && await bindMemoryLinks(kv, match);
           const memory: FlowMemory = {
             id: generateId("mem"),
             createdAt: ts,
@@ -154,7 +155,8 @@ export function registerFlowCompressFunction(
             strength: 1.0,
             version: previous ? (previous.version ?? 1) + 1 : 1,
             isLatest: true,
-            ...(previous && { parentId: previous.id, supersedes: [previous.id, ...(previous.supersedes ?? [])] }),
+            ...(previous && { parentId: previous.id, supersedes: [previous.id, ...(previous.supersedes ?? [])],
+              ...predecessorProjects(previous) }),
             ...(agentId && { agentId }),
             ...(project && { project }),
             metadata: {

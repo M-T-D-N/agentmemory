@@ -6,6 +6,8 @@ import { StateKV, collectAll } from "../state/kv.js";
 import { addSessionToProjectIndex } from "../state/session-index.js";
 import { indexObservationSession } from "../state/obs-index.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
+import { accessHold } from "./access-tracker.js";
+import { linkScope } from "../state/memory-utils.js";
 import type {
   Memory,
   Session,
@@ -74,8 +76,17 @@ export async function inferMemoryProjects(
     }
 
     if (!dryRun) {
-      memory.project = topProject;
-      await kv.set(KV.memories, memory.id, memory);
+      const assigned = await withKeyedLock("mem:remember", async () => {
+        const live = await kv.get<Memory>(KV.memories, memory.id);
+        if (!live || live.project || live.createdAt !== memory.createdAt ||
+            JSON.stringify(live.sessionIds) !== JSON.stringify(sessionIds) ||
+            await accessHold(kv, memory.id)) return false;
+        // Publish the original namespace and the inferred project together.
+        // References in archives must stay valid without rewriting their hashes.
+        await kv.set(KV.memories, memory.id, { ...live, linkScope: linkScope(live), project: topProject });
+        return true;
+      });
+      if (!assigned) { skipped++; continue; }
     }
     updated++;
   }

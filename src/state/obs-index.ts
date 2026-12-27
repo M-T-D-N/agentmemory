@@ -3,7 +3,7 @@ import { StateKV } from "./kv.js";
 
 const OBS_INDEX_SHARDS = 64;
 
-function shardFor(obsId: string): number {
+export function shardFor(obsId: string): number {
   let hash = 5381;
   for (let i = 0; i < obsId.length; i++) {
     hash = ((hash << 5) + hash + obsId.charCodeAt(i)) | 0;

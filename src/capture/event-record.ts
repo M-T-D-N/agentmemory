@@ -3,6 +3,11 @@ import { logger } from "../logger.js";
 import { KV } from "../state/schema.js";
 import type { StateKV } from "../state/kv.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
+import { createHash } from "node:crypto";
+
+// Cleanup knows only these IDs when an archive has hidden the session header.
+export const turnVault = (sid: string, id: string) =>
+  createHash("sha256").update(JSON.stringify(["", "retained-turn", sid, id])).digest("hex");
 
 // Scope a historical write to its event inside the in-process exclusion guard.
 // No serialized API flag can recreate the authorization after an interruption.
@@ -85,6 +90,10 @@ export async function clearDeletedTurnPages(
   if (!manifest && !id.startsWith("obs_turn_")) return;
   const key = `${sessionId}:${id}`;
   try {
+    if (await kv.get(KV.archiveRows, turnVault(sessionId, id))) {
+      await deferTurnPageCleanup(kv, sessionId, id);
+      return;
+    }
     await clearTurnPages(kv, sessionId, id);
     await kv.delete(KV.turnPageCleanup, key).catch(() => {});
   } catch (error) {
@@ -104,6 +113,7 @@ export async function drainDeletedTurnPages(kv: StateKV, sessionId?: string) {
       // An import may have restored this observation since the cleanup failed.
       const live = await kv.get<{ turnText?: { gen?: string } }>(KV.observations(session), obsId);
       if (!live?.turnText) {
+        if (await kv.get(KV.archiveRows, turnVault(session, obsId))) return;
         await clearTurnPages(kv, session, obsId);
       } else if (live.turnText.gen !== undefined) {
         const gen = live.turnText.gen;

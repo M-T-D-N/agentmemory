@@ -14,6 +14,7 @@ import { deleteMemoryUnderLock } from "../state/memory-utils.js";
 import { removeSessionFromProjectIndex } from "../state/session-index.js";
 import { unindexObservationSession } from "../state/obs-index.js";
 import { isConsolidationEnabled } from "../config.js";
+import { sessionVault } from "./lifecycle.js";
 import { recordAudit } from "./audit.js";
 import { deleteAccessLog } from "./access-tracker.js";
 import { deleteFacetsForTargets } from "./facets.js";
@@ -166,6 +167,9 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
         const age = now - new Date(session.startedAt).getTime();
         const staleDays = cfg.staleSessionDays * MS_PER_DAY;
         if (age > staleDays && !summaryIds.has(session.id)) {
+          // An empty live bucket can still have archived observations whose
+          // restore checks the identity of this exact session.
+          if (await kv.get(KV.archiveRows, sessionVault(session.project, session.id))) continue;
           if (dryRun) {
             stats.staleSessions++;
           } else {
@@ -203,6 +207,7 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
               const removed = await withKeyedLock(`obs:${session.id}`, async () => {
                 const current = await kv.get<Session>(KV.sessions, session.id);
                 if (!current || sessionRevision(current) !== revision) return false;
+                if (await kv.get(KV.archiveRows, sessionVault(current.project, session.id))) return false;
                 const currentObservations = await kv.list(KV.observations(session.id));
                 if (JSON.stringify(currentObservations) !== observationsRevision) return false;
                 await kv.delete(KV.summaryRepairs, session.id);

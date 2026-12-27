@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import type { StateKV } from "./kv.js";
+import type { ArchiveManifest } from "../types.js";
 import { KV } from "./schema.js";
 import { afterKeyedLock } from "./keyed-mutex.js";
 import { initializeGraphIndex } from "./graph-retrieval-index.js";
@@ -118,8 +119,34 @@ function graphView(kv: StateKV, id: string | null): StateKV {
   return view;
 }
 
+// Writers and lifecycle transitions hold graph:persist. Check just the in-flight
+// owner on hot paths, even after a restart. The pointer is published first, so
+// a lost write before the manifest (or after completion) cannot strand writers.
+export const GRAPH_TRANSITION = "graph:transition";
+
+export async function assertGraphWritable(kv: StateKV, resuming?: string): Promise<void> {
+  const owner = await kv.get<string>(KV.lifecycle, GRAPH_TRANSITION);
+  if (!owner || owner === resuming) return;
+  const manifest = await kv.get<ArchiveManifest>(KV.lifecycle, owner);
+  if (manifest?.phase === "moving" || manifest?.phase === "restoring") throw Error("archive_in_progress");
+}
+
+// Only in-flight graph transitions require their original live generation.
+// Read manifests individually so large archives never share a transport frame.
+export async function graphArchivePending(kv: StateKV): Promise<boolean> {
+  if (!await kv.get(KV.lifecycle, "active")) return false;
+  for (const key of await kv.listKeys(KV.lifecycle)) {
+    if (!/^[a-f0-9]{64}$/.test(key)) continue;
+    const manifest = await kv.get<ArchiveManifest>(KV.lifecycle, key);
+    if (manifest?.phase !== "moving" && manifest?.phase !== "restoring") continue;
+    if (manifest.rows.some(row => row.scope === KV.graphNodes || row.scope === KV.graphEdges || row.scope === KV.graphEdgeHistory)) return true;
+  }
+  return false;
+}
+
 /** Initialize first, publish last; failures cannot expose a half-reset graph. */
 export async function resetGraphGeneration(kv: StateKV, snapshot: unknown): Promise<void> {
+  if (await graphArchivePending(kv)) throw Error("archive_in_progress");
   const id = randomUUID();
   await kv.set(physicalScope(KV.graphSnapshot, id), "current", snapshot);
   await initializeGraphIndex(graphView(kv, id), { status: "ready" });
@@ -129,6 +156,7 @@ export async function resetGraphGeneration(kv: StateKV, snapshot: unknown): Prom
 export async function replaceGraphGeneration<T>(kv: StateKV, initialize: (fresh: StateKV) => Promise<T>): Promise<T> {
   const pinnedState = await pinGraphState(kv);
   const { target, id: previous } = views.get(pinnedState)!;
+  if (await graphArchivePending(target)) throw Error("archive_in_progress");
   const id = randomUUID();
   const fresh = graphView(target, id);
   await initializeGraphIndex(fresh, { status: "ready" });

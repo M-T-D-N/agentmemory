@@ -123,7 +123,7 @@ describe("Worker Compose project", () => {
   });
 
   it.each([false, true])("passes shell turn flags to the worker (env file: %s)", override => {
-    const flags = { AGENTMEMORY_CODEX_TURNS: "true", AGENTMEMORY_RETAIN_TURN_TEXT: "true" };
+    const flags = { AGENTMEMORY_CODEX_TURNS: "true", AGENTMEMORY_RETAIN_TURN_TEXT: "true", AGENTMEMORY_REPLAY_GUARD: "true" };
     const envFile = join(root, "turn.env");
     if (override) {
       mkdirSync(root, { recursive: true });
@@ -257,6 +257,7 @@ describe("Worker Compose project", () => {
       AGENTMEMORY_CAPTURE_INBOX_MAX_BYTES: "43210",
       AGENTMEMORY_CODEX_TURNS: "true",
       AGENTMEMORY_RETAIN_TURN_TEXT: "true",
+      AGENTMEMORY_REPLAY_GUARD: "true",
       AGENTMEMORY_EXPORT_ROOT: "/tmp/exports",
       AGENTMEMORY_IMPORT_ROOT: "/tmp/imports",
       AGENTMEMORY_TOOLS: "core",

@@ -95,6 +95,15 @@ function codexHost(host) {
 	].some((key) => key in host);
 }
 /** Bind only host-attested user prompts and final answers. Replays need no clock or text match. */
+function codexTurnEventId(project, sessionId, turn) {
+	return "evc_" + digest([JSON.stringify([
+		project,
+		sessionId,
+		turn.turnId,
+		turn.role,
+		turn.event
+	])]);
+}
 function codexEvent(project, sessionId, event, host) {
 	const turnId = hostScalar(host, ["turn_id", "turnId"]);
 	if (!turnId || !project || !sessionId || sessionId === "unknown" || internalCodexHost(host) || host.cancelled || host.canceled || host.aborted || host.interrupted || host.status && ![
@@ -107,13 +116,11 @@ function codexEvent(project, sessionId, event, host) {
 	if (typeof content !== "string" || !content.trim()) return;
 	const role = event === "stop" ? "assistant" : "user";
 	return {
-		eventId: "evc_" + digest([JSON.stringify([
-			project,
-			sessionId,
+		eventId: codexTurnEventId(project, sessionId, {
 			turnId,
 			role,
 			event
-		])]),
+		}),
 		turn: {
 			turnId,
 			role,

@@ -1,4 +1,5 @@
-import { pinGraphState } from "../state/graph-generation.js";
+import { graphArchivePending, pinGraphState } from "../state/graph-generation.js";
+import { allowsArchive, lifecycle, sessionVault } from "./lifecycle.js";
 import { persistGraphRecords, validateGraphRecords } from "../state/graph-ingestion.js";
 import { loadAgentScope, MAX_IMPORT_OBS_PER_SESSION } from "../config.js";
 import type { IIIClient } from "iii-sdk";
@@ -403,7 +404,7 @@ export function createImporter(
       strategy?: "merge" | "replace" | "skip";
       expectedEmbeddingProvider?: string;
       fileImport?: boolean;
-    }) => {
+    }) => lifecycle(async () => {
       if (data?.expectedEmbeddingProvider !== undefined && data.expectedEmbeddingProvider !== describeEmbeddingProvider()) {
         return { success: false, error: "embedding_provider_changed" };
       }
@@ -560,6 +561,12 @@ export function createImporter(
       if (snapshot?.checkOnly && strategy === "merge" && await conflictsWithRetained(kv, importData.observations)) {
         return { success: false, error: RETAINED_CONFLICT };
       }
+      if ((strategy === "replace" || importData.graphNodes?.length || importData.graphEdges?.length) &&
+          await graphArchivePending(kv)) return { success: false, error: "archive_in_progress" };
+      const skipHeaders = strategy === "skip" ? new Set<string>() : undefined;
+      if ((!skipHeaders || snapshot?.checkOnly) && !await allowsArchive(kv, importData, skipHeaders, !!snapshot && strategy === "replace")) {
+        return {success:false,error:"replay_blocked"};
+      }
       if (snapshot?.checkOnly) {
         for (const rows of Object.values(importData.observations)) {
           const planned = budgetImportedObservationSources(withOrigin(rows), [], strategy);
@@ -642,6 +649,11 @@ export function createImporter(
       // A memory that is forgotten between the read and the delete would give up its image twice.
       const storeKeys = strategy === "replace" ? ["mem:remember", ...sessionKeys] : sessionKeys;
       const writeSessions = () => withKeyedLocks(storeKeys, async () => {
+        // Eviction can remove the remaining header while we wait for obs:*.
+        // Decide which reservations are no-ops only after taking those locks.
+        if (skipHeaders && !await allowsArchive(kv, importData, skipHeaders)) {
+          return {success:false as const,error:"replay_blocked"};
+        }
         if (strategy === "merge" && await conflictsWithRetained(kv, importData.observations)) {
           return { success: false as const, error: RETAINED_CONFLICT };
         }
@@ -655,8 +667,20 @@ export function createImporter(
           stats.sourceOmitted += planned.sourceOmitted;
         }
 
+        const held = new Set<string>();
         if (strategy === "replace") {
           const existing = replaceSessions;
+          // The archive owns its masked session header even when the
+          // replacement has no rows for that session. Keep its identity
+          // available for restore, including if replacement is interrupted.
+          if (await kv.get(KV.lifecycle,"active")) {
+            await runChunked(existing, async s => {
+              if (await kv.get(KV.archiveRows,sessionVault(s.project,s.id))) held.add(s.id);
+            });
+            if (held.size && !await allowsArchive(kv,importData,undefined,!!snapshot)) {
+              return {success:false as const,error:"replay_blocked"};
+            }
+          }
           const obsBySession: Array<{ session: Session; obs: CompressedObservation[] }> = [];
           for (let i = 0; i < existing.length; i += IMPORT_CHUNK_SIZE) {
             const chunk = existing.slice(i, i + IMPORT_CHUNK_SIZE);
@@ -717,6 +741,10 @@ export function createImporter(
           await runChunked(existing, async (session) => {
             await kv.delete(KV.summaryRepairs, session.id);
             await kv.delete(KV.graphCoverage, session.id);
+            if (held.has(session.id)) {
+              await kv.update(KV.sessions,session.id,[{type:"set",path:"observationCount",value:0}]);
+              return;
+            }
             await kv.delete(KV.sessions, session.id);
             await removeSessionFromProjectIndex(kv, session.project, session.id).catch(() => {});
           });
@@ -777,14 +805,15 @@ export function createImporter(
 
         await runChunked(importData.sessions, async (session) => {
           if (strategy === "skip") {
-            const existing = await kv.get<Session>(KV.sessions, session.id).catch(() => null);
-            if (existing) {
+            if (skipHeaders?.has(session.id) || await kv.get<Session>(KV.sessions, session.id)) {
               stats.skipped++;
               return;
             }
           }
           await kv.set(KV.sessions, session.id, session);
-          writtenSessions.push(session.id);
+          // Naming a masked header from a visible row would change the
+          // archive's reserved identity and invalidate the undo snapshot.
+          if (!held.has(session.id)) writtenSessions.push(session.id);
           stats.sessions++;
           await addSessionToProjectIndex(kv, session.project, {
             id: session.id,
@@ -1017,6 +1046,6 @@ export function createImporter(
       // A restore still has stores to write, so a failed audit entry must not end it here.
       await (snapshot ? safeAudit : recordAudit)(kv, "import", "mem::import", [], { strategy, stats });
       return { success: true, strategy, ...stats };
-    }
+    })
   );
 }

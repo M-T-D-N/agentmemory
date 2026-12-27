@@ -5,17 +5,21 @@ import { StateKV } from "../state/kv.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { isManagedImagePath } from "../utils/image-store.js";
 import { recordAudit } from "./audit.js";
-import { getImageRefCount, imageOwners, imageRefsOf, withImageOwner, type ImageOwner, type StoredEmbedding } from "./image-refs.js";
+import { getImageRefCount, hasImageHolds, imageOwners, imageRefsOf, imageRemovalReporter, visibleEmbedding, withImageOwner, type ImageOwner, type StoredEmbedding } from "./image-refs.js";
 import { logger } from "../logger.js";
 
 // A capture can be forgotten while the model runs, and must not come back into the search.
 // A session alone stands for all its captures of the image, because forgetting goes by observation.
 async function storedCaptures(kv: StateKV, imageRef: string, { sessionId, observationId }: ImageOwner): Promise<ImageOwner[]> {
-  if (!sessionId) return [{ observationId }];
+  if (!sessionId) return await hasImageHolds(kv, imageRef) ? [] : [{ observationId }];
   const scope = KV.observations(sessionId);
-  if (observationId) return await kv.get(scope, observationId) ? [{ sessionId, observationId }] : [];
+  if (observationId) {
+    const row = await kv.get<CompressedObservation>(scope, observationId);
+    return imageRefsOf(row).has(imageRef) ? [{ sessionId, observationId }] : [];
+  }
   const captures = (await kv.list<CompressedObservation>(scope)).filter((row) => imageRefsOf(row).has(imageRef));
-  return captures.length ? captures.map(({ id }) => ({ sessionId, observationId: id })) : [{ sessionId }];
+  if (captures.length) return captures.map(({ id }) => ({ sessionId, observationId: id }));
+  return await hasImageHolds(kv, imageRef) ? [] : [{ sessionId }];
 }
 
 export function registerVisionSearchFunctions(
@@ -47,15 +51,17 @@ export function registerVisionSearchFunctions(
         const vec = await imageProvider.embedImage(data.imageRef);
         const stored = await withKeyedLock(`imgRef:${data.imageRef}`, async () => {
           // The last capture can have been forgotten while the model ran.
-          if (await getImageRefCount(kv, data.imageRef) < 1) return null;
+          if (await getImageRefCount(kv, data.imageRef, imageRemovalReporter(sdk)) < 1) return null;
           const previous = await kv.get<StoredEmbedding>(KV.imageEmbeddings, data.imageRef);
           const captures = await storedCaptures(kv, data.imageRef, data);
+          const standalone = previous?.standalone || (!data.sessionId && !data.observationId && captures.length > 0);
           return kv.set<StoredEmbedding>(KV.imageEmbeddings, data.imageRef, {
             imageRef: data.imageRef,
             vector: Array.from(vec),
             modelName: imageProvider.name,
             dimensions: imageProvider.dimensions,
             updatedAt: new Date().toISOString(),
+            ...(standalone && { standalone: true }),
             owners: captures.reduce(withImageOwner, previous ? imageOwners(previous) : []),
           });
         });
@@ -124,17 +130,19 @@ export function registerVisionSearchFunctions(
       if (!queryVec) return { success: false, error: "failed to build query vector" };
 
       const stored = await kv.list<StoredEmbedding>(KV.imageEmbeddings);
-      const scored = stored.flatMap((s) => {
+      const scored = [];
+      for (const row of stored) {
+        const s = await visibleEmbedding(kv, row.imageRef, row);
         const owner = imageOwners(s).filter(({ sessionId }) => !data?.sessionId || sessionId === data.sessionId).at(-1);
-        if (data?.sessionId && !owner) return [];
-        return [{
+        if (!owner && (!s.standalone || data?.sessionId)) continue;
+        scored.push({
           imageRef: s.imageRef,
           score: cosine(queryVec!, s.vector),
           sessionId: owner?.sessionId,
           observationId: owner?.observationId,
           updatedAt: s.updatedAt,
-        }];
-      });
+        });
+      }
       scored.sort((a, b) => b.score - a.score);
       return { success: true, results: scored.slice(0, topK), total: scored.length };
     },

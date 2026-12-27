@@ -11,11 +11,12 @@ import { getSearchResultLayer, isSearchLayer, matchesSearchLayer, type SearchLay
 import { SearchIndex, type SearchIndexRevision } from '../state/search-index.js'
 import { VectorIndex } from '../state/vector-index.js'
 import type { EmbeddingProvider } from '../types.js'
-import { memoryToObservation, observationEmbedText, supersededAt, supersededButLatest } from '../state/memory-utils.js'
+import { interruptedVersionPaths, memoryToObservation, observationEmbedText, sameMemoryOwner, supersededAt, unscopedDigest } from '../state/memory-utils.js'
 import { LINK_WINDOW, memoryQuestion, rankLinkedMemories } from "./linked-memories.js";
 import { buildRecallResponse, MAX_RECALL_LIMIT, type RecallFormat } from "./recall-response.js";
 import { buildEvidenceResponse, EVIDENCE_BUDGET_ERROR, invalidEvidenceBudget } from "./recall-evidence.js";
-import { recordAccessBatch } from './access-tracker.js'
+import { accessHold, recordAccessBatch } from './access-tracker.js'
+import { heldLinkTags, livePredecessor } from './lifecycle.js'
 import { logger } from "../logger.js";
 import { withoutObservationSource } from "./observation-source.js";
 import { withKeyedLocks, withReentrantKeyedLock } from "../state/keyed-mutex.js";
@@ -673,16 +674,24 @@ export async function rebuildKeywordIndex(
   }
 }
 
-async function demoteInterruptedSupersedes(kv: StateKV, pairs: Array<{ id: string; successorId: string }>): Promise<void> {
+async function demoteInterruptedSupersedes(kv: StateKV, paths: Memory[][]): Promise<void> {
   const demoted: string[] = []
-  for (const { id, successorId } of pairs) {
+  for (const path of paths) {
+    const id = path[0].id
     const stillCurrent = await withReentrantKeyedLock("mem:remember", async () => {
-      const [current, successor] = await Promise.all([
-        kv.get<Memory>(KV.memories, id),
-        kv.get<Memory>(KV.memories, successorId),
-      ])
+      // Restore can replace one or both owners while this repair is queued.
+      // Recheck every link of a transitive chain under the publication lock.
+      const current = await kv.get<Memory>(KV.memories, id)
       if (!current || current.isLatest === false) return null
-      if (!successor || successor.isLatest === false) return current
+      if (!sameMemoryOwner(current, path[0])) return current
+      let prior = current
+      for (const expected of path.slice(1)) {
+        const next = await kv.get<Memory>(KV.memories, expected.id)
+        if (!next?.supersedes?.includes(prior.id) || !sameMemoryOwner(next, expected) ||
+            !await livePredecessor(kv, prior, next)) return current
+        prior = next
+      }
+      if (prior.isLatest === false) return current
       await kv.set(KV.memories, id, { ...current, isLatest: false, updatedAt: supersededAt(current.updatedAt, new Date().toISOString()) })
       demoted.push(id)
       return null
@@ -694,9 +703,28 @@ async function demoteInterruptedSupersedes(kv: StateKV, pairs: Array<{ id: strin
   await recordAudit(kv, "heal", "mem::rebuild-keyword-index", demoted, { reason: "interrupted_supersede" }).catch(() => {})
 }
 
-function setAsideInterruptedSupersedes(kv: StateKV, memories: Memory[]): Set<string> {
-  const interrupted = supersededButLatest(memories)
-  const ids = new Set(interrupted.map((pair) => pair.id))
+async function setAsideInterruptedSupersedes(kv: StateKV, memories: Memory[], current = () => true): Promise<Set<string>> {
+  // Exclude ambiguous global links before following any path. Another
+  // successor can still identify the retained version unambiguously.
+  const byId = new Map(memories.map(row => [row.id, row]))
+  const legacy = new Set<Memory>()
+  for (const row of memories) {
+    if (!row.supersededProjects || !Array.isArray(row.supersedes)) continue
+    for (const id of row.supersedes) {
+      const prior = byId.get(id)
+      const tag = row.supersededProjects[id]
+      if (prior && tag && (tag === "global" || tag === unscopedDigest(prior))) legacy.add(prior)
+    }
+  }
+  const held = new Map<string, ReadonlySet<string>>()
+  for (const prior of legacy) {
+    if (!current()) return new Set()
+    const hold = await accessHold(kv, prior.id)
+    if (hold) held.set(prior.id, await heldLinkTags(kv, prior, hold))
+  }
+  const interrupted = interruptedVersionPaths(memories, held)
+  if (!current()) return new Set()
+  const ids = new Set(interrupted.map(path => path[0].id))
   for (const id of ids) unindexMemory(id)
   if (interrupted.length > 0) void demoteInterruptedSupersedes(kv, interrupted)
   return ids
@@ -751,7 +779,7 @@ async function runKeywordRebuild(
     keywordRetry.memories = true
   } else {
     memoriesLoaded = true
-    const interruptedIds = setAsideInterruptedSupersedes(kv, memories)
+    const interruptedIds = await setAsideInterruptedSupersedes(kv, memories)
     for (const memory of memories) {
       if (memory.isLatest === false || interruptedIds.has(memory.id)) continue
       if (!memory.title || !memory.content) continue
@@ -921,7 +949,8 @@ async function retryKeywordRebuild(kv: StateKV, generation: number): Promise<voi
       const memories = await collectAll<Memory>(kv, KV.memories).catch(() => null)
       if (!current()) return
       if (memories) {
-        const interruptedIds = setAsideInterruptedSupersedes(kv, memories)
+        const interruptedIds = await setAsideInterruptedSupersedes(kv, memories, current)
+        if (!current()) return
         for (const memory of memories) {
           if (memory.isLatest === false || interruptedIds.has(memory.id)) continue
           if (!memory.title || !memory.content || idx.has(memory.id)) continue

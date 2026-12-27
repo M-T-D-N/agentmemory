@@ -343,6 +343,13 @@ interface TurnSelection {
   cursor?: TurnCheckpoint;
 }
 
+import type { StateKV } from "../state/kv.js";
+import { exclusionGuard } from "../functions/lifecycle.js";
+
+export function recoveryService(kv: StateKV, invoke: RecoveryService["invoke"], save: RecoveryService["save"]): RecoveryService {
+  return { withExclusionGuard: exclusionGuard(kv), invoke, save };
+}
+
 interface RecoveryService {
   // Installed by the deletion/exclusion owner in-process. Never supplied by CLI flags or a transcript.
   withExclusionGuard: (address: { project: string; session: string; turn: string; eventId: string },

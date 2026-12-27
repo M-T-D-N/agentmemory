@@ -256,5 +256,16 @@ export const knowledge = {
     if (data.success !== true || row.visibility !== "shared" || !item.title) return { notice: "Team sharing not confirmed." };
     return { heading: "Shared with team", entries: [item] };
   }),
+  memory_archive: view("Archive", "record", data => ({
+    notice: data.success === true ? text(data.fingerprint) : text(data.error, "Archive operation failed."),
+  })),
+  memory_forget_plan: view("Review deletion", "record", data => ({
+    metrics: metrics(fields(data.counts)),
+    notice: data.success === true ? text(data.fingerprint) : text(data.error, "Preview unavailable."),
+  })),
+  memory_forget: view("Apply memory change", "record", data => ({
+    metrics: metrics({ Deleted: data.deleted, Repaired: data.repaired }),
+    notice: data.success === true ? "Operation complete." : text(data.error, "Change rejected."),
+  })),
   memory_save: view("Save memory", "record", save),
 } satisfies Record<string, Presenter>;

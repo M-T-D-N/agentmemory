@@ -77,14 +77,17 @@ describe("Tools Registry", () => {
       "memory_lesson_recall",
       "memory_obsidian_export",
       "memory_save",
+      "memory_archive",
+      "memory_forget_plan",
+      "memory_forget",
       "memory_recall",
     ]) {
       expect(tools.some((t) => t.name === required)).toBe(true);
     }
   });
 
-  it("CORE_TOOLS has 14 items", () => {
-    expect(CORE_TOOLS.length).toBe(14);
+  it("CORE_TOOLS has 17 items", () => {
+    expect(CORE_TOOLS.length).toBe(17);
   });
 
   it("V040_TOOLS has 8 items", () => {

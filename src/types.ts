@@ -178,7 +178,11 @@ export interface Memory {
   recurrence?: number;
   parentId?: string;
   supersedes?: string[];
+  /** Explicit owner of an ancestor adopted across an otherwise compatible scope. */
+  supersededProjects?: Record<string, string>;
   relatedIds?: string[];
+  /** A cached link may outlive its original endpoint or be inherited on evolve. */
+  relatedProjects?: Record<string, string>;
   sourceObservationIds?: string[];
   consolidationKeys?: Record<string, string>;
   isLatest: boolean;
@@ -362,6 +366,8 @@ export interface MemoryRelation {
   type: "supersedes" | "extends" | "derives" | "contradicts" | "related";
   sourceId: string;
   targetId: string;
+  sourceProject?: string;
+  targetProject?: string;
   createdAt: string;
   confidence?: number;
 }

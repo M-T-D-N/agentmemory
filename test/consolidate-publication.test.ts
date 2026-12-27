@@ -59,6 +59,17 @@ function memory(id: string, extra: Partial<Memory> = {}): Memory {
 afterEach(() => vi.useRealTimers());
 
 describe("consolidation publication", () => {
+  it("does not finish an interrupted publication over a restored ID from another project", async () => {
+    const f = fixture();
+    await seed(f);
+    await f.kv.set(KV.memories, "old", memory("old", { project: "p" }));
+    await f.kv.set(KV.memories, "new", memory("new", {
+      project: "q", parentId: "old", version: 2, supersedes: ["old"],
+    }));
+    await f.run("");
+    expect(await f.kv.get(KV.memories, "old")).toMatchObject({isLatest:true});
+  });
+
   it("counts legacy observations with unusable concepts without creating a group", async () => {
     const f = fixture();
     await seed(f);

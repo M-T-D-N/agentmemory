@@ -1,7 +1,8 @@
 import type { IIIClient } from "iii-sdk";
 import type { StateKV } from "../state/kv.js";
 import { KV } from "../state/schema.js";
-import { withKeyedLock } from "../state/keyed-mutex.js";
+import { withKeyedLock, withKeyedLocks } from "../state/keyed-mutex.js";
+import { matchesPredecessor, sameMemoryOwner } from "../state/memory-utils.js";
 import { getSearchIndex, vectorIndexRemove, flushIndexSave } from "./search.js";
 import { recordAudit } from "./audit.js";
 import { findOrphanFacets, isFacetStillOrphan } from "./facets.js";
@@ -337,14 +338,15 @@ export function registerDiagnosticsFunction(sdk: IIIClient, kv: StateKV): void {
 
       if (categories.includes("memories")) {
         const memories = await collectAll<Memory>(kv, KV.memories);
-        const memoryIds = new Set(memories.map((m) => m.id));
+        const byId = new Map(memories.map(m => [m.id, m]));
         const supersededBy = new Map<string, string>();
         let memoryIssues = 0;
 
         for (const memory of memories) {
           if (memory.supersedes && memory.supersedes.length > 0) {
             for (const sid of memory.supersedes) {
-              if (!memoryIds.has(sid)) {
+              const prior = byId.get(sid);
+              if (!prior) {
                 checks.push({
                   name: `memory-missing-supersedes:${memory.id}:${sid}`,
                   category: "memories",
@@ -354,7 +356,7 @@ export function registerDiagnosticsFunction(sdk: IIIClient, kv: StateKV): void {
                 });
                 memoryIssues++;
               }
-              supersededBy.set(sid, memory.id);
+              if (prior && matchesPredecessor(prior, memory)) supersededBy.set(sid, memory.id);
             }
           }
         }
@@ -1059,12 +1061,14 @@ export function registerDiagnosticsFunction(sdk: IIIClient, kv: StateKV): void {
 
       if (categories.includes("memories")) {
         const memories = await collectAll<Memory>(kv, KV.memories);
+        const byId = new Map(memories.map(m => [m.id, m]));
         const supersededBy = new Map<string, string>();
 
         for (const memory of memories) {
           if (memory.supersedes && memory.supersedes.length > 0) {
             for (const sid of memory.supersedes) {
-              supersededBy.set(sid, memory.id);
+              const prior = byId.get(sid);
+              if (prior && matchesPredecessor(prior, memory)) supersededBy.set(sid, memory.id);
             }
           }
         }
@@ -1078,11 +1082,15 @@ export function registerDiagnosticsFunction(sdk: IIIClient, kv: StateKV): void {
               fixed++;
               continue;
             }
-            const didFix = await withKeyedLock(
-              `mem:memory:${memory.id}`,
+            const didFix = await withKeyedLocks(
+              ["mem:remember", `mem:memory:${memory.id}`],
               async () => {
                 const fresh = await kv.get<Memory>(KV.memories, memory.id);
-                if (!fresh || !fresh.isLatest) return false;
+                const successorId = supersededBy.get(memory.id)!;
+                const successor = await kv.get<Memory>(KV.memories, successorId);
+                if (!fresh?.isLatest || !successor?.supersedes?.includes(memory.id) ||
+                    !sameMemoryOwner(fresh, memory) || !sameMemoryOwner(successor, byId.get(successorId)!) ||
+                    !matchesPredecessor(fresh, successor)) return false;
                 fresh.isLatest = false;
                 fresh.updatedAt = new Date().toISOString();
                 await kv.set(KV.memories, fresh.id, fresh);

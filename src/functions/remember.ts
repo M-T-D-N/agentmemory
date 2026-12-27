@@ -8,7 +8,7 @@ import { StateKV, collectAll } from "../state/kv.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { removeSessionFromProjectIndex } from "../state/session-index.js";
 import { unindexObservationSession } from "../state/obs-index.js";
-import { memoryToObservation, observationEmbedText, sharesMemoryScope, writeSuccessor } from "../state/memory-utils.js";
+import { memoryToObservation, observationEmbedText, predecessorProjects, sharesMemoryScope, writeSuccessor } from "../state/memory-utils.js";
 import { deleteAccessLog } from "./access-tracker.js";
 import { deleteFacetsForTargets } from "./facets.js";
 import { recordAudit } from "./audit.js";
@@ -164,6 +164,7 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
           ...(supersededMemory ? { recurrence: (supersededMemory.recurrence ?? 1) + 1 } : {}),
           parentId: supersededId,
           supersedes: supersededId ? [supersededId] : [],
+          ...(supersededMemory && predecessorProjects(supersededMemory, project, false)),
           sourceObservationIds: (data.sourceObservationIds || []).filter(
             (id): id is string => typeof id === "string" && id.length > 0,
           ),

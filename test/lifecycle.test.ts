@@ -6,7 +6,8 @@ import { KV } from "../src/state/schema.js";
 import { registerRememberFunction } from "../src/functions/remember.js";
 import { registerObserveFunction } from "../src/functions/observe.js";
 import { registerCaptureFunctions } from "../src/functions/capture.js";
-import { getSearchIndex } from "../src/functions/search.js";
+import { getSearchIndex, rebuildKeywordIndex } from "../src/functions/search.js";
+import { registerDiagnosticsFunction } from "../src/functions/diagnostics.js";
 import { captureEventScope } from "../src/capture/event-record.js";
 import { createImporter } from "../src/functions/export-import.js";
 import { VERSION } from "../src/version.js";
@@ -1525,6 +1526,98 @@ it("allows edits, relations and access on a live ID reused in another project wi
   }
   expect((await move("memory", "m", hidden.fingerprint)).success).toBe(false);
   expect(await kv.get(KV.lifecycle, address("p", "memory", "m"))).toMatchObject({fingerprint:hidden.fingerprint});
+});
+
+async function reusedMemoryFixture() {
+  const { kv, sdk, call, move } = archiveFixture();
+  registerRelationsFunction(sdk as never, kv as never);
+  registerDiagnosticsFunction(sdk as never, kv as never);
+  const stamp = "2026-01-01T00:00:00.000Z";
+  const fields = { type: "fact", title: "Shared title", content: "archived", isLatest: true,
+    version: 1, strength: 1, createdAt: stamp, updatedAt: stamp, sessionIds: [], files: [], concepts: [] };
+  await kv.set(KV.memories, "m", { ...fields, id: "m", project: "p" });
+  await kv.set(KV.memories, "base", { ...fields, id: "base", project: "p" });
+  // A pre-upgrade relation has no endpoint owner tags.
+  await kv.set(KV.relations, "legacy", {sourceId:"base",targetId:"m",confidence:0.99,type:"related"});
+  const hidden = await move("memory", "m");
+  expect(hidden.success).toBe(true);
+  const replace = async (project: string | undefined) =>
+    kv.set(KV.memories, "m", { ...fields, id:"m", project, content:"replacement" });
+  await replace("q");
+  const restore = async () => {
+    await kv.delete(KV.memories, "m");
+    expect((await move("memory","m",hidden.fingerprint)).success).toBe(true);
+  };
+  return {kv, call, replace, restore};
+}
+
+it.each(["q", undefined])("keeps restored memories current after a replacement edit in %s", async project => {
+  const {kv,call,replace,restore} = await reusedMemoryFixture();
+  await replace(project);
+  const next = await call("evolve",{memoryId:"m",newContent:"a separate memory"});
+  expect(next.success).toBe(true);
+  await restore();
+  const report = await call("diagnose", {categories:["memories"]});
+  expect.soft(report.checks).not.toContainEqual(expect.objectContaining({name:"memory-stale-latest:m"}));
+  await rebuildKeywordIndex(kv as never);
+  const {withKeyedLock} = await import("../src/state/keyed-mutex.js");
+  await withKeyedLock("mem:remember", async () => {});
+  expect.soft(getSearchIndex().has("m")).toBe(true);
+  expect.soft(await kv.get(KV.memories,"m")).toMatchObject({project:"p",isLatest:true});
+  await call("heal", {categories:["memories"]});
+  expect.soft(await kv.get(KV.memories,"m")).toMatchObject({project:"p",isLatest:true});
+  for (const memoryId of ["m",next.memory.id]) {
+    const stale = memoryId === "m" ? next.memory.id : "m";
+    expect.soft((await call("get-related",{memoryId})).results)
+      .not.toContainEqual(expect.objectContaining({memory: expect.objectContaining({id: stale})}));
+  }
+});
+
+it("scores only the current relation between reused endpoints in either direction", async () => {
+  const {call,restore} = await reusedMemoryFixture();
+  expect((await call("relate",{sourceId:"m",targetId:"base",type:"related",confidence:0.1})).success).toBe(true);
+  for (const memoryId of ["base","m"]) {
+    expect.soft((await call("get-related",{memoryId,minConfidence:0.8})).results).toEqual([]);
+    expect.soft((await call("get-related",{memoryId})).results).toMatchObject([{confidence:0.1}]);
+  }
+  await restore();
+  expect((await call("get-related",{memoryId:"base"})).results).toMatchObject([{confidence:0.99}]);
+});
+
+it("keeps a pre-upgrade unscoped link inherited from a previous version within one hop", async () => {
+  const {kv,sdk,call} = archiveFixture();
+  registerRelationsFunction(sdk as never,kv as never);
+  const stamp = "2026-01-01T00:00:00.000Z";
+  const fields = {type:"fact",title:"Legacy",content:"original",isLatest:true,
+    version:1,strength:1,createdAt:stamp,updatedAt:stamp,sessionIds:[],files:[],concepts:[]};
+  await kv.set(KV.memories,"b",{...fields,id:"b",project:"q",relatedIds:["m"]});
+  await kv.set(KV.memories,"m",{...fields,id:"m",relatedIds:["b"]});
+  await kv.set(KV.relations,"legacy",{sourceId:"m",targetId:"b",confidence:0.7,type:"related"});
+  const evolved = await call("evolve",{memoryId:"b",newContent:"next"});
+  const read = await call("get-related",{memoryId:evolved.memory.id,maxHops:1});
+  expect(read.results).toContainEqual(expect.objectContaining({memory:expect.objectContaining({id:"m"})}));
+});
+
+it("does not reattach a replacement's inherited relatedIds to a restored row", async () => {
+  const {kv,call,restore} = await reusedMemoryFixture();
+  const other = await kv.get<object>(KV.memories,"m");
+  await kv.set(KV.memories,"b",{...other,id:"b"});
+  await call("relate",{sourceId:"m",targetId:"b",type:"related",confidence:0.1});
+  const evolved = await call("evolve",{memoryId:"b",newContent:"v2"});
+  const read = () => call("get-related",{memoryId:evolved.memory.id,maxHops:1});
+  expect.soft((await read()).results).toContainEqual(expect.objectContaining({memory:expect.objectContaining({id:"m",project:"q"})}));
+  await restore();
+  expect.soft((await read()).results).not.toContainEqual(expect.objectContaining({memory:expect.objectContaining({id:"m"})}));
+});
+
+it("finds a reused ancestor named in supersedes within one hop", async () => {
+  const {call} = await reusedMemoryFixture();
+  const first = await call("evolve",{memoryId:"m",newContent:"v2"});
+  const next = await call("evolve",{memoryId:first.memory.id,newContent:"v3"});
+  expect(next.memory.supersedes).toEqual([first.memory.id,"m"]);
+  expect((await call("get-related",{memoryId:next.memory.id,maxHops:1})).results).toContainEqual(
+    expect.objectContaining({memory: expect.objectContaining({id:"m",project:"q"}),hop:1}),
+  );
 });
 
 it("does not follow stale project links to a reused memory ID", async () => {

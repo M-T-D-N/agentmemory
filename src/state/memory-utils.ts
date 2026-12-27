@@ -48,22 +48,57 @@ export async function writeSuccessor(
   }
 }
 
-export function supersededButLatest(memories: Memory[]): Array<{ id: string; successorId: string }> {
+// An ID can be reused by another project while its original row is archived.
+// Inferring a version chain from stored IDs requires the same owner, even
+// though an explicit remember call can adopt a legacy unscoped memory.
+export function sameMemoryOwner(a: Memory, b: Memory): boolean {
+  return (a.project || "global") === (b.project || "global") &&
+    (a.agentId || undefined) === (b.agentId || undefined);
+}
+
+export function matchesPredecessor(prior: Memory, next: Memory): boolean {
+  if (!next.supersededProjects || !Object.hasOwn(next.supersededProjects, prior.id))
+    return sameMemoryOwner(prior, next);
+  return next.supersededProjects[prior.id] === (prior.project || "global") &&
+    (prior.agentId || undefined) === (next.agentId || undefined);
+}
+
+export function predecessorProjects(prior: Memory, project?: string, inherit = true): Pick<Memory, "supersededProjects"> {
+  const owner = prior.project || "global";
+  const entries: Array<[string, string]> = [];
+  if (owner !== (project || "global")) entries.push([prior.id, owner]);
+  if (inherit) {
+    for (const id of prior.supersedes ?? []) {
+      const original = prior.supersededProjects && Object.hasOwn(prior.supersededProjects, id)
+        ? prior.supersededProjects[id] : owner;
+      if (original !== (project || "global")) entries.push([id, original]);
+    }
+  }
+  return entries.length ? { supersededProjects: Object.fromEntries(entries) } : {};
+}
+
+export function interruptedVersionPaths(memories: Memory[]): Memory[][] {
+  const byId = new Map(memories.map(memory => [memory.id, memory]));
   const successors = new Map<string, Memory[]>();
   for (const memory of memories) {
     for (const id of Array.isArray(memory.supersedes) ? memory.supersedes : []) {
+      const prior = byId.get(id);
+      if (!prior || !matchesPredecessor(prior, memory)) continue;
       const list = successors.get(id);
       if (list) list.push(memory);
       else successors.set(id, [memory]);
     }
   }
-  const newestCurrent = (id: string, seen: Set<string>): string | undefined => {
+  const newestCurrent = (id: string, seen: Set<string>): Memory[] | undefined => {
     for (const next of successors.get(id) ?? []) {
       if (seen.has(next.id)) continue;
       seen.add(next.id);
       const deeper = newestCurrent(next.id, seen);
-      if (deeper) return deeper;
-      if (next.isLatest !== false) return next.id;
+      if (deeper) {
+        deeper.push(next);
+        return deeper;
+      }
+      if (next.isLatest !== false) return [next];
     }
     return undefined;
   };
@@ -80,13 +115,17 @@ export function supersededButLatest(memories: Memory[]): Array<{ id: string; suc
     }
     return false;
   };
-  const pairs: Array<{ id: string; successorId: string }> = [];
+  const paths: Memory[][] = [];
   for (const memory of memories) {
     if (memory.isLatest === false || supersedesItself(memory.id)) continue;
-    const successorId = newestCurrent(memory.id, new Set([memory.id]));
-    if (successorId) pairs.push({ id: memory.id, successorId });
+    const path = newestCurrent(memory.id, new Set([memory.id]));
+    if (path) paths.push([memory, ...path.reverse()]);
   }
-  return pairs;
+  return paths;
+}
+
+export function supersededButLatest(memories: Memory[]): Array<{ id: string; successorId: string }> {
+  return interruptedVersionPaths(memories).map(path => ({id: path[0].id, successorId: path.at(-1)!.id}));
 }
 
 export function sharesMemoryScope(

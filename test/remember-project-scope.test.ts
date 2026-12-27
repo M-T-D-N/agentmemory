@@ -21,6 +21,8 @@ vi.mock("iii-sdk", async (importOriginal) => {
 
 import { vi } from "vitest";
 import { registerRememberFunction } from "../src/functions/remember.js";
+import { supersededButLatest } from "../src/state/memory-utils.js";
+import type { Memory } from "../src/types.js";
 import { getSearchIndex, setIndexPersistence } from "../src/functions/search.js";
 
 function mockKV() {
@@ -238,6 +240,8 @@ describe("mem::remember — cross-project dedup isolation", () => {
     }) as { memory: { supersedes: string[] } };
 
     expect(scoped.memory.supersedes).toContain(legacy.memory.id);
+    const rows = await kv.list<Memory>("mem:memories");
+    expect(supersededButLatest(rows.map(m => ({...m, isLatest:true})))).toMatchObject([{id:legacy.memory.id}]);
   });
 
   it("allows a scoped memory to be superseded by an unscoped one (legacy compat)", async () => {
@@ -264,6 +268,8 @@ describe("mem::remember — cross-project dedup isolation", () => {
     }) as { memory: { supersedes: string[] } };
 
     expect(unscoped.memory.supersedes).toContain(scoped.memory.id);
+    const rows = await kv.list<Memory>("mem:memories");
+    expect(supersededButLatest(rows.map(m => ({...m, isLatest:true})))).toMatchObject([{id:scoped.memory.id}]);
   });
 });
 

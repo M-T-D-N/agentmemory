@@ -544,6 +544,27 @@ it.each([1, 25])("hybrid recall keeps inline and paged links after a hit from %i
   }
 });
 
+it.each(["inline", "paged"])("hybrid discovery leaves traversal reads for %s owners", async kind => {
+  const { kv } = createGraphIndexState();
+  await initializeGraphIndex(kv, { status: "ready" });
+  const paged = kind === "paged";
+  if (paged) vi.stubEnv("AGENTMEMORY_GRAPH_PROVENANCE", "all");
+  for (const id of ["obs_x", "obs_y", "obs_z"]) await kv.set(KV.observations("s"), id, { id, sessionId: "s", title: id });
+  const owners = seq(paged ? 129 : 25).map(id => node(["obs_x"], "start-" + id));
+  const targets = [node(["obs_y"], "first"), node(["obs_z"], "last")];
+  const links = seq(paged ? 100 : 1).map(id => ({
+    id, sourceNodeId: owners[0].id, targetNodeId: "first", type: "uses" as const, weight: 1,
+    sourceObservationIds: ["obs_y"], createdAt: "2026-01-01",
+  }));
+  await persistGraphRecords(kv, [...owners, ...targets], [...links, {
+    ...links[0], id: "final", sourceNodeId: owners[24].id, targetNodeId: "last", sourceObservationIds: ["obs_z"],
+  }]);
+  vi.stubEnv("AGENTMEMORY_GRAPH_PROVENANCE", "all");
+  const query = new GraphRetrieval(kv, undefined, () => "s").createQuery();
+  const hits = await query.expandFromChunks(["obs_x"], 1, 5, "all", undefined, 3);
+  expect(hits.map(hit => hit.obsId).sort()).toEqual(["obs_y", "obs_z"]);
+});
+
 async function mixedSourceGraph(size: number) {
   const { kv, intercept } = createGraphIndexState();
   await initializeGraphIndex(kv, { status: "ready" });

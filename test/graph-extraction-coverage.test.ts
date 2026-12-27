@@ -192,6 +192,66 @@ describe("mem::graph-extract", () => {
     expect(snap?.topNodes.find(n => n.id === "other")?.properties.padding === padding).toBe(true);
   }, 30000);
 
+  it("journals the literal spelling before an interrupted follow-up merge", async () => {
+    const { kv, add, intercept } = await setup();
+    const old = observation("old", { narrative: "A&amp;B", files: [] });
+    await add(old.sessionId, [old]);
+    await indexObservationSession(kv, old.id, old.sessionId);
+    await markGraphCoverage(kv, old.sessionId, new Set([old.id]), [old], "llm");
+    const prior: GraphNode = { id: "prior", name: "A&amp;amp;B", type: "function",
+      properties: {}, sourceObservationIds: [old.id], createdAt: "2026-01-01" };
+    await persistGraphDelta(kv, [prior], []);
+    intercept(async (fn, p) => {
+      if (fn === "state::set" && p.scope === KV.graphNodes && p.value.sourceObservationIds.includes("new")) {
+        throw Error("follow-up interrupted");
+      }
+    });
+    await expect(persistGraphDelta(kv, [{ ...prior, id: "incoming", name: old.narrative,
+      literalName: true, sourceObservationIds: ["new"] }], [], { fromModel: true })).rejects.toThrow("follow-up interrupted");
+    expect(await kv.get(KV.graphNodes, prior.id)).toMatchObject({ name: old.narrative, literalName: true });
+    const snapshot = await kv.get<GraphSnapshot>(KV.graphSnapshot, "current");
+    expect(snapshot?.topNodes.find(n => n.id === prior.id)).toMatchObject({ name: old.narrative, literalName: true });
+  });
+
+  it.each([false, true])("vetoes historical repair with raw and escaped declarations (raw first %s)", async rawFirst => {
+    const { kv, add, compress, call } = await setup();
+    const row = observation("old", { narrative: "O'Brien", files: [] });
+    await add(row.sessionId, [row]);
+    await indexObservationSession(kv, row.id, row.sessionId);
+    await markGraphCoverage(kv, row.sessionId, new Set([row.id]), [row], "llm");
+    const prior: GraphNode = { id: "prior", name: "O&apos;Brien", type: "function",
+      properties: {}, sourceObservationIds: [row.id], createdAt: "2026-01-01" };
+    await persistGraphDelta(kv, [prior], []);
+    const names = [prior.name, row.narrative];
+    if (rawFirst) names.reverse();
+    const declarations = names.map(name => `<entity type="function" name="${name}" source_refs="1"/>`);
+    compress.mockResolvedValueOnce(`<entities>${declarations.join("")}</entities><relationships></relationships>`);
+    expect(await call("mem::graph-extract", { observations: [row] })).toMatchObject({ success: true });
+    expect(await kv.get(KV.graphNameIndex, "function|" + prior.name)).toBe(prior.id);
+    expect(await kv.get(KV.graphNameIndex, "function|O'Brien")).toEqual(expect.any(String));
+    expect(await kv.get(KV.graphNameIndex, "function|O'Brien")).not.toBe(prior.id);
+  });
+
+  it.each(["inline", "delta"])("does not use an unverified exact-name %s merge to authorize a rename", async path => {
+    const { kv, add, compress, call } = await setup();
+    const prior: GraphNode = { id: "prior", name: "A&amp;B", type: "concept",
+      properties: {}, sourceObservationIds: ["original"], createdAt: "2026-01-01" };
+    await persistGraphDelta(kv, [prior], []);
+    const row = observation("new", { files: [] });
+    if (path === "inline") {
+      compress.mockResolvedValueOnce(answer("A&amp;amp;B"));
+      expect(await call("mem::graph-extract", { observations: [row] })).toMatchObject({ success: true });
+    } else {
+      await persistGraphDelta(kv, [{ ...prior, id: "other", sourceObservationIds: [row.id] }], []);
+    }
+    expect(await kv.get(KV.graphNodes, prior.id)).toMatchObject({ sourceObservationIds: ["original", row.id] });
+    await add(row.sessionId, [row]);
+    compress.mockResolvedValueOnce(answer(prior.name));
+    expect(await call("mem::graph-extract", { observations: [row] })).toMatchObject({ success: true });
+    expect(await kv.get(KV.graphNodes, prior.id)).toMatchObject({ name: prior.name });
+    expect(await kv.get(KV.graphNameIndex, "concept|A&B")).not.toBe(prior.id);
+  });
+
   it.each([false, true])("checks historical evidence before counting competing spellings (both verified %s)", async both => {
     const { kv, add } = await setup();
     const name = "parse<'T>";

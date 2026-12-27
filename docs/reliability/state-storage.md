@@ -4,7 +4,9 @@ AgentMemory stores sessions, observations, memories and related records in a fil
 
 ## Graph extraction across versions
 
-Before upgrading a store that uses model-based graph extraction, save a backup with extraction paused. A verified observation can repair an XML-escaped name in place, keeping the original node ID and links. Older workers may recreate the escaped spelling as a second node on the next extraction. To downgrade after a repair, stop the writer and restore the pre-upgrade backup before re-enabling extraction. Reinstalling the newer version does not combine duplicate nodes.
+Before upgrading a store that uses model-based graph extraction, save a backup with extraction paused. A verified observation can repair an XML-escaped name in place, keeping the original node ID and links. Older workers may recreate the escaped spelling as a second node on the next extraction.
+
+**Restoring the pre-upgrade backup removes all later writes**, including new memories and observations. Before downgrading after a repair, stop all writers and save a separate backup of the current store. Keep both backups. Restore the pre-upgrade backup before re-enabling extraction. Reinstalling the newer version does not combine duplicate nodes.
 
 ## File storage
 

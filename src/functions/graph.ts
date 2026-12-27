@@ -696,10 +696,11 @@ async function confirmsModelSpelling(kv: StateKV, prior: GraphNode, name: string
   return confirmed;
 }
 
-async function reconcileModelSpellings(kv: StateKV, nodes: GraphNode[], resetAt?: string) {
+async function reconcileModelSpellings(kv: StateKV, nodes: GraphNode[], legacyNames?: LegacySpellings, resetAt?: string) {
   const functions = new Set(nodes.filter(n => n.type === "function").map(n => n.name));
   let renamed = 0;
   for (const name of functions) {
+    if (legacyNames?.get(nameIndexKey("function", name)) === null) continue;
     const encoded = escapeXml(name);
     if (encoded === name || await resolveGraphName(kv, "function", name, resetAt)) continue;
     // XML attributes may leave the quote that is not the delimiter unescaped.
@@ -716,7 +717,10 @@ async function reconcileModelSpellings(kv: StateKV, nodes: GraphNode[], resetAt?
     const prior = candidates[0];
     if (candidates.length !== 1 || !prior) continue;
     // Each rename gets a single-overview journal and an incremental Mesh revision.
-    await persistGraphRecords(kv, [{ ...prior, name, updatedAt: new Date().toISOString() }], []);
+    // A crash before the next merge must not make a literal entity decodable again.
+    const renamedNode = { ...prior, name, updatedAt: new Date().toISOString() };
+    if (decodeXmlText(name) !== name) renamedNode.literalName = true;
+    await persistGraphRecords(kv, [renamedNode], []);
     renamed++;
   }
   return renamed;
@@ -745,7 +749,7 @@ async function persistExtractedGraph(
   return withKeyedLock("graph:persist", async () => {
     let snap = (await readSnapshotStrict(kv)) ?? emptySnapshot();
     const legacyResetAt = await isLegacyGraphState(kv) ? snap.resetAt : undefined;
-    if (options.fromModel && await reconcileModelSpellings(kv, nodes, legacyResetAt)) {
+    if (options.fromModel && await reconcileModelSpellings(kv, nodes, legacyNames, legacyResetAt)) {
       snap = (await readSnapshotStrict(kv)) ?? emptySnapshot();
     }
     const capturedAt = new Date().toISOString();
@@ -801,9 +805,12 @@ async function persistExtractedGraph(
 
       if (existing) {
         idRemap.set(node.id, existing.id);
-        if (!repair && (!node.literalName || existing.literalName) && addsNothing(existing, node)) continue;
+        // An exact match can contribute unverified source IDs. Protect the
+        // spelling in the same write so those IDs cannot authorize a rename.
+        const literal = node.literalName || decodeXmlText(node.name) !== node.name;
+        if (!repair && (!literal || existing.literalName) && addsNothing(existing, node)) continue;
         const merged = mergeNode(existing, node, capturedAt);
-        if (node.literalName) merged.literalName = true;
+        if (literal) merged.literalName = true;
         if (repair) {
           // The ingestion journal covers the row, both name memberships
           // and the overview. Include earlier writes from this extraction

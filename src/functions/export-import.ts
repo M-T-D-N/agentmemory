@@ -2,7 +2,7 @@ import { pinGraphState } from "../state/graph-generation.js";
 import { persistGraphRecords, validateGraphRecords } from "../state/graph-ingestion.js";
 import { loadAgentScope, MAX_IMPORT_OBS_PER_SESSION } from "../config.js";
 import type { IIIClient } from "iii-sdk";
-import { clearDeletedTurnPages, markCaptureEventDeleted } from "../capture/event-record.js";
+import { clearDeletedTurnPages, markCaptureEventDeleted, reconcileTurnPages } from "../capture/event-record.js";
 import type {
   Session,
   CompressedObservation,
@@ -44,6 +44,7 @@ import { recordAudit, safeAudit } from "./audit.js";
 import {
   describeEmbeddingProvider,
   indexRecords,
+  repairRetainedIndex,
   getSearchIndex,
   vectorIndexRemove,
   flushIndexSave,
@@ -589,7 +590,16 @@ export function createImporter(
       ) => {
         const { id } = row;
         const existing = strategy === "skip" ? await kv.get(scope, id) : null;
-        if (existing) stats.skipped++;
+        if (existing) {
+          stats.skipped++;
+          if (publish && "sessionId" in row && row.sessionId) {
+            await reconcileTurnPages(kv, row.sessionId, id, (store, live) => {
+              // Defer embedding until withKeyedLocks releases the outermost session.
+              const outer = storeKeys.reduce((a, b) => a < b ? a : b);
+              return repairRetainedIndex(store, live, outer);
+            });
+          }
+        }
         const write = async () => {
           if (publish) await publish();
           else await kv.set(scope, id, row);

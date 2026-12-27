@@ -6,6 +6,7 @@ import type { HybridSearchRequest } from "../state/hybrid-search.js";
 import type { IndexPersistenceStatus } from "../state/index-persistence.js";
 import type { CompressedObservation, Memory, SearchResult, Session } from '../types.js'
 import { KV } from '../state/schema.js'
+import { indexObservationSession } from '../state/obs-index.js'
 import { StateKV, collectAll } from '../state/kv.js'
 import { getSearchResultLayer, isSearchLayer, matchesSearchLayer, type SearchLayer, type SearchResultLayer } from "../state/search-layer.js";
 import { SearchIndex, type SearchIndexRevision } from '../state/search-index.js'
@@ -18,7 +19,7 @@ import { buildEvidenceResponse, EVIDENCE_BUDGET_ERROR, invalidEvidenceBudget } f
 import { recordAccessBatch } from './access-tracker.js'
 import { logger } from "../logger.js";
 import { withoutObservationSource } from "./observation-source.js";
-import { withKeyedLocks, withReentrantKeyedLock } from "../state/keyed-mutex.js";
+import { afterKeyedLock, withKeyedLocks, withReentrantKeyedLock } from "../state/keyed-mutex.js";
 import { recordAudit } from "./audit.js";
 import {
   getAgentId,
@@ -430,6 +431,28 @@ function getRebuildEmbedBatchSize(): number {
   if (!raw) return DEFAULT_REBUILD_EMBED_BATCH
   const n = parseInt(raw, 10)
   return Number.isFinite(n) && n > 0 ? n : DEFAULT_REBUILD_EMBED_BATCH
+}
+
+// Called only for a live generation whose publication could not be verified.
+export async function repairRetainedIndex(kv: StateKV, obs: CompressedObservation, lock = `obs:${obs.sessionId}`) {
+  const idx = getSearchIndex()
+  idx.remove(obs.id)
+  vectorIndexRemove(obs.id)
+  await indexObservationSession(kv, obs.id, obs.sessionId)
+  if (!await indexRetained(idx, kv, obs)) throw new Error("Retained turn changed during recovery")
+  scheduleIndexSave()
+
+  if (!vectorIndex || !currentEmbeddingProvider) return
+  const revision = idx.watchRevision(obs.id)
+  const embed = async () => {
+    try {
+      if (!revision.isCurrent()) return
+      await vectorIndexAddGuarded(obs.id, obs.sessionId, observationEmbedText(obs), { kind: "observation", logId: obs.id })
+    } finally {
+      revision.release()
+    }
+  }
+  if (!afterKeyedLock(lock, embed)) await embed()
 }
 
 async function indexRetained(idx: SearchIndex, kv: StateKV, obs: CompressedObservation) {

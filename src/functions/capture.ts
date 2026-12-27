@@ -17,7 +17,7 @@ import {
   type CompletedEvent,
 } from "../capture/event-record.js";
 import { CaptureVectors } from "../capture/vector-receipts.js";
-import { getEmbeddingProvider, getVectorIndex } from "./search.js";
+import { getEmbeddingProvider, getVectorIndex, repairRetainedIndex } from "./search.js";
 import { readTurnText, TURN_TEXT_LIMIT } from "./observation-source.js";
 import { restoreIndexEntries } from "./observe.js";
 import { SESSION_OWNER_ERROR, sessionOwnerConflict } from "./session-owner.js";
@@ -588,7 +588,7 @@ export function registerCaptureFunctions(
         }
       }
     }
-    await drainDeletedTurnPages(kv).catch(() => []);
+    await drainDeletedTurnPages(kv, undefined, repairRetainedIndex).catch(() => []);
     const inbox = await inboxHeaders();
     const pending = new Set(inbox.map(row => row.sessionId));
     for (const fence of await kv.list<ForgetFence>(KV.captureSessionForgotten)) {

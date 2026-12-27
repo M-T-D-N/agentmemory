@@ -281,7 +281,7 @@ import { VERSION } from "../src/version.js";
 import { createImporter, registerExportImportFunction } from "../src/functions/export-import.js";
 import { registerRememberFunction } from "../src/functions/remember.js";
 import { VectorIndex } from "../src/state/vector-index.js";
-import { getVectorIndex, indexRecords, setVectorIndex } from "../src/functions/search.js";
+import { getVectorIndex, indexRecords, setVectorIndex, getEmbeddingProvider, setEmbeddingProvider } from "../src/functions/search.js";
 import type { CompressedObservation, ExportData } from "../src/types.js";
 import type { InboxRecord, CaptureResult } from "../src/functions/capture.js";
 
@@ -757,6 +757,170 @@ it("reindexes a committed retained import after lost acknowledgement", async () 
   expect(getSearchIndex().search("oldimportfixture").map(hit => hit.obsId)).not.toContain(id);
 });
 
+it.each(["temporary", "skip", "prune", "newer", "uncommitted", "damaged", "forgotten", "staging-failed", "retry-failed"])(
+  "reconciles only a confirmed live turn after an unavailable write receipt (%s)",
+  async mode => {
+    const { kv, sdk, send } = retained();
+    const id = (await send("recover-" + mode, "stop", "sourcefixture")).observationId!;
+    const scope = KV.observations("s");
+    const old = (await kv.get<CompressedObservation>(scope, id))!;
+    const incoming = { ...old, title: "summary", narrative: "summary" };
+    const text = "pageonlyfixture";
+    await writeTurnText(mockKV() as never, incoming, text);
+    const archive: ExportData = {
+      version: VERSION, exportedAt: new Date().toISOString(), sessions: [], memories: [], summaries: [],
+      observations: { s: [incoming] }, turnTextData: { s: { [id]: text } },
+    };
+    const idx = getSearchIndex();
+    if (mode === "skip" || mode === "temporary") {
+      await kv.delete(scope, id);
+      idx.remove(id);
+    }
+    const set = kv.set, get = kv.get;
+    let attempted = false;
+    let failures = 0;
+    kv.set = async (s, key, value) => {
+      if (s !== scope || key !== id) return set(s, key, value);
+      attempted = true;
+      if (mode !== "uncommitted") await set(s, key, value);
+      throw new Error("write reply lost");
+    };
+    kv.get = async <T>(s: string, key: string) => {
+      if (attempted && s === scope && key === id && (failures++ === 0 || mode !== "temporary")) {
+        throw new Error("verification unavailable");
+      }
+      return get<T>(s, key);
+    };
+    const restore = createImporter(kv as never);
+    const strategy = mode === "skip" || mode === "temporary" ? "skip" : "merge";
+    await expect(restore({ exportData: archive, strategy })).rejects.toThrow("write reply lost");
+    kv.set = set;
+    kv.get = get;
+    const live = (await get<CompressedObservation>(scope, id))!;
+    const hits = (term: string) => idx.search(term).some(hit => hit.obsId === id);
+    if (mode !== "temporary") {
+      expect(hits(text)).toBe(false);
+      expect(await kv.list(KV.turnPageCleanup)).toHaveLength(1);
+    }
+    const prune = () => registerCaptureFunctions(sdk as never, kv as never, { durableAfterMs: 0 }).prune();
+    if (mode === "skip") {
+      expect(await restore({ exportData: archive, strategy: "skip" })).toMatchObject({ success: true, skipped: 1, observations: 0 });
+    } else if (mode === "staging-failed") {
+      const pages = KV.turnText("s", id);
+      const keys = kv.listKeys;
+      kv.set = async (s, k, value) => {
+        if (s === pages) throw new Error("stage failed");
+        return set(s, k, value);
+      };
+      kv.listKeys = async s => {
+        if (s === pages) throw new Error("list failed");
+        return keys(s);
+      };
+      await expect(restore({ exportData: archive, strategy: "merge" })).rejects.toThrow("stage failed");
+      kv.set = set;
+      kv.listKeys = keys;
+      await prune();
+    } else if (mode === "retry-failed") {
+      let failed = false;
+      kv.set = async (s, k, value) => {
+        if (s === scope && k === id) {
+          failed = true;
+          throw new Error("second publish failed");
+        }
+        return set(s, k, value);
+      };
+      kv.get = async <T>(s: string, k: string) => {
+        if (failed && s === scope && k === id) throw new Error("verification failed");
+        return get<T>(s, k);
+      };
+      await expect(restore({ exportData: archive, strategy: "merge" })).rejects.toThrow("second publish failed");
+      kv.set = set;
+      kv.get = get;
+      await prune();
+    } else if (mode === "forgotten") {
+      registerRememberFunction(sdk as never, kv as never);
+      await sdk.trigger("mem::forget", { sessionId: "s" });
+      await prune();
+      expect(await kv.get(scope, id)).toBeNull();
+    } else if (mode === "newer") {
+      await set(scope, id, old);
+      const rev = idx.watchRevision(id);
+      try { await prune(); expect(rev.isCurrent()).toBe(true); }
+      finally { rev.release(); }
+    } else if (mode === "damaged") {
+      const pages = KV.turnText("s", id);
+      const key = live.turnText!.gen + ":0";
+      const page = await get(pages, key);
+      await kv.delete(pages, key);
+      await prune();
+      expect(hits(text)).toBe(false);
+      expect(await kv.list(KV.turnPageCleanup)).toHaveLength(1);
+      await set(pages, key, page);
+      await prune();
+    } else if (mode !== "temporary") await prune();
+    const originalSurvived = mode === "uncommitted" || mode === "newer";
+    expect(hits("sourcefixture")).toBe(originalSurvived);
+    expect(hits(text)).toBe(!originalSurvived && mode !== "forgotten");
+    expect(await kv.list(KV.turnPageCleanup)).toHaveLength(0);
+  },
+);
+
+it("separates cleanup for delimiters in imported session and observation IDs", async () => {
+  const { deferTurnPageCleanup, drainDeletedTurnPages } = await import("../src/capture/event-record.js");
+  const kv = mockKV();
+  const first = KV.turnText("work:abc", "def");
+  const second = KV.turnText("work", "abc:def");
+  await kv.set(first, "a:0", { text: "first" });
+  await kv.set(second, "b:0", { text: "second" });
+  await deferTurnPageCleanup(kv as never, "work:abc", "def");
+  await deferTurnPageCleanup(kv as never, "work", "abc:def");
+  await drainDeletedTurnPages(kv as never, "work");
+  expect(await kv.listKeys(second)).toHaveLength(0);
+  expect(await kv.listKeys(first)).toHaveLength(1);
+  await drainDeletedTurnPages(kv as never);
+  expect(await kv.listKeys(first)).toHaveLength(0);
+  expect(await kv.list(KV.turnPageCleanup)).toHaveLength(0);
+});
+
+it.each(["prune", "skip"])("allows deletion during deferred repair without restoring the vector (%s)", async mode => {
+  const { kv, sdk, send } = retained();
+  const id = (await send("repair-vector", "stop", "vectorfixture")).observationId!;
+  const row = (await kv.get<CompressedObservation>(KV.observations("s"), id))!;
+  await kv.set(KV.turnPageCleanup, KV.turnText("s", id), { sessionId: "s", obsId: id, reindex: [row.turnText!.gen] });
+  const { isKeyedLockHeld } = await import("../src/state/keyed-mutex.js");
+  const previous = getVectorIndex();
+  const provider = getEmbeddingProvider();
+  const vectors = new VectorIndex();
+  const locks: boolean[] = [];
+  registerRememberFunction(sdk as never, kv as never);
+  const embed = async () => {
+    const held = isKeyedLockHeld("obs:s") || isKeyedLockHeld("obs:a");
+    locks.push(held);
+    if (!held) await sdk.trigger("mem::forget", { sessionId: "s" });
+    return new Float32Array([1, 0]);
+  };
+  try {
+    setVectorIndex(vectors);
+    setEmbeddingProvider({ name: "test", dimensions: 2, embed, embedBatch: async () => [await embed()] });
+    if (mode === "prune") {
+      await registerCaptureFunctions(sdk as never, kv as never, { durableAfterMs: 0 }).prune();
+    } else {
+      const archive: ExportData = {
+        version: VERSION, exportedAt: new Date().toISOString(), sessions: [], memories: [], summaries: [],
+        observations: { s: [row], a: [] }, turnTextData: { s: { [id]: await readTurnText(kv as never, row) } },
+      };
+      expect(await createImporter(kv as never)({ exportData: archive, strategy: "skip" })).toMatchObject({ skipped: 1 });
+    }
+    expect(locks).toEqual([false]);
+    expect(await kv.get(KV.observations("s"), id)).toBeNull();
+    expect(getSearchIndex().has(id)).toBe(false);
+    expect(vectors.has(id)).toBe(false);
+  } finally {
+    setEmbeddingProvider(provider);
+    setVectorIndex(previous);
+  }
+});
+
 it.each(["delete", "list"])("reclaims abandoned staging pages after failed %s cleanup", async failure => {
   const { kv, sdk, send } = retained();
   const set = kv.set, del = kv.delete, keys = kv.listKeys;
@@ -779,7 +943,7 @@ it.each(["delete", "list"])("reclaims abandoned staging pages after failed %s cl
   const id = result.observationId!;
   const pages = KV.turnText("s", id);
   expect(await keys(pages)).toHaveLength(1);
-  expect(await kv.get(KV.turnPageCleanup, "s:" + id)).toMatchObject({ sessionId: "s", obsId: id });
+  expect(await kv.get(KV.turnPageCleanup, KV.turnText("s", id))).toMatchObject({ sessionId: "s", obsId: id });
   broken = false;
   await sdk.trigger("mem::capture-retry", { eventId: result.eventId });
   const live = (await kv.get<CompressedObservation>(KV.observations("s"), id))!;
@@ -794,7 +958,7 @@ it("drains abandoned generations without deleting live pages", async () => {
   const row = (await kv.get<CompressedObservation>(KV.observations("s"), id))!;
   const pages = KV.turnText("s", id);
   await kv.set(pages, "dead:0", { text: "stale" });
-  await kv.set(KV.turnPageCleanup, "s:" + id, { sessionId: "s", obsId: id, failedAt: new Date().toISOString() });
+  await kv.set(KV.turnPageCleanup, KV.turnText("s", id), { sessionId: "s", obsId: id, failedAt: new Date().toISOString() });
   const { drainDeletedTurnPages } = await import("../src/capture/event-record.js");
   expect(await drainDeletedTurnPages(kv as never)).toEqual([]);
   expect(await kv.get(pages, "dead:0")).toBeNull();
@@ -809,7 +973,7 @@ it("reclaims obsolete pages when a replacement has no retained body", async () =
   const row = (await kv.get<CompressedObservation>(scope, id))!;
   const pages = KV.turnText("s", id);
   await kv.set(scope, id, { ...row, turnText: undefined });
-  await kv.set(KV.turnPageCleanup, "s:" + id, { sessionId: "s", obsId: id });
+  await kv.set(KV.turnPageCleanup, KV.turnText("s", id), { sessionId: "s", obsId: id });
   const { drainDeletedTurnPages } = await import("../src/capture/event-record.js");
   expect(await drainDeletedTurnPages(kv as never)).toEqual([]);
   expect(await kv.listKeys(pages)).toHaveLength(0);
@@ -898,7 +1062,7 @@ it.each([1, ""])("keeps cleanup pending for an unreadable manifest (%j)", async 
   const original = await kv.listKeys(pages);
   expect(original.length).toBeGreaterThan(0);
   await kv.set(scope, id, { ...row, turnText: { ...row.turnText, gen } });
-  await kv.set(KV.turnPageCleanup, "s:" + id, { sessionId: "s", obsId: id });
+  await kv.set(KV.turnPageCleanup, KV.turnText("s", id), { sessionId: "s", obsId: id });
   const { drainDeletedTurnPages } = await import("../src/capture/event-record.js");
   expect(await drainDeletedTurnPages(kv as never)).toHaveLength(1);
   expect(await kv.listKeys(pages)).toEqual(original);

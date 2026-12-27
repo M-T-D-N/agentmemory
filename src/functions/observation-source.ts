@@ -222,7 +222,7 @@ async function reclaimPages(kv: StateKV, row: TurnRow, gen: string, committed: b
   try {
     await clearTurnPages(kv, row.sessionId, row.id, key => key.startsWith(gen + ":") !== committed);
     // A staging rollback only cleans its own prefix, so it cannot discharge older cleanup requests.
-    if (committed) await kv.delete(KV.turnPageCleanup, row.sessionId + ":" + row.id).catch(() => {});
+    if (committed) await kv.delete(KV.turnPageCleanup, KV.turnText(row.sessionId, row.id)).catch(() => {});
   } catch {
     await deferTurnPageCleanup(kv, row.sessionId, row.id);
   }
@@ -276,9 +276,11 @@ export async function restoreObservation(
     await kv.set(scope, row.id, staged);
   } catch (error) {
     // The store may have committed before the reply was lost. An unknown result needs both copies.
-    const committed = await kv.get<CompressedObservation>(scope, row.id).catch(() => undefined);
-    if (committed === undefined) await deferTurnPageCleanup(kv, row.sessionId, row.id);
-    else {
+    const verify = () => kv.get<CompressedObservation>(scope, row.id);
+    const committed = await verify().catch(verify).catch(() => undefined);
+    if (committed === undefined) {
+      await deferTurnPageCleanup(kv, row.sessionId, row.id, { staged: ref.gen, previous: previous?.turnText?.gen });
+    } else {
       const published = committed?.turnText?.gen === ref.gen;
       await reclaimPages(kv, staged, ref.gen, published);
       if (published && committed) await onLostAck?.(committed);

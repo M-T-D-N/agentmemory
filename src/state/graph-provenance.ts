@@ -23,10 +23,16 @@ export function mergeAdditions(prior: Row, incoming: Pick<Row,"sourceAdditions" 
   const active = combine("sourceAdditions");
   const retired = combine("retiredSourceAdditions");
   const live = liveIds && new Set(Array.from(liveIds, digest));
+  const priorLive = live && new Set(prior.sourceObservationIds.map(digest));
   // Classify before applying either cap. Only a newer manual addition
   // can supersede a retirement, even when the old ID reappears in a batch.
   for (const [key, at] of Object.entries(active)) {
-    if ((live && !live.has(key)) || (retired[key] ?? -1) >= at) {
+    // Retirement describes the sender's window, not a retraction. Preserve
+    // local manual priority while remembering the greatest observed clock.
+    if (priorLive?.has(key) && live?.has(key) && prior.sourceAdditions?.[key] !== undefined) {
+      active[key] = Math.max(at, retired[key] ?? 0);
+      delete retired[key];
+    } else if ((live && !live.has(key)) || (retired[key] ?? -1) >= at) {
       retired[key] = Math.max(retired[key] ?? 0, at);
       delete active[key];
     } else delete retired[key];

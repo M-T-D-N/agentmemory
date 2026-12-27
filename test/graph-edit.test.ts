@@ -178,6 +178,36 @@ it.each(["equal","older"])("relays retirement-only changes before a stale Mesh b
   for(const row of [after.edge,after.node]) expect(row?.sourceObservationIds).toEqual(local);
 });
 
+it.each([200,201])("keeps a locally live manual citation through remote retirement at %i",async at=>{
+  const peer = await fixture("project","bounded");
+  await peer.apply(put(),"seed");
+  const batch = await meshGraphDelta(peer.kv,0,true,true);
+  const rows = [...batch.graphNodes,...batch.graphEdges];
+  const sync = () => persistGraphRecords(peer.kv,batch.graphNodes,batch.graphEdges,
+    {mode:"lww",graphScope:"project"});
+  for (const row of rows) {
+    row.sourceObservationIds = ["manual",...Array.from({length:31},(_,i)=>"ordinary-"+i)];
+    row.sourceAdditions = { [digest("manual")]:200 };
+    row.updatedAt = "2099-01-01";
+  }
+  await sync();
+  for (const row of rows) {
+    row.updatedAt = "2025-01-01";
+    row.sourceObservationIds = ["fresh"];
+    row.sourceAdditions = { [digest("fresh")]:300 };
+    row.retiredSourceAdditions = { [digest("manual")]:at };
+  }
+  await sync();
+  const {node,edge}=await peer.read();
+  for (const row of [node!,edge!]) {
+    expect(row.sourceObservationIds).toEqual(expect.arrayContaining(["manual","fresh"]));
+    expect(row.sourceObservationIds).toHaveLength(32);
+    expect(row.sourceAdditions?.[digest("manual")]).toBe(at);
+    expect(row.retiredSourceAdditions?.[digest("manual")]).toBeUndefined();
+  }
+  expect(await sync()).toMatchObject({nodesWritten:0,edgesWritten:0});
+});
+
 it.each(["ordinary","replayed","newer"])("protects a manual Mesh citation from rotated sources (%s)",async kind=>{
   const peer = await fixture("project","bounded");
   await peer.apply(put(),"seed");

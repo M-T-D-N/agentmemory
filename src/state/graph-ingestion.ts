@@ -150,7 +150,8 @@ export async function persistGraphRecords(
           if (followers) {
             // The last member receives new extraction evidence. Insert a
             // restored peer before its surviving followers in the same journal.
-            const next = followers.find(other => ids.has(other));
+            const later = new Set(followers);
+            const next = members.find(other => later.has(other));
             if (next !== undefined) {
               members.splice(members.indexOf(id), 1);
               members.splice(members.indexOf(next), 0, id);

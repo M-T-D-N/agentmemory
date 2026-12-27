@@ -10,6 +10,7 @@ import { deleteFacetsForTargets } from "./facets.js";
 import { getSearchIndex, vectorIndexRemove, flushIndexSave } from "./search.js";
 import { locateObservations } from "../state/obs-index.js";
 import { logger } from "../logger.js";
+import { getEnvVar } from "../config.js";
 const BULK_FILTER_KEYS = ["type", "dateFrom", "dateTo", "project", "qualityBelow"];
 const BULK_CONTROL_KEYS = ["dryRun", "reason"];
 
@@ -20,9 +21,18 @@ function errorMessage(err: unknown): string {
 }
 
 async function deleteMemoryRecord(
+  sdk: IIIClient,
   kv: StateKV,
   id: string,
 ): Promise<"deleted" | "missing"> {
+  if (getEnvVar("AGENTMEMORY_REPLAY_GUARD") === "true") {
+    const result = await sdk.trigger<unknown, { success: boolean; deleted?: number; notFound?: string[] }>({
+      function_id: "mem::forget", payload: { memoryId: id },
+    });
+    if (result?.success && result.deleted === 1) return "deleted";
+    if (result?.success && result.notFound?.includes(id)) return "missing";
+    throw Error("Guarded memory deletion failed");
+  }
   if (!(await deleteMemoryUnderLock(kv, KV.memories, id))) return "missing";
   await deleteAccessLog(kv, id);
   getSearchIndex().remove(id);
@@ -97,7 +107,7 @@ export function registerGovernanceFunction(sdk: IIIClient, kv: StateKV): void {
       const failures: DeleteFailure[] = [];
       for (const id of [...new Set(data.memoryIds)]) {
         try {
-          if ((await deleteMemoryRecord(kv, id)) === "deleted") {
+          if ((await deleteMemoryRecord(sdk, kv, id)) === "deleted") {
             deletedIds.push(id);
           } else {
             unresolved.push(id);
@@ -246,7 +256,7 @@ export function registerGovernanceFunction(sdk: IIIClient, kv: StateKV): void {
       for (let i = 0; i < candidates.length; i += BATCH_SIZE) {
         const batch = candidates.slice(i, i + BATCH_SIZE);
         const results = await Promise.allSettled(
-          batch.map((mem) => deleteMemoryRecord(kv, mem.id)),
+          batch.map((mem) => deleteMemoryRecord(sdk, kv, mem.id)),
         );
         results.forEach((result, j) => {
           const mem = batch[j];

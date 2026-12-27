@@ -1,5 +1,5 @@
 import { graphArchivePending, pinGraphState } from "../state/graph-generation.js";
-import { allowsArchive, lifecycle } from "./lifecycle.js";
+import { allowsArchive, lifecycle, sessionVault } from "./lifecycle.js";
 import { persistGraphRecords, validateGraphRecords } from "../state/graph-ingestion.js";
 import { loadAgentScope, MAX_IMPORT_OBS_PER_SESSION } from "../config.js";
 import type { IIIClient } from "iii-sdk";
@@ -564,7 +564,7 @@ export function createImporter(
       if ((strategy === "replace" || importData.graphNodes?.length || importData.graphEdges?.length) &&
           await graphArchivePending(kv)) return { success: false, error: "archive_in_progress" };
       const skipHeaders = strategy === "skip" ? new Set<string>() : undefined;
-      if ((!skipHeaders || snapshot?.checkOnly) && !await allowsArchive(kv, importData, skipHeaders)) {
+      if ((!skipHeaders || snapshot?.checkOnly) && !await allowsArchive(kv, importData, skipHeaders, !!snapshot && strategy === "replace")) {
         return {success:false,error:"replay_blocked"};
       }
       if (snapshot?.checkOnly) {
@@ -669,6 +669,18 @@ export function createImporter(
 
         if (strategy === "replace") {
           const existing = replaceSessions;
+          // The archive owns its masked session header even when the
+          // replacement has no rows for that session. Keep its identity
+          // available for restore, including if replacement is interrupted.
+          const held = new Set<string>();
+          if (await kv.get(KV.lifecycle,"active")) {
+            await runChunked(existing, async s => {
+              if (await kv.get(KV.archiveRows,sessionVault(s.project,s.id))) held.add(s.id);
+            });
+            if (held.size && !await allowsArchive(kv,importData,undefined,!!snapshot)) {
+              return {success:false as const,error:"replay_blocked"};
+            }
+          }
           const obsBySession: Array<{ session: Session; obs: CompressedObservation[] }> = [];
           for (let i = 0; i < existing.length; i += IMPORT_CHUNK_SIZE) {
             const chunk = existing.slice(i, i + IMPORT_CHUNK_SIZE);
@@ -729,6 +741,10 @@ export function createImporter(
           await runChunked(existing, async (session) => {
             await kv.delete(KV.summaryRepairs, session.id);
             await kv.delete(KV.graphCoverage, session.id);
+            if (held.has(session.id)) {
+              await kv.update(KV.sessions,session.id,[{type:"set",path:"observationCount",value:0}]);
+              return;
+            }
             await kv.delete(KV.sessions, session.id);
             await removeSessionFromProjectIndex(kv, session.project, session.id).catch(() => {});
           });

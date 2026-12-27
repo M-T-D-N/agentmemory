@@ -570,7 +570,7 @@ async function graphFixture() {
     sdk.trigger("mem::archive", {
       id,
       project: "global",
-      entityType: id === "e" ? "edge" : "node",
+      entityType: id === "e" || id === "parallel" ? "edge" : "node",
       requestId: (fingerprint ? "show" : "hide") + id,
       action: fingerprint ? "restore" : "archive",
       fingerprint,
@@ -927,6 +927,7 @@ import { address, allowsArchive } from "../src/functions/lifecycle.js";
 import { registerApiTriggers } from "../src/triggers/api.js";
 import { registerVisionSearchFunctions } from "../src/functions/vision-search.js";
 import { registerGovernanceFunction } from "../src/functions/governance.js";
+import { registerEvictFunction } from "../src/functions/evict.js";
 import { recordAudit, addAuditListener } from "../src/functions/audit.js";
 import { incrementImageRef, decrementImageRef } from "../src/functions/image-refs.js";
 
@@ -1126,6 +1127,21 @@ it.each([true,false])("retains parallel membership and extraction owner on resto
   expect(await move("e",hidden.fingerprint)).toMatchObject({success:true});
   expect(await kv.get(KV.graphEdgeKey,key)).toBe(owner);
   expect(await kv.get(KV.graphMembership,members)).toEqual(before);
+});
+
+it.each(["e","parallel"])("restores both separately hidden original edges (%s hidden first)",async first=>{
+  const {kv,move} = await graphFixture();
+  const {persistGraphRecords} = await import("../src/state/graph-ingestion.js");
+  const edge = await kv.get<import("../src/types.js").GraphEdge>(KV.graphEdges,"e");
+  await persistGraphRecords(kv,[],[{...edge!,id:"parallel"}]);
+  const second = first === "e" ? "parallel" : "e";
+  const one = await move(first);
+  const two = await move(second);
+  expect([one.success,two.success]).toEqual([true,true]);
+  expect(await move(first,one.fingerprint)).toMatchObject({success:true});
+  expect(await move(second,two.fingerprint)).toMatchObject({success:true});
+  expect(await kv.get(KV.graphEdgeKey,"a|b|uses")).toBe("parallel");
+  expect(await kv.get(KV.graphMembership,JSON.stringify([KV.graphEdgeKey,"a|b|uses"]))).toMatchObject({ids:["e","parallel"]});
 });
 
 it("restores a parallel relationship that shared its key before archival", async () => {
@@ -1374,6 +1390,64 @@ it("R3 masks only private fields when retrying an interrupted observation archiv
   expect(await kv.get(KV.sessions, "s")).not.toHaveProperty("title");
   expect(await move("observation", "a", archived.fingerprint)).toMatchObject({ success: true });
   expect(await kv.get(KV.sessions, "s")).toMatchObject(updated);
+});
+
+it("keeps Codex bootable when capture refills a session during an observation hold", async () => {
+  vi.stubEnv("MAX_OBS_PER_SESSION","5000");
+  const { checkTurnCapacity } = await import("../src/functions/observe.js");
+  const {kv,move}=archiveFixture();
+  await kv.set(KV.sessions,"s",session);
+  await kv.set(scope,"a",{id:"a",sessionId:"s",title:"hidden"});
+  const hidden=await move("observation","a");
+  expect(hidden.success).toBe(true);
+  for (let i=0;i<5000;i++) await kv.set(scope,String(i),{id:String(i),sessionId:"s"});
+  const before=count(kv);
+  expect(await move("observation","a",hidden.fingerprint)).toMatchObject({success:false,error:"session_capacity"});
+  expect(count(kv)).toBe(before);
+  await kv.delete(scope,"0");
+  expect(await move("observation","a",hidden.fingerprint)).toMatchObject({success:true});
+  await checkTurnCapacity({listKeys:kv.listKeys,count:async key=>(await kv.listKeys(key)).length},5000);
+  expect(await kv.get(KV.sessions,"s")).toMatchObject({observationCount:5000});
+});
+
+it("keeps a held observation's session through stale cleanup", async () => {
+  const {kv,sdk,call,move} = archiveFixture();
+  registerEvictFunction(sdk as never,kv as never);
+  await kv.set(KV.sessions,"s",{...session,status:"completed",startedAt:"2020-01-01T00:00:00Z"});
+  await kv.set(scope,"a",{id:"a",sessionId:"s",title:"private"});
+  const hidden = await move("observation","a");
+  expect(hidden.success).toBe(true);
+  expect(await call("evict",{dryRun:true})).toMatchObject({staleSessions:0});
+  expect(await call("evict",{})).toMatchObject({staleSessions:0});
+  expect(await move("observation","a",hidden.fingerprint)).toMatchObject({success:true});
+});
+
+it.each(["single","bulk"])("guards %s governance memory deletion against backup replay", async mode => {
+  const {kv,sdk,call} = archiveFixture();
+  registerGovernanceFunction(sdk as never,kv as never);
+  const memory = {id:"m",project:"p",content:"old"};
+  await kv.set(KV.memories,"m",memory);
+  const result = mode === "single" ? await call("governance-delete",{memoryIds:["m"]})
+    : await call("governance-bulk",{project:"p"});
+  expect(result).toMatchObject({success:true,deleted:1});
+  expect(await kv.get(KV.lifecycle,address("p","memory","m"))).toMatchObject({op:expect.stringMatching(/^forget:/)});
+  expect(await allowsArchive(kv as never,{memories:[memory as never]})).toBe(false);
+});
+
+it.each(["a","b"])("keeps newer metadata across overlapping holds (%s first)",async first=>{
+  const {kv,move}=archiveFixture();
+  await kv.set(KV.sessions,"s",{...session,observationCount:2,title:"old"});
+  for (const id of ["a","b"]) await kv.set(scope,id,{id,sessionId:"s",title:id});
+  const a=await move("observation","a");
+  await kv.set(KV.sessions,"s",{...await kv.get<typeof session>(KV.sessions,"s"),title:"new"});
+  await kv.set(KV.summaries,"s",{sessionId:"s",text:"new"});
+  const b=await move("observation","b");
+  for (const id of first === "a" ? ["a","b"] : ["b","a"]) {
+    expect(await move("observation",id,(id === "a" ? a : b).fingerprint)).toMatchObject({success:true});
+    if (id === first) expect(await kv.get(KV.summaries,"s")).toBeNull();
+  }
+  expect(await kv.get(KV.sessions,"s")).toMatchObject({title:"new"});
+  expect(await kv.get(KV.summaries,"s")).toMatchObject({text:"new"});
 });
 
 it.each(["a","b"])("PR4-FIX-4 restores session metadata only after both observations (%s first)",async first=>{

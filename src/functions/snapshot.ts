@@ -540,7 +540,7 @@ export function registerSnapshotFunction(
       const invalid = await validateTurnTextData(archive.observations, archive.turnTextData, archive.loadTurnText);
       if (invalid) return { success: false, error: invalid };
       if (await graphArchivePending(kv)) return { success: false, error: "archive_in_progress" };
-      if (!await allowsArchive(kv,archive)) return {success:false,error:"replay_blocked"};
+      if (!await allowsArchive(kv,archive,undefined,true)) return {success:false,error:"replay_blocked"};
       const refusal = replaceRefusal(archive);
       if (refusal) return { success: false, error: `${refusal} Nothing was changed.` };
       const counts = archiveCounts(archive);

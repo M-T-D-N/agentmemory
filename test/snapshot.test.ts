@@ -300,6 +300,39 @@ describe("Snapshot Functions", () => {
     expect(Array.isArray(result.snapshots)).toBe(true);
   });
 
+  it("can replace unrelated data and undo it without stranding an observation archive", async () => {
+    const { registerRememberFunction } = await import("../src/functions/remember.js");
+    registerRememberFunction(sdk as never,kv as never);
+    const move = (fingerprint?:string) => sdk.trigger("mem::archive", {
+      entityType:"observation", project:"test", sessionId:"ses_1", id:"held",
+      action:fingerprint ? "restore" : "archive", requestId:fingerprint ? "show" : "hide", fingerprint,
+    }) as Promise<{success:boolean;fingerprint:string}>;
+    const bucket = KV.observations("ses_1");
+    await kv.set(bucket,"held",{id:"held",sessionId:"ses_1",title:"hidden"});
+    const hidden = await move();
+    expect(hidden.success).toBe(true);
+    const state = () => vi.mocked(writeFileSync).mock.calls.filter(([path])=>String(path).endsWith("state.json")).at(-1)![1] as string;
+    expect(await sdk.trigger("mem::snapshot-create",{})).toMatchObject({success:true});
+    const target = JSON.parse(state());
+    target.sessions = [];
+    target.observations = {};
+    target.memories = [];
+    target.counts.sessions = target.counts.memories = 0;
+    const replace = async (data:string) => {
+      snapshotContent.mockReturnValueOnce(data).mockImplementationOnce(state);
+      const result = await sdk.trigger("mem::snapshot-restore",{commitHash:"abc1234",mode:"replace",force:true});
+      expect(result,JSON.stringify(result)).toMatchObject({success:true});
+    };
+    await replace(JSON.stringify(target));
+    expect(await kv.get(KV.memories,"mem_1")).toBeNull();
+    expect(await kv.get(bucket,"held")).toBeNull();
+    await replace(state());
+    expect(await kv.get(KV.memories,"mem_1")).toMatchObject({id:"mem_1"});
+    expect(await kv.get(bucket,"held")).toBeNull();
+    expect(await move(hidden.fingerprint)).toMatchObject({success:true});
+    expect(await kv.get(bucket,"held")).toMatchObject({title:"hidden"});
+  });
+
   it("snapshot-restore requires commitHash", async () => {
     const result = (await sdk.trigger("mem::snapshot-restore", {})) as {
       success: boolean;

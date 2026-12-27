@@ -87,7 +87,7 @@ export interface ObservationVault {
 export const sessionVault = (project: string, sid: string) => address(project, "metadata", sid);
 export const imageVault = (vault: string, image: string) => digest(["owner", vault, image]);
 
-export async function allowsArchive(kv: StateKV, data: Partial<ExportData>, skipHeaders?: Set<string>) {
+export async function allowsArchive(kv: StateKV, data: Partial<ExportData>, skipHeaders?: Set<string>, snapshotReplace = false) {
   if (!(await kv.get(KV.lifecycle, "active"))) return true;
   if (data.facets?.length) {
     // Collection pages may carry tags without their target rows. A manifest
@@ -119,10 +119,13 @@ export async function allowsArchive(kv: StateKV, data: Partial<ExportData>, skip
     if (await reserved(s.id, s.project ?? "")) {
       // Only the surviving header is a no-op. Keep checking every incoming
       // observation and summary against its own reservation below.
-      if (!skipHeaders) return false;
       const live = await kv.get<Session>(KV.sessions, s.id);
       if (!live || live.project !== s.project) return false;
-      skipHeaders.add(s.id);
+      // An undo snapshot contains the visible (masked) header. Only its
+      // derived count may differ after replacing the visible observations.
+      if (skipHeaders) skipHeaders.add(s.id);
+      else if (!snapshotReplace ||
+          digest({ ...live, observationCount: 0 }) !== digest({ ...s, observationCount: 0 })) return false;
     }
     owners.set(s.id, s.project ?? "");
   }

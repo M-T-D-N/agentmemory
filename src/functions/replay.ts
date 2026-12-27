@@ -16,6 +16,7 @@ import type { StateKV } from "../state/kv.js";
 import { KV, fingerprintId } from "../state/schema.js";
 import { addSessionToProjectIndex } from "../state/session-index.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
+import { allowsArchive } from "./lifecycle.js";
 import { parseJsonlText } from "../replay/jsonl-parser.js";
 import { checkPayloadFrameSize } from "../state/frame-guard.js";
 import { reinforceLesson, resetLessonIndex, withProjectLesson } from "./lessons.js";
@@ -470,6 +471,12 @@ export function registerReplayFunctions(sdk: IIIClient, kv: StateKV): void {
             observationCount: 0,
             tags: ["jsonl-import"],
           };
+          // Transcript replay writes the session header as well as its rows.
+          // Check both under the observation lock, before mutating either.
+          if (!await allowsArchive(kv, {
+            sessions: [{ ...sessionRow, id: parsed.sessionId }],
+            observations: { [parsed.sessionId]: planned.observations },
+          })) return {success:false as const,error:"replay_blocked"};
           sessionRow.id ||= parsed.sessionId;
           const knownIds = new Set(existingRows.map((row) => row.id));
           const added = planned.observations.filter((obs) => !knownIds.has(obs.id)).length;

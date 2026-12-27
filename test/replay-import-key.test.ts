@@ -149,6 +149,27 @@ describe("import-jsonl re-key on parsed.sessionId", () => {
     expect((sessionWrites.at(-1)!.value as any).id).toBe("sess-no-id");
   });
 
+  it.each(["hidden","deleted"])("refuses transcript replay before writing a %s observation or its session", async reason => {
+    const { address } = await import("../src/functions/lifecycle.js");
+    writeFixture("sess-held", undefined, "Private prompt");
+    const kv = mockKV();
+    const sdk = mockSdk(kv);
+    registerReplayFunctions(sdk,kv as never);
+    const replay = () => sdk.trigger("mem::replay::import-jsonl",{path:tmpRoot});
+    await replay();
+    const bucket = KV.observations("sess-held");
+    const [row] = await kv.list<{id:string}>(bucket);
+    const owner = await kv.get<{project:string}>(KV.sessions,"sess-held");
+    await kv.delete(bucket,row.id);
+    await kv.set(KV.lifecycle,"active",true);
+    await kv.set(KV.lifecycle,address(owner!.project,"observation",row.id,"sess-held"),
+      reason === "hidden" ? {phase:"hidden"} : {op:"forget:fixture"});
+    const before = kv.getSetCalls().length;
+    expect(await replay()).toMatchObject({success:false,error:"replay_blocked"});
+    expect(kv.getSetCalls()).toHaveLength(before);
+    expect(await kv.get(bucket,row.id)).toBeNull();
+  });
+
   it("names a new import after the first line of its prompt, as live capture does", async () => {
     writeFixture("sess-named", undefined, "Fix the login redirect\nAdd a regression test");
     const kv = mockKV();

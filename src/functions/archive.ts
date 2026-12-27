@@ -10,6 +10,7 @@ import type {
 } from "../types.js";
 import type { StateKV } from "../state/kv.js";
 import { KV } from "../state/schema.js";
+import { codexTurnsEnabled, MAX_IMPORT_OBS_PER_SESSION } from "../config.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { assertGraphWritable, getGraphGeneration, GRAPH_TRANSITION, pinGraphState } from "../state/graph-generation.js";
 import { createGraphIndexReader } from "../state/graph-retrieval-index.js";
@@ -50,6 +51,33 @@ function endpointIdentity(node: GraphNode) {
   return { id: node.id, project, identity: digest([node.id, project, node.type, node.name, node.createdAt]) };
 }
 
+const edgeIdentity = (edge: GraphEdge) =>
+  digest([edge.id, graphOwnerProject(edge), edge.sourceNodeId, edge.targetNodeId, edge.type, edge.createdAt]);
+
+// If two peers are hidden separately, only the first still sees both
+// members in the live index. Carry its reciprocal proof into the second
+// manifest so either restore order works. Never admit a new key collision.
+async function hiddenPeers(kv: StateKV) {
+  const peers = new Map<string, Array<{ row: Row; vault: string }>>();
+  if (!await kv.get(KV.lifecycle, "active")) return peers;
+  for (const key of await kv.listKeys(KV.lifecycle)) {
+    if (!/^[a-f0-9]{64}$/.test(key)) continue;
+    const m = await kv.get<Manifest>(KV.lifecycle,key);
+    if (m?.phase !== "hidden") continue;
+    const record = (row: Row, vault: string) => {
+      for (const peer of row.parallelEdges ?? []) {
+        const list = peers.get(peer) ?? [];
+        list.push({ row, vault });
+        peers.set(peer,list);
+      }
+    };
+    for (const row of m.rows) if (row.scope === KV.graphEdges)
+      record(row,digest([key,m.fingerprint,row.scope,row.id]));
+    for (const {row,vault} of m.deferred ?? []) if (row.scope === KV.graphEdges) record(row,vault);
+  }
+  return peers;
+}
+
 async function parallelEdges(kv: StateKV, edge: GraphEdge) {
   const keys = [`${edge.sourceNodeId}|${edge.targetNodeId}|${edge.type}`];
   if (edge.type === "related_to") keys.push(`${edge.targetNodeId}|${edge.sourceNodeId}|${edge.type}`);
@@ -74,7 +102,7 @@ async function parallelEdges(kv: StateKV, edge: GraphEdge) {
   for (const id of ids) {
     const other = await kv.get<GraphEdge>(KV.graphEdges, id);
     if (!other || other.id !== id) return conflict();
-    identities.push(digest([id, graphOwnerProject(other), other.sourceNodeId, other.targetNodeId, other.type, other.createdAt]));
+    identities.push(edgeIdentity(other));
   }
   return { identities: identities.sort(), followers };
 }
@@ -82,6 +110,7 @@ async function parallelEdges(kv: StateKV, edge: GraphEdge) {
 async function resolveRows(kv: StateKV, d: Input, sid: string) {
   const rows: Row[] = [];
   const endpoints = new Map<string, ReturnType<typeof endpointIdentity>>();
+  let hidden: Awaited<ReturnType<typeof hiddenPeers>> | undefined;
   const add = async (scope: string, id: string, required = false, mask?: unknown) => {
     const value = await kv.get(scope, id);
     if (value === null) {
@@ -93,6 +122,15 @@ async function resolveRows(kv: StateKV, d: Input, sid: string) {
       const edge = value as GraphEdge;
       if (scope === KV.graphEdges && !edge.stale && edge.isLatest !== false) {
         const peers = await parallelEdges(kv, edge);
+        hidden ??= await hiddenPeers(kv);
+        for (const {row: peer, vault} of hidden.get(edgeIdentity(edge)) ?? []) {
+          const other = await kv.get<GraphEdge>(KV.archiveRows,vault);
+          if (!other || digest(other) !== peer.hash) return conflict();
+          peers.identities.push(edgeIdentity(other));
+          if (edge.sourceNodeId === other.sourceNodeId && edge.targetNodeId === other.targetNodeId &&
+              !peer.edgeFollowers?.includes(edge.id)) peers.followers.push(other.id);
+        }
+        peers.identities.sort();
         if (peers.identities.length) row.parallelEdges = peers.identities;
         if (peers.followers.length) row.edgeFollowers = peers.followers;
       }
@@ -282,9 +320,14 @@ async function transition(root: StateKV, d: Input, sid: string) {
     (await kv.get(KV.lifecycle, address(d.project, "session", sid)))
   )
     return conflict();
-  if (sid && d.entityType === "session") {
+  if (sid && (d.entityType === "session" || (restoring && codexTurnsEnabled()))) {
     const expected = new Set(rows.filter((row) => row.scope === bucket).map((row) => row.id));
-    if ((await kv.listKeys(bucket)).some((key) => !expected.has(key))) return conflict();
+    const live = await kv.listKeys(bucket);
+    if (d.entityType === "session" && live.some(key => !expected.has(key))) return conflict();
+    // Capture can fill a vacated slot. Count the union under obs:<sid>
+    // before publishing a restore, including retries after a lost reply.
+    if (restoring && codexTurnsEnabled() && new Set([...live, ...expected]).size > MAX_IMPORT_OBS_PER_SESSION)
+      return { success: false, error: "session_capacity" };
   }
   if (graph) await kv.get(KV.graphSnapshot, "current"); // Recover interrupted journal before preflight.
   const header = rows.find((r) => r.scope === KV.sessions);
@@ -429,10 +472,15 @@ async function transition(root: StateKV, d: Input, sid: string) {
   await kv.set(KV.lifecycle, id, { ...state, at, input, phase: restoring ? "restoring" : "moving",
     ...(restoring ? { restoringGeneration: generation } : {}) });
   if (d.entityType === "observation" && !restoring && !shared?.holders.includes(id)) {
-    const original = shared ?? {
-      header: items.find(item => item.row.scope === KV.sessions)!.value as Session,
-      summary: items.find(item => item.row.scope === KV.summaries)?.value ?? null,
-      holders: [],
+    // A later archive can mask a new title or summary written while the
+    // first observation was hidden. Keep the most recent visible version
+    // of each, without clearing a forget invalidation or losing holders.
+    const header = items.find(item => item.row.scope === KV.sessions)!.value as Session;
+    const original = {
+      ...shared,
+      header: shared && digest(metadata(header)) === digest({}) ? shared.header : header,
+      summary: items.find(item => item.row.scope === KV.summaries)?.value ?? shared?.summary ?? null,
+      holders: shared?.holders ?? [],
     };
     await kv.set(KV.archiveRows, sharedKey, { ...original, holders: [...original.holders, id] });
   }

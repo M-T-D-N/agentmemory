@@ -14,21 +14,30 @@ export const allSources = () => getGraphProvenance() === "all";
 export const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 // Keep one extra window of displaced receipts for replay detection. A
 // repeated older batch must not promote a rotated ID on its second pass.
-export function mergeAdditions(prior: Row, b: Row["sourceAdditions"], liveIds?: Iterable<string>) {
-  const merged = { ...prior.retiredSourceAdditions, ...prior.sourceAdditions };
-  for (const [key, at] of Object.entries(b ?? {})) merged[key] = Math.max(merged[key] ?? 0, at);
-  const entries = Object.entries(merged);
-  if (entries.length <= 32) return { sourceAdditions: merged };
-  const live = new Set<string>();
-  if (liveIds) for (const id of liveIds) {
-    const key = digest(id);
-    if (merged[key] !== undefined) live.add(key);
+export function mergeAdditions(prior: Row, incoming: Pick<Row,"sourceAdditions" | "retiredSourceAdditions">, liveIds?: Iterable<string>) {
+  const combine = (field: "sourceAdditions" | "retiredSourceAdditions") => {
+    const ledger = { ...prior[field] };
+    for (const [key, at] of Object.entries(incoming[field] ?? {})) ledger[key] = Math.max(ledger[key] ?? 0, at);
+    return ledger;
+  };
+  const active = combine("sourceAdditions");
+  const retired = combine("retiredSourceAdditions");
+  const live = liveIds && new Set(Array.from(liveIds, digest));
+  // Classify before applying either cap. Only a newer manual addition
+  // can supersede a retirement, even when the old ID reappears in a batch.
+  for (const [key, at] of Object.entries(active)) {
+    if ((live && !live.has(key)) || (retired[key] ?? -1) >= at) {
+      retired[key] = Math.max(retired[key] ?? 0, at);
+      delete active[key];
+    } else delete retired[key];
   }
-  entries.sort(([a,x],[b,y]) =>
-    Number(live.has(b)) - Number(live.has(a)) || y - x || (a < b ? -1 : a > b ? 1 : 0));
+  const ranked = (ledger: Record<string, number>) => Object.entries(ledger)
+    .sort(([a,x],[b,y]) => y - x || (a < b ? -1 : a > b ? 1 : 0));
+  const entries = ranked(active);
+  for (const [key, at] of entries.slice(32)) retired[key] = at;
   return {
     sourceAdditions: Object.fromEntries(entries.slice(0,32)),
-    retiredSourceAdditions: Object.fromEntries(entries.slice(32,64)),
+    retiredSourceAdditions: Object.keys(retired).length ? Object.fromEntries(ranked(retired).slice(0,32)) : undefined,
   };
 }
 export const sourceIsActive = (revisions: Row["sourceRevisions"], id: string) =>

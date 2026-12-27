@@ -148,9 +148,17 @@ async function plan(kv: StateKV, data: GraphEdit, refs: ObservationRef[]) {
       if (old) {
         const added = ids.filter(id => !next.sourceObservationIds.includes(id));
         if (added.length) {
+          // A remote clock can be ahead. A manual re-add must outrank the
+          // last observed receipt for this citation, even in the same ms.
+          const sourceAdditions: Record<string, number> = {};
+          for (const id of added) {
+            const key = digest(id);
+            const last = Math.max(next.sourceAdditions?.[key] ?? -1, next.retiredSourceAdditions?.[key] ?? -1);
+            if (last >= Number.MAX_SAFE_INTEGER) return null;
+            sourceAdditions[key] = Math.max(Date.parse(createdAt), last + 1);
+          }
           markEvidenceChange(next);
-          const receipts = mergeAdditions(next,
-            Object.fromEntries(added.map(id => [digest(id), Date.parse(createdAt)])),
+          const receipts = mergeAdditions(next, { sourceAdditions },
             allSources() ? undefined : [...next.sourceObservationIds, ...added]);
           next.sourceAdditions = receipts.sourceAdditions;
           if (receipts.retiredSourceAdditions) next.retiredSourceAdditions = receipts.retiredSourceAdditions;

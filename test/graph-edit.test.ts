@@ -142,6 +142,42 @@ it.each(["bounded","all"])("does not reverse an unseen peer retraction with a fi
   expect((await b.read()).node?.sourceObservationIds).toContain("2");
 });
 
+it.each(["equal","older"])("relays retirement-only changes before a stale Mesh batch (%s)",async age=>{
+  const peer = await fixture("project","bounded");
+  await peer.apply(put(),"seed");
+  const batch = await meshGraphDelta(peer.kv,0,true,true);
+  const rows = [...batch.graphNodes,...batch.graphEdges];
+  const sync = () => persistGraphRecords(peer.kv,batch.graphNodes,batch.graphEdges,
+    {mode:"lww",graphScope:"project"});
+  const local = Array.from({length:32},(_,i)=>"ordinary-"+i);
+  for (const row of rows) {
+    row.sourceObservationIds = local;
+    row.sourceAdditions = { [digest(local[31])]: 120 };
+    row.updatedAt = "2099-01-01";
+  }
+  await sync();
+  for (const row of rows) {
+    if(age==="older") row.updatedAt = "2024-02-01";
+    row.retiredSourceAdditions = { [digest("gone")]: 300 };
+  }
+  await sync();
+  const relay = await meshGraphDelta(peer.kv,0,true,true);
+  for(const row of [...relay.graphNodes,...relay.graphEdges]){
+    expect(row.retiredSourceAdditions?.[digest("gone")]).toBe(300);
+    expect(row.sourceAdditions?.[digest("gone")]).toBeUndefined();
+    expect(row.evidenceUpdatedAt).toBeTruthy();
+  }
+  expect(await sync()).toMatchObject({nodesWritten:0,edgesWritten:0});
+  for(const row of rows){
+    delete row.retiredSourceAdditions;
+    row.sourceAdditions = { [digest("gone")]: 299 };
+    row.sourceObservationIds = ["gone"];
+  }
+  expect(await sync()).toMatchObject({nodesWritten:0,edgesWritten:0});
+  const after = await peer.read();
+  for(const row of [after.edge,after.node]) expect(row?.sourceObservationIds).toEqual(local);
+});
+
 it.each(["ordinary","replayed","newer"])("protects a manual Mesh citation from rotated sources (%s)",async kind=>{
   const peer = await fixture("project","bounded");
   await peer.apply(put(),"seed");
@@ -175,13 +211,34 @@ it.each(["ordinary","replayed","newer"])("protects a manual Mesh citation from r
   expect(await sync()).toMatchObject({nodesWritten:0,edgesWritten:0});
 });
 
-it.each(["equal","newer","rotated"])("admits additions once into a full bounded %s peer without pinning them",async age=>{
+it("rejects an exhausted citation clock before making any changes",async()=>{
+  const peer = await fixture("project","bounded");
+  await peer.apply({...put(),observationRefs:[ref("2")]},"original");
+  const batch = await meshGraphDelta(peer.kv,0,true,true);
+  for (const row of batch.graphEdges) {
+    row.sourceAdditions = {};
+    row.retiredSourceAdditions = { [digest("1")]: Number.MAX_SAFE_INTEGER };
+  }
+  await persistGraphRecords(peer.kv,batch.graphNodes,batch.graphEdges,{mode:"lww",graphScope:"project"});
+  const before = peer.writes().length;
+  expect(await peer.edit(put())).toMatchObject({success:false});
+  expect(peer.writes()).toHaveLength(before);
+});
+
+it.each(["equal","newer","rotated","ahead"])("admits additions once into a full bounded %s peer without pinning them",async age=>{
   const a = await fixture("project","bounded");
   const b = await fixture("project","bounded");
   await a.apply({...put(),observationRefs:[ref("2")]},"original");
   const seed = await meshGraphDelta(a.kv,0,true,true);
   const sync = (batch:typeof seed) => persistGraphRecords(b.kv,batch.graphNodes,batch.graphEdges,
     {mode:"lww",graphScope:"project"});
+  if (age==="ahead") {
+    for (const row of [...seed.graphNodes,...seed.graphEdges]) {
+      row.sourceAdditions = {};
+      row.retiredSourceAdditions = { [digest("1")]: Date.parse("2099-01-01") };
+    }
+    await persistGraphRecords(a.kv,seed.graphNodes,seed.graphEdges,{mode:"lww",graphScope:"project"});
+  }
   for (const row of [...seed.graphNodes,...seed.graphEdges]) {
     row.sourceObservationIds = Array.from({length:32},(_,i)=>"local-"+i);
     if (age==="rotated") {
@@ -202,6 +259,7 @@ it.each(["equal","newer","rotated"])("admits additions once into a full bounded 
     expect(Object.keys(row.sourceAdditions!).length).toBeLessThanOrEqual(32);
     expect(row.sourceObservationIds).not.toContain("2");
     if (age==="newer") expect(row.updatedAt).toBe("2099-01-01");
+    if (age==="ahead") expect(row.sourceAdditions![digest("1")]).toBe(Date.parse("2099-01-01")+1);
     const fresh = Array.from({length:32},(_,i)=>"fresh-"+i);
     expect(boundSources(row.sourceObservationIds,fresh,row.sourceRevisions)).toEqual(fresh);
   }

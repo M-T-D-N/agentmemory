@@ -354,7 +354,7 @@ export async function persistGraphRecords(
             // An ordinary extraction can mention a previously rotated ID.
             // Only an actual new receipt competes for a receiver slot.
             const receipts = old.sourceAdditions || incoming.sourceAdditions
-              ? mergeAdditions(old, incoming.sourceAdditions, full ? undefined :
+              ? mergeAdditions(old, incoming, full ? undefined :
                   [...previousIds, ...(receiverLast ? incomingIds.filter(fresh) : incomingIds)].filter(keepSource))
               : undefined;
             const additions = receipts?.sourceAdditions;
@@ -382,7 +382,11 @@ export async function persistGraphRecords(
             if (!receipts?.retiredSourceAdditions) delete row.retiredSourceAdditions;
             // A backup can add evidence after a mesh checkpoint without
             // superseding the receiving peer's newer metadata.
-            const added = changedRevision || (additions && Object.keys(additions).some(key =>
+            // Moving an already known receipt after local extraction is not
+            // a peer update. Only advance the evidence clock on new history.
+            const retiredChanged = Object.entries(receipts?.retiredSourceAdditions ?? {}).some(([key, at]) =>
+              at > seenAt(key) || (incoming.retiredSourceAdditions?.[key] === at && old.sourceAdditions?.[key] === at));
+            const added = changedRevision || retiredChanged || (additions && Object.keys(additions).some(key =>
               additions[key] > seenAt(key))) || (full && !corrected ? ids.length > previous.size :
               row.sourceObservationIds.some(id => !previous.has(id)));
             if (evidenceOnly && !closingLww && !added) { result[`${count}Skipped`]++; continue; }

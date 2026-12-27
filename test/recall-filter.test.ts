@@ -646,6 +646,88 @@ it.each(["outside", "archived", "session", "split", "extra", "larger"])("checks 
   }
 }, 20000);
 
+it.each([
+  { groups: 3, shared: false, names: ["dense"] },
+  { groups: 4, shared: false, names: ["dense"] },
+  { groups: 4, shared: true, names: ["noise", "dense"] },
+  { groups: 4, shared: false, names: ["dense", "noise"] },
+  { groups: 4, shared: false, names: ["dense"], distinct: true },
+  { groups: 3, shared: true, names: ["dense"], distinct: true },
+  { groups: 4, shared: true, names: ["dense"], distinct: true },
+  { groups: 4, shared: true, names: ["noise","dense"], distinct: true },
+])("finds the last authorized exact citation among rejected partials ($groups, $shared, $names, $distinct)", async ({groups, shared, names, distinct}) => {
+  const { kv, calls } = createGraphIndexState();
+  await initializeGraphIndex(kv, { status: "ready" });
+  await kv.set(KV.lifecycle, "active", true);
+  for (const sid of ["s", "outside"]) await kv.set(KV.sessions, sid, { id: sid, project: sid });
+  const add = (id: string, name: string, sourceObservationIds: string[]) =>
+    kv.set(KV.graphNodes, id, { id, name, type: "concept", properties: {}, createdAt: stamp, sourceObservationIds });
+  const owner = (id: string) => id === "obs_ok" ? "s" : distinct && !id.startsWith("obs_partial") && id !== "obs_shared" ? id : "outside";
+  for (const id of ["a", "b", "c", "d"].slice(0, groups)) {
+    const ids = Array.from({ length: 32 }, (_, i) => "obs_" + id + "_" + i);
+    // The middle citation on the final node is last in the two-ended rotation.
+    if (id === (groups === 4 ? "d" : "c")) ids[16] = "obs_ok";
+    for (const obs of ids) {
+      if (distinct && obs !== "obs_ok") await kv.set(KV.sessions,obs,{id:obs,project:"outside"});
+      await kv.set(KV.observations(owner(obs)), obs, row(obs, "user", owner(obs)));
+    }
+    await add(id, "dense", ids);
+  }
+  for (let i = 0; i < 128; i++) {
+    const obs = shared ? "obs_shared" : "obs_partial_" + i;
+    if (!shared || !i) await kv.set(KV.observations("outside"), obs, row(obs, "user", "outside"));
+    for (const term of names) await add(term + i, term + "-" + i, [obs]);
+  }
+  const query = new GraphRetrieval(kv, () => "observation", owner).createQuery(
+    async (_row, sid, read) => (await read<{ project: string }>(KV.sessions, sid))?.project === "s",
+  );
+  const before = calls.length;
+  expect((await query.searchByEntities(names, 1, 5)).map(hit => hit.obsId)).toEqual(["obs_ok"]);
+  expect(calls.length - before).toBeLessThanOrEqual(514);
+}, 20000);
+
+it("keeps a failed session hint isolated to its own graph citation", async () => {
+  const {kv} = createGraphIndexState();
+  await initializeGraphIndex(kv,{status:"ready"});
+  await kv.set(KV.observations("s"),"obs_ok",row("obs_ok","user"));
+  await kv.set(KV.graphNodes,"a",{id:"a",name:"dense",type:"concept",createdAt:stamp,
+    properties:{},sourceObservationIds:["obs_broken","obs_ok"]});
+  const query = new GraphRetrieval(kv,()=>"observation", id=>{
+    if (id==="obs_broken") throw Error("owner unavailable");
+    return "s";
+  }).createQuery();
+  expect((await query.searchByEntities(["dense"],1,5)).map(hit=>hit.obsId)).toEqual(["obs_ok"]);
+});
+
+it.each([0, 57, 115].flatMap(position => [true,false].map(distinct => ({position, distinct}))))(
+  "charges a shared rejected citation once while searching for partial hit $position (distinct $distinct)", async ({position,distinct}) => {
+  const {kv,calls} = createGraphIndexState();
+  await initializeGraphIndex(kv,{status:"ready"});
+  await kv.set(KV.lifecycle,"active",true);
+  const add = async (id:string,name:string,ids:string[]) =>
+    kv.set(KV.graphNodes,id,{id,name,type:"concept",properties:{},createdAt:stamp,sourceObservationIds:ids});
+  for (const sid of ["s","outside"]) await kv.set(KV.sessions,sid,{id:sid,project:sid});
+  const owner = (id:string) => id==="obs_ok" ? "s" : distinct && id!=="obs_shared" ? id : "outside";
+  const seed = async (obs:string) => {
+    if (owner(obs)===obs) await kv.set(KV.sessions,obs,{id:obs,project:"outside"});
+    await kv.set(KV.observations(owner(obs)), obs, row(obs,"user",owner(obs)));
+  };
+  await seed("obs_ok");
+  await seed("obs_shared");
+  for(let i=0; i<116; i++)
+    await add("partial"+i, i===position ? "dense-hit" : "dense-z"+i, [i===position ? "obs_ok" : "obs_shared"]);
+  for(const id of ["a","b","c","d"]) {
+    const ids=Array.from({length:32},(_,i)=>"obs_"+id+"_"+i);
+    for (const obs of ids) await seed(obs);
+    await add(id,"dense",ids);
+  }
+  const query = new GraphRetrieval(kv,()=>"observation",owner).createQuery(
+    async (_row,sid,read)=>(await read<{project:string}>(KV.sessions,sid))?.project==="s");
+  const before=calls.length;
+  expect((await query.searchByEntities(["dense"],1,5)).map(hit=>hit.obsId)).toEqual(["obs_ok"]);
+  expect(calls.length-before).toBeLessThanOrEqual(514);
+});
+
 it.each([0, 16, 32, 60, 96, 108])("keeps partial recall independent of insertion order (position %i)", async position => {
   const {kv,calls}=createGraphIndexState();
   await initializeGraphIndex(kv,{status:"ready"});
@@ -905,7 +987,11 @@ it("retains verified versions across topics and fills past cached prompt hits", 
   await kv.set(KV.sessions,"s",{id:"s",project:"p"});
   const hits = Array.from({length:7},(_,i)=>({observation:{...row("obs_"+i),narrative:"text"+i},sessionId:"s",layer:"observation"}));
   for(const h of hits) await kv.set(KV.observations("s"),h.observation.id,h.observation);
-  const ask = async (turnId:string, list:typeof hits) => (await promptContext(kv as never,list as never,"p",{sessionId:"s",turnId})).context;
+  const ask = async (turnId:string, list:typeof hits) => {
+    const result = await promptContext(kv as never,list as never,"p",{sessionId:"s",turnId});
+    if (!result) throw Error("missing prompt context for " + turnId);
+    return result.context;
+  };
   expect(await ask("a",hits.slice(0,5))).toContain("text4");
   expect.soft(await ask("b",hits)).toBe("text5\n\ntext6");
   await ask("c",hits.slice(6));

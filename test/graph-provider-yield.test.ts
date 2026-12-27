@@ -406,6 +406,82 @@ it("rearms an interrupted admission if a long grant consumed its timer", async()
   expect(run.mock.calls.map(c=>c[1].sessionId)).toEqual(["a","b"]);
 });
 
+it.each([1, 2])("retries stop ownership read %i without losing the grant on restart", async pass => {
+  const f = await setup(provider());
+  await f.add("s", "a");
+  const {owner} = await f.grant("s");
+  registerEventTriggers(f.sdk as never, f.kv);
+  f.handlers.set("mem::summarize", async () => ({success:true}));
+  const extract = f.handlers.get("mem::graph-extract")!;
+  const get = f.kv.get.bind(f.kv);
+  let inside = false, reads = 0;
+  f.handlers.set("mem::graph-extract", async data => {
+    inside = true;
+    try { return await extract(data); } finally { inside = false; }
+  });
+  f.kv.get = async <T>(scope:string,id:string) => {
+    if (inside && scope === KV.sessions && id === "s" && ++reads === pass) throw Error("owner unavailable");
+    return get<T>(scope,id);
+  };
+  await f.handlers.get("event::session::stopped")!({sessionId:"s",graphInstanceId:owner,skipConsolidation:true});
+  expect(reads).toBeGreaterThan(pass);
+  stops.pop()!();
+  const fn = vi.fn().mockResolvedValue(answer);
+  const resumed = await setup(provider(fn),f.state);
+  await vi.advanceTimersByTimeAsync(6000);
+  expect((await resumed.coverage("s"))?.observations.a?.llm).toBe(true);
+  expect(fn).toHaveBeenCalledTimes(1);
+});
+
+it.each([1, 2])("persists owner-bound stops across a continuing read outage at check %i", async pass => {
+  const f = await setup(provider());
+  await f.add("s","a");
+  const current = await f.grant("s");
+  const get = f.kv.get.bind(f.kv);
+  let reads=0;
+  f.kv.get = async <T>(scope:string,id:string) => {
+    if (scope === KV.sessions && id === "s" && ++reads >= pass) throw Error("offline");
+    return get<T>(scope,id);
+  };
+  const extract = f.handlers.get("mem::graph-extract")!;
+  for (const owner of [current.owner, "retired"]) {
+    expect(await extract({sessionId:"s",graphInstanceId:owner,enqueue:true})).toMatchObject({queued:true});
+  }
+  const pending = await get(KV.graphControl,"admissions:"+queueKey);
+  expect(pending).toEqual(expect.arrayContaining([expect.objectContaining({owner:current.owner})]));
+  stops.pop()!();
+  f.kv.get = get;
+  const fn = vi.fn().mockResolvedValue(answer);
+  const resumed = await setup(provider(fn), f.state);
+  await vi.advanceTimersByTimeAsync(6000);
+  expect((await resumed.coverage("s"))?.observations.a?.llm).toBe(true);
+  expect(fn).toHaveBeenCalledTimes(1);
+  expect(await get(KV.graphControl,"admissions:"+queueKey)).toBeNull();
+});
+
+it("rejects a persisted stop if the owner was replaced during the read outage", async () => {
+  const f = await setup(provider());
+  await f.add("s","a");
+  const prior = await f.grant("s");
+  const get = f.kv.get.bind(f.kv);
+  f.kv.get = async <T>(scope:string,id:string) => {
+    if (scope === KV.sessions) throw Error("owner unavailable");
+    return get<T>(scope,id);
+  };
+  expect(await f.handlers.get("mem::graph-extract")!({
+    sessionId:"s",graphInstanceId:prior.owner,enqueue:true,
+  })).toMatchObject({queued:true});
+  stops.pop()!();
+  f.kv.get = get;
+  await f.kv.set(KV.sessions,"s",{id:"s",project:"p",graphInstanceId:"replacement"});
+  const fn = vi.fn().mockResolvedValue(answer);
+  const resumed = await setup(provider(fn), f.state);
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(fn).not.toHaveBeenCalled();
+  expect(await resumed.coverage("s")).toBeNull();
+  expect(await get(KV.graphControl,"admissions:"+queueKey)).toBeNull();
+});
+
 it("recovers a stop across restart after both admission reads fail without losing queued peers",async()=>{
   const f=await setup(provider());
   await f.add("s","a");
@@ -1377,16 +1453,37 @@ it.each(["low", "cap"])("R7 keeps recovery inputs after failed admission under %
   expect(await f.evict()).toMatchObject({ staleSessions: 1 });
 });
 
-it.each(["queued", "admission failed"])("R7 enforces the cap past protected observations (%s)", async mode => {
+it.each(["queued", "admission failed"])("R7 keeps deferred recovery from displacing higher-ranked rows (%s)", async mode => {
   const f = await recoveryFixture();
   if (mode !== "queued") f.handlers.set("mem::graph-extract", async () => { throw Error("no queue"); });
   await f.add("other", "c", "d");
   await f.kv.update(KV.observations("other"), "c", [{ type: "set", path: "importance", value: 4 }]);
   await f.kv.update(KV.observations("other"), "d", [{ type: "set", path: "importance", value: 5 }]);
   await f.kv.set(KV.config, "eviction", { maxObservationsPerProject: 3 });
+  const evict = f.handlers.get("mem::evict")!;
+  for (const dryRun of [true, false, true]) {
+    expect(await evict({dryRun})).toMatchObject({ staleSessions:0, capEvictions:0 });
+    expect(await f.kv.list(KV.observations("other"))).toMatchObject([{id:"c"},{id:"d"}]);
+  }
+  // Live rows still obey their own project budget.
+  await f.kv.set(KV.config, "eviction", { maxObservationsPerProject: 1 });
   expect(await f.evict()).toMatchObject({ staleSessions: 0, capEvictions: 1 });
   expect(await f.kv.list(KV.observations(f.id))).toHaveLength(2);
   expect(await f.kv.list(KV.observations("other"))).toMatchObject([{ id: "d" }]);
+});
+
+it("restores ranking at the project cap as soon as stale recovery drains", async () => {
+  const f = await recoveryFixture();
+  await f.add("other","high");
+  await f.kv.update(KV.observations("other"),"high",[{type:"set",path:"importance",value:5}]);
+  await f.kv.set(KV.config,"eviction",{maxObservationsPerProject:2});
+  expect(await f.evict()).toMatchObject({capEvictions:0});
+  await f.resume();
+  expect(await f.evict()).toMatchObject({capEvictions:0});
+  for (let i=0;i<4;i++) await f.resume();
+  expect(await f.evict()).toMatchObject({staleSessions:1,capEvictions:1});
+  expect(await f.kv.list(KV.observations("other"))).toMatchObject([{id:"high"}]);
+  expect(await f.kv.list(KV.observations(f.id))).toHaveLength(1);
 });
 
 it("R7 counts ordinary deletions only once before enforcing the cap", async () => {
@@ -1402,9 +1499,13 @@ it("R7 counts ordinary deletions only once before enforcing the cap", async () =
   expect(await f.kv.list(KV.observations("other"))).toMatchObject([{ id: "d" }]);
 });
 
-it("R7 skips an unrelated live grant without ignoring its contribution to the project cap", async () => {
+it.each([false,true])("R7 counts ordinary live grants equally in preview and execution (aged with summary %s)", async aged => {
   const f = await setup(provider());
   registerEvictFunction(f.sdk as never, f.kv);
+  if (aged) {
+    await f.kv.set(KV.sessions, "live", { id:"live", project:"p", startedAt:"2020-01-01T00:00:00Z" });
+    await f.kv.set(KV.summaries, "live", { sessionId:"live", summary:"ordinary stop" });
+  }
   await f.add("live", "a", "b");
   await f.add("other", "c", "d");
   await f.kv.set(KV.graphControl, "yield:legacy", [await f.grant("live")]);

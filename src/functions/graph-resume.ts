@@ -113,6 +113,24 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
   const unread = new Map<string, Entry>();
   const interrupted = new Map<string, Map<string, Entry>>();
 
+  // Called under graph:admission. Ownership is verified on recovery, before
+  // promoting the intent to a grant. A delayed stop must never overwrite an
+  // intent belonging to a different instance of the same session.
+  async function retainStop(kv: StateKV, key: string, entry: Entry) {
+    const identity = (e: Entry) => JSON.stringify([e.sessionId, e.owner]);
+    const retry = interrupted.get(key) ?? new Map<string, Entry>();
+    retry.set(identity(entry), entry);
+    interrupted.set(key, retry);
+    wakeRecovery = true;
+    schedule(RETRY_MS, true);
+    const saved = await kv.get<Entry[]>(KV.graphControl, recoveryKey(key)) ?? [];
+    await kv.set(KV.graphControl, recoveryKey(key), [
+      ...saved.filter(e => !retry.has(identity(e))), ...retry.values(),
+    ]);
+    interrupted.delete(key);
+    return { ...empty(), queued: true };
+  }
+
   async function checkpoint(kv: StateKV, key: string, queue: Entry[], failed?: string) {
     try {
       if (queue.length) await kv.set(KV.graphControl, key, queue);
@@ -154,8 +172,21 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
     const expired = () => deadline !== undefined && Date.now() >= deadline;
     const timedOut = () => ({ ...empty(), queued: true });
     if (expired()) return timedOut();
+    const lookupOwner = (entry: Entry) => {
+      const read = () => identify!(entry.sessionId, entry.owner);
+      return raceDeadline(enqueue ? read().catch(read) : read(), deadline);
+    };
     if (request && identify) {
-      const owner = await raceDeadline(identify(request.sessionId, request.owner), deadline);
+      let owner;
+      try { owner = await lookupOwner(request); }
+      catch (error) {
+        if (!enqueue || !request.owner) throw error;
+        const stop = request;
+        return withKeyedLock("graph:admission", async () => {
+          const {kv, key} = await pinQueue();
+          return retainStop(kv, key, stop);
+        });
+      }
       if (owner === undefined || expired()) return timedOut();
       if (owner === null || (request.owner && request.owner !== owner)) return empty();
       request = { ...request, owner };
@@ -192,7 +223,12 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
     > => {
       if (cancelled || expired()) return timedOut();
       if (request?.owner && identify) {
-        const live = await raceDeadline(identify(request.sessionId, request.owner), deadline);
+        let live;
+        try { live = await lookupOwner(request); }
+        catch (error) {
+          if (!enqueue) throw error;
+          return retainStop(kv, key, request);
+        }
         if (live === undefined || expired()) return timedOut();
         if (live !== request.owner) return empty();
       }
@@ -211,15 +247,7 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
         if (!enqueue || !request) throw error;
         // Never overwrite an unreadable queue. Persist stop intent separately
         // and retain it locally until the store is writable again.
-        const retry = interrupted.get(key) ?? new Map<string, Entry>();
-        retry.set(request.sessionId, request);
-        interrupted.set(key, retry);
-        wakeRecovery = true;
-        schedule(RETRY_MS, true);
-        const saved = await kv.get<Entry[]>(KV.graphControl, recoveryKey(key)) ?? [];
-        await kv.set(KV.graphControl, recoveryKey(key), [...saved.filter(e => !retry.has(e.sessionId)), ...retry.values()]);
-        interrupted.delete(key);
-        return { ...empty(), queued: true };
+        return retainStop(kv, key, request);
       }
       // Reconcile on the independent recovery wake. A failing recovery read
       // or checkpoint must not block an unrelated new stop's durable admission.

@@ -3871,6 +3871,7 @@
       g.resetSeq++;
       g.rebuildCursor = undefined;
       g.rebuildGeneration = undefined;
+      g.rebuildNodes = g.rebuildEdges = 0;
       g.rebuildLlmFailed = false;
       g.rebuildBusy = 0;
       g.flowHistory = [];
@@ -5551,7 +5552,8 @@
       var g = state.graph;
       g.rebuildResult = 'Building from stored observations…';
       renderGraphOverview();
-      var nodes = 0, edges = 0, busy = g.rebuildBusy || 0, llmFailed = !!g.rebuildLlmFailed, cursor = g.rebuildCursor, result;
+      var nodes = g.rebuildNodes || 0, edges = g.rebuildEdges || 0;
+      var busy = g.rebuildBusy || 0, llmFailed = !!g.rebuildLlmFailed, cursor = g.rebuildCursor, result;
       var llmWarning = ' Some LLM calls failed, so those observations have file and concept links only. Check the server log.';
       var resetSeq = g.resetSeq;
       try {
@@ -5565,6 +5567,7 @@
           if (g.resetSeq !== resetSeq || (result && result.reset)) {
             g.rebuildCursor = undefined;
             g.rebuildGeneration = undefined;
+            g.rebuildNodes = g.rebuildEdges = 0;
             g.rebuildLlmFailed = false;
             g.rebuildBusy = 0;
             g.rebuildResult = 'The graph was reset. Rebuild to start again.';
@@ -5573,6 +5576,8 @@
           if (!result || !result.success) break;
           nodes += result.nodes || 0;
           edges += result.edges || 0;
+          g.rebuildNodes = nodes;
+          g.rebuildEdges = edges;
           busy += result.busySessions || 0;
           g.rebuildBusy = busy;
           llmFailed = llmFailed || !!result.llmFailed;
@@ -5596,6 +5601,8 @@
             ' sessions left. Waiting for the provider or retry window. Rebuild to continue.' + busyWarning + (llmFailed ? llmWarning : '');
         } else {
           g.rebuildCursor = undefined;
+          g.rebuildGeneration = undefined;
+          g.rebuildNodes = g.rebuildEdges = 0;
           g.rebuildLlmFailed = false;
           g.rebuildBusy = 0;
           g.rebuildResult = 'Built from ' + (result.sessions || 0) + ' sessions: ' + nodes + ' nodes and ' + edges + ' relations extracted.' +

@@ -451,8 +451,8 @@ describe("viewer navigation and shared components", () => {
     )(state, { confirm: () => true }, async (path: string, body: unknown) => {
       sent.push({ path, body });
       return sent.length === 1
-        ? { success: true, [reason]: true, busySessions: 1, llmFailed: true, truncated: true, cursor: "s1", cursorGeneration: "legacy", remainingSessions: 2 }
-        : { success: true, sessions: 3, truncated: false };
+        ? { success: true, [reason]: true, nodes: 2, edges: 1, busySessions: 1, llmFailed: true, truncated: true, cursor: "s1", cursorGeneration: "legacy", remainingSessions: 2 }
+        : { success: true, sessions: 3, nodes: 3, edges: 2, truncated: false };
     }, () => {}, () => {});
     await rebuild();
     expect(sent).toHaveLength(1);
@@ -463,15 +463,17 @@ describe("viewer navigation and shared components", () => {
     await rebuild();
     expect(sent[1]).toEqual({ path: "graph/build", body: { timeBudgetMs: 15000, cursor: "s1", cursorGeneration: "legacy" } });
     expect(state.graph.rebuildResult).toContain("Built from");
+    expect(state.graph.rebuildResult).toContain("5 nodes and 3 relations");
     expect(state.graph.rebuildResult).toContain("LLM calls failed");
     expect(state.graph.rebuildResult).toContain("1 sessions were already being extracted");
     await rebuild();
     expect(state.graph.rebuildResult).not.toContain("already being extracted");
+    expect(state.graph.rebuildResult).toContain("3 nodes and 2 relations");
   });
 
   it("clears paused progress if the server reports a reset before the viewer sees it", async () => {
     const sent: unknown[] = [];
-    const state = { graph: { rebuildResult: "", rebuildCursor: "s2", rebuildGeneration: "legacy" } };
+    const state = { graph: { rebuildResult: "", rebuildCursor: "s2", rebuildGeneration: "legacy", rebuildNodes: 4, rebuildEdges: 2 } };
     const rebuild = new Function("state", "window", "apiPost", "renderGraphOverview", "renderGraphView",
       `var graphRebuilding = false; async ${extractFunction("rebuildGraph")}; return rebuildGraph;`,
     )(state, { confirm: () => true }, async (_path: string, body: unknown) => {
@@ -480,6 +482,7 @@ describe("viewer navigation and shared components", () => {
     }, () => {}, () => {});
     await rebuild();
     expect(state.graph.rebuildResult).toContain("reset");
+    expect(state.graph).toMatchObject({rebuildNodes: 0, rebuildEdges: 0});
     await rebuild();
     expect(sent).toEqual([{ timeBudgetMs: 15000, cursor: "s2", cursorGeneration: "legacy" }, { timeBudgetMs: 15000 }]);
   });

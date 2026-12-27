@@ -269,6 +269,9 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
               if (receipt && receipt.generation !== generation) {
                 receipt = cooperative ? { ...receipt, admitted: false } : null;
               }
+              // A normal stop can have a pending grant and an old timestamp.
+              // Without a recovery receipt it still uses live grant accounting.
+              if (summarized && !receipt) continue;
               if ((dryRun || !cooperative) && await graphGrantPending(kv, session)) {
                 protectedSessions.add(session.id);
                 continue;
@@ -540,6 +543,10 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
         now - new Date(o.timestamp).getTime() > cfg.lowImportanceMaxDays * MS_PER_DAY &&
         (o.importance ?? 5) < cfg.lowImportanceThreshold;
       for (const session of sessions) {
+        // Only stale recoveries are protected at entry. Defer their cap
+        // contribution until they drain so other sessions are not evicted
+        // in their place. Ordinary live grants are inspected below.
+        if (protectedSessions.has(session.id)) continue;
         const obs = await retentionRows(session.id).catch(() => null);
         const compressed = obs?.filter((o): o is CompressedObservation =>
           isCompressedObservation(o) && o.sessionId === session.id) ?? [];
@@ -549,8 +556,6 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
         const low = protectedSessions.has(session.id) ? [] : compressed.filter(oldAndLow);
         const discarded = await pruneRows(low, paused.has(session.id) ? [session.id] : [], low.length,
           "lowImportanceObs", oldAndLow);
-        // A paused extractor cannot discharge its old grants. Never charge
-        // those inputs to a different session's retention budget.
         if (!extractionEnabled && protectedSessions.has(session.id)) continue;
         const project = session.project || "unknown";
         const existing = projectObs.get(project) || [];
@@ -563,7 +568,7 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
           const sorted = obs.sort(
             (a, b) => (a.importance ?? 5) - (b.importance ?? 5),
           );
-          // Protected rows count toward the cap, but must not occupy the
+          // Ordinary live grants count toward the cap but must not occupy the
           // shortlist of removable observations. Stop once the excess is gone.
           const candidates = sorted.filter(o => !protectedSessions.has(o.sessionId));
           const counted = [...new Set(obs.map(row => row.sessionId).filter(id => paused.has(id)))];

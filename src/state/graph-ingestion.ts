@@ -351,13 +351,6 @@ export async function persistGraphRecords(
               const key = digest(id);
               return (incoming.sourceAdditions?.[key] ?? -1) > seenAt(key);
             };
-            // An ordinary extraction can mention a previously rotated ID.
-            // Only an actual new receipt competes for a receiver slot.
-            const receipts = old.sourceAdditions || incoming.sourceAdditions
-              ? mergeAdditions(old, incoming, full ? undefined :
-                  [...previousIds, ...(receiverLast ? incomingIds.filter(fresh) : incomingIds)].filter(keepSource))
-              : undefined;
-            const additions = receipts?.sourceAdditions;
             // Refresh shared slots too, matching boundSources for newer bounded updates.
             const refresh = !full && mode === "lww" && inParsed > oldParsed ? new Set(incomingIds) : undefined;
             let ids = receiverLast
@@ -365,6 +358,14 @@ export async function persistGraphRecords(
               : refresh ? [...previousIds.filter(id => !refresh.has(id)), ...refresh]
               : [...new Set([...previousIds, ...incomingIds])];
             const base = keepMetadata ? priorRow : expanded;
+            // An ordinary extraction can mention a previously rotated ID.
+            // Only an actual new receipt competes for a bounded receiver slot.
+            if (revisions) ids = ids.filter(keepSource);
+            const receipts = old.sourceAdditions || incoming.sourceAdditions
+              ? mergeAdditions(priorRow, incoming,
+                  !full && receiverLast ? ids.filter(id => previous.has(id) || fresh(id)) : ids, previous)
+              : undefined;
+            const additions = receipts?.sourceAdditions;
             // Admit a manual addition ahead of ordinary receiver slots once.
             // Unlike a replacement, it is free to rotate out on extraction.
             if (receiverLast && !full && additions && incoming.sourceAdditions) {
@@ -378,7 +379,7 @@ export async function persistGraphRecords(
               }
             }
             row = bounded({ ...base, ...(revisions && { sourceRevisions: revisions }), ...receipts,
-              sourceObservationIds: revisions ? ids.filter(keepSource) : ids });
+              sourceObservationIds: ids });
             if (!receipts?.retiredSourceAdditions) delete row.retiredSourceAdditions;
             // A backup can add evidence after a mesh checkpoint without
             // superseding the receiving peer's newer metadata.

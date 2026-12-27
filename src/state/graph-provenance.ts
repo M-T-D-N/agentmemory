@@ -14,7 +14,8 @@ export const allSources = () => getGraphProvenance() === "all";
 export const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 // Keep one extra window of displaced receipts for replay detection. A
 // repeated older batch must not promote a rotated ID on its second pass.
-export function mergeAdditions(prior: Row, incoming: Pick<Row,"sourceAdditions" | "retiredSourceAdditions">, liveIds?: Iterable<string>) {
+export function mergeAdditions(prior: Row, incoming: Pick<Row,"sourceAdditions" | "retiredSourceAdditions">,
+  liveIds?: Iterable<string>, previous?: ReadonlySet<string>) {
   const combine = (field: "sourceAdditions" | "retiredSourceAdditions") => {
     const ledger = { ...prior[field] };
     for (const [key, at] of Object.entries(incoming[field] ?? {})) ledger[key] = Math.max(ledger[key] ?? 0, at);
@@ -22,14 +23,27 @@ export function mergeAdditions(prior: Row, incoming: Pick<Row,"sourceAdditions" 
   };
   const active = combine("sourceAdditions");
   const retired = combine("retiredSourceAdditions");
-  const live = liveIds && new Set(Array.from(liveIds, digest));
-  const priorLive = live && new Set(prior.sourceObservationIds.map(digest));
+  // A full-provenance relay can carry many pages. Track only receipt keys
+  // and reuse the caller's previous-ID set instead of hashing every ID twice.
+  const live = liveIds && new Set<string>();
+  const priorLive = new Set<string>();
+  const wanted = Object.keys(active).length;
+  if (live && liveIds && wanted) {
+    const priorIds = previous ?? new Set(prior.sourceObservationIds ?? []);
+    for (const id of liveIds) {
+      const key = digest(id);
+      if (active[key] === undefined) continue;
+      live.add(key);
+      if (priorIds.has(id)) priorLive.add(key);
+      if (live.size === wanted) break;
+    }
+  }
   // Classify before applying either cap. Only a newer manual addition
   // can supersede a retirement, even when the old ID reappears in a batch.
   for (const [key, at] of Object.entries(active)) {
     // Retirement describes the sender's window, not a retraction. Preserve
     // local manual priority while remembering the greatest observed clock.
-    if (priorLive?.has(key) && live?.has(key) && prior.sourceAdditions?.[key] !== undefined) {
+    if (priorLive.has(key) && prior.sourceAdditions?.[key] !== undefined) {
       active[key] = Math.max(at, retired[key] ?? 0);
       delete retired[key];
     } else if ((live && !live.has(key)) || (retired[key] ?? -1) >= at) {

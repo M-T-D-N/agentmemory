@@ -3,7 +3,7 @@ import { createGraphIndexState } from "./helpers/graph-index-state.js";
 import { boundSources, persistGraphDelta, registerGraphFunction } from "../src/functions/graph.js";
 import { registerRememberFunction } from "../src/functions/remember.js";
 import { meshGraphDelta, projectGraph } from "../src/state/graph-project.js";
-import { digest, expandSources } from "../src/state/graph-provenance.js";
+import { digest, expandSources, mergeAdditions } from "../src/state/graph-provenance.js";
 import { persistGraphRecords } from "../src/state/graph-ingestion.js";
 import { KV } from "../src/state/schema.js";
 import type { GraphNode, GraphEdge } from "../src/types.js";
@@ -176,6 +176,60 @@ it.each(["equal","older"])("relays retirement-only changes before a stale Mesh b
   expect(await sync()).toMatchObject({nodesWritten:0,edgesWritten:0});
   const after = await peer.read();
   for(const row of [after.edge,after.node]) expect(row?.sourceObservationIds).toEqual(local);
+});
+
+it("accepts new manual receipts on legacy rows without an ID list",async ()=>{
+  const peer = await fixture();
+  await peer.apply(put(),"seed");
+  const {node} = await peer.read();
+  const legacy = { ...node!, sourceAdditions: {} };
+  Reflect.deleteProperty(legacy,"sourceObservationIds");
+  const sourceAdditions = { [digest("fresh")]:300 };
+  expect(mergeAdditions(legacy,{sourceAdditions},["fresh"]).sourceAdditions).toEqual(sourceAdditions);
+});
+
+it.each(["together","retire-first","add-first"])("relays live manual receipts from all to bounded (%s)",async order=>{
+  const relay = await fixture("project","all");
+  await relay.apply(put(),"seed");
+  const batch = await meshGraphDelta(relay.kv,0,true,true);
+  const rows = [...batch.graphNodes,...batch.graphEdges];
+  const sync = () => persistGraphRecords(relay.kv,batch.graphNodes,batch.graphEdges,
+    {mode:"lww",graphScope:"project"});
+  for (const row of rows) {
+    row.sourceObservationIds = ["manual"];
+    row.sourceAdditions = { [digest("manual")]:200 };
+    row.updatedAt = "2098-01-01";
+  }
+  await sync();
+  for (const step of order==="together" ? ["both"] : order==="retire-first" ? ["retire","add"] : ["add","retire"]) {
+    for (const row of rows) {
+      row.updatedAt = "2025-01-01";
+      row.sourceObservationIds = step==="retire" ? [] : ["fresh"];
+      row.sourceAdditions = step==="retire" ? {} : { [digest("fresh")]:300 };
+      row.retiredSourceAdditions = step==="add" ? undefined : { [digest("manual")]:200 };
+    }
+    await sync();
+  }
+  const delta = await meshGraphDelta(relay.kv,0,true,true);
+  const peer = await fixture("project","bounded");
+  const ordinary = Array.from({length:32},(_,i)=>"ordinary-"+i);
+  const seed = structuredClone(delta);
+  for (const row of [...seed.graphNodes,...seed.graphEdges]) {
+    row.sourceObservationIds = ordinary;
+    row.updatedAt = "2099-01-01";
+    delete row.sourceAdditions;
+    delete row.retiredSourceAdditions;
+  }
+  const receive = (data: typeof delta) => persistGraphRecords(peer.kv,data.graphNodes,data.graphEdges,
+    {mode:"lww",graphScope:"project"});
+  await receive(seed);
+  await receive(delta);
+  const {node,edge} = await peer.read();
+  for (const row of [node!,edge!]) {
+    expect(row.sourceObservationIds).toEqual(expect.arrayContaining(["manual","fresh"]));
+    expect(row.sourceObservationIds).toHaveLength(32);
+  }
+  expect(await receive(delta)).toMatchObject({nodesWritten:0,edgesWritten:0});
 });
 
 it.each([200,201])("keeps a locally live manual citation through remote retirement at %i",async at=>{

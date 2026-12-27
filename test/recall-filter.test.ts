@@ -375,6 +375,42 @@ it.each(["a","z","exact","active"])("finds an in-project partial match despite r
   expect((await q.searchByEntities(["dense"],1,5)).map(hit=>hit.obsId)).toEqual(["obs_ok"]);
 });
 
+it.each(["exact","partial","held"])("does not starve %s citations behind rejected graph results",async match=>{
+  const {kv,calls} = createGraphIndexState();
+  await initializeGraphIndex(kv,{status:"ready"});
+  await kv.set(KV.lifecycle,"active",true);
+  await kv.set(KV.sessions,"s",{id:"s",project:"p"});
+  await kv.set(KV.sessions,"other",{id:"other",project:"outside"});
+  await kv.set(KV.observations("s"),"obs_ok",row("obs_ok","user"));
+  const add = async (id:string,name:string,count:number,hit=false)=>{
+    const ids=Array.from({length:count},(_,i)=>"obs_"+id+"_"+i);
+    const sid = match==="held" ? "s" : "other";
+    for(const obs of ids) {
+      await kv.set(KV.observations(sid),obs,row(obs,"user",sid));
+      if(match==="held") await kv.set(KV.lifecycle,address("p","observation",obs,sid),{op:"archive"});
+    }
+    if(hit) ids.push("obs_ok");
+    await kv.set(KV.graphNodes,id,{id,name,type:"concept",createdAt:stamp,properties:{},sourceObservationIds:ids});
+  };
+  if(match==="held"){
+    await add("a","dense",12);
+    await add("b","dense",31,true);
+    for(let i=0;i<16;i++) await add("partial"+i,"dense-"+i,1);
+  } else if(match==="exact"){
+    await add("a","dense",17);
+    await add("b","dense",31,true);
+    for(let i=0;i<8;i++) await add("partial"+i,"dense-"+i,1);
+  } else {
+    await add("good","dense-hit",1,true);
+    for(let i=0;i<10;i++) await add("exact"+i,"dense",32);
+  }
+  const query = new GraphRetrieval(kv,()=>"observation",id=>id==="obs_ok"||match==="held"?"s":"other")
+    .createQuery(async (_row,sid,read) => (await read<{project:string}>(KV.sessions,sid))?.project==="p");
+  const before = calls.length;
+  expect((await query.searchByEntities(["dense"],1,5)).map(hit=>hit.obsId)).toEqual(["obs_ok"]);
+  expect(calls.length-before).toBeLessThanOrEqual(514);
+});
+
 it.each([2,32])("checks exact citation %i before dense partial matches consume all reads", async position => {
   const {kv} = createGraphIndexState();
   await initializeGraphIndex(kv, {status:"ready"});

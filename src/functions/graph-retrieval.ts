@@ -38,7 +38,7 @@ const FINAL_EVIDENCE_READS = 64;
 // Leave one preliminary owner/visibility check per ranked start, separate
 // from the reads needed to reauthorize results at the end of the query.
 const PARTIAL_SOURCE_READS = 8;
-const PARTIAL_DISCOVERY_READS = 64;
+const PARTIAL_DISCOVERY_READS = 128;
 
 function compareText(a: string, b: string): number { return a === b ? 0 : a < b ? -1 : 1; }
 function nodeNames(node: GraphNode): string[] {
@@ -55,9 +55,11 @@ export class GraphRetrieval {
   createQuery(authorize?: GraphObservationAuthorization, options?: RecallOptions): GraphQuery {
     const allowed: GraphObservationAuthorization = async (row, sid, read) => {
       if (!matchesRecall(row, options)) return false;
+      // Reject out-of-scope citations before spending the lifecycle reads.
+      // Both gates run again on freshly loaded results in finish().
+      if (authorize && !await authorize(row, sid, read)) return false;
       const visible = await recallVisibility({ get: read });
-      if (visible && !await visible(row, sid)) return false;
-      return !authorize || authorize(row, sid, read);
+      return !visible || visible(row, sid);
     };
     return new GraphQuery(this.kv, this.resolveLayer, this.sessionOf, allowed);
   }
@@ -240,41 +242,42 @@ export class GraphQuery {
       // Keep a separate budget for partial discovery and validation.
       const backed = new Set<string>();
       const offsets = new Map<string, number>();
-      const probe = async (pool: GraphNode[], floor: number, firstRoundOnly = false) => {
-        let retry = true;
-        while (retry) {
-          retry = false;
-          let found = 0;
-          for (const node of pool) {
-            if (found >= MAX_START_NODES) { this.truncated(); return; }
-            if (backed.has(node.id)) { found++; continue; }
+      const probe = async (floor: number, ...queues: GraphNode[][]) => {
+        // Rotate after each citation, not after a whole group. A dense group
+        // must not consume every read before the other group's next source.
+        while (queues.some(queue => queue.length)) {
+          for (const queue of queues) {
+            if (backed.size >= MAX_START_NODES) { this.truncated(); return; }
+            const node = queue.shift();
+            if (!node || backed.has(node.id)) continue;
             const sources = node.sourceObservationIds ?? [];
             const offset = offsets.get(node.id) ?? 0;
             if ("indexIncomplete" in node && node.indexIncomplete) this.truncated();
             if (offset >= sources.length) continue;
             if (reader.remainingReads <= floor || reader.exhausted) {
+              queue.unshift(node);
               if (floor === FINAL_EVIDENCE_READS || reader.exhausted) this.truncated();
               return;
             }
             offsets.set(node.id, offset + 1);
             if (await this.source(reader, sources[offset])) {
               backed.add(node.id);
-              found++;
-            } else if (sources.length > offset + 1) retry = true;
+            } else if (sources.length > offset + 1) queue.push(node);
           }
-          if (firstRoundOnly) return;
         }
       };
       const rank = (a: GraphNode, b: GraphNode) =>
         compareText(normalizeGraphIndexText(a.name), normalizeGraphIndexText(b.name)) || compareText(a.id, b.id);
-      await probe([...candidates.values()].sort(rank), FINAL_EVIDENCE_READS + PARTIAL_DISCOVERY_READS);
+      const exactQueue = [...candidates.values()].sort(rank);
+      await probe(FINAL_EVIDENCE_READS + PARTIAL_DISCOVERY_READS, exactQueue);
       const examined = new Set<string>();
       discovery: for (const name of names) {
         if (reader.exhausted || discoveryReads() <= 0) { this.truncated(); break; }
         const characters = [...new Set([...name].filter((value) => value.trim()))];
         if (characters.length > 16) this.truncated();
         for (const [position, character] of characters.slice(0, 16).entries()) {
-          const linkedBudget = discoveryReads() - 2; // posting root and first node
+          // Leave room to read nodes from the linked posting itself.
+          const linkedBudget = Math.floor((discoveryReads() - 1) / 2);
           if (linkedBudget <= 0 || examined.size >= MAX_CANDIDATES) { this.truncated(); break discovery; }
           const page = await reader.posting("character", character, { limit: position === 0 ? MAX_CANDIDATES : 16, maxLinkedEntries: linkedBudget });
           if (page.cursor) this.truncated();
@@ -292,12 +295,7 @@ export class GraphQuery {
       }
       const rankedNodes = [...candidates.values()].sort((a, b) =>
         Number(exact.has(b.id)) - Number(exact.has(a.id)) || rank(a, b));
-      // Spend the reserved reads on partial candidates before retrying
-      // rejected exact sources. Final ranking still favors exact hits.
-      if (exact.size && backed.size < MAX_START_NODES) {
-        await probe(rankedNodes.slice(exact.size), FINAL_EVIDENCE_READS, true);
-      }
-      await probe(rankedNodes, FINAL_EVIDENCE_READS);
+      await probe(FINAL_EVIDENCE_READS, rankedNodes.slice(exact.size), exactQueue);
       const nodes = rankedNodes.filter(node => backed.has(node.id)).slice(0, MAX_START_NODES);
       const results = new Map<string, GraphRetrievalResult>();
       const excluded = new Set<string>();

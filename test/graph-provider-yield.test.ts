@@ -1,4 +1,6 @@
-import { graphResumeQueue } from "../src/functions/graph-resume.js";
+import { graphResumeQueue, graphStopIdentity } from "../src/functions/graph-resume.js";
+import { withKeyedLock, isKeyedLockHeld } from "../src/state/keyed-mutex.js";
+import { OpenRouterProvider } from "../src/providers/openrouter.js";
 import { llmCallerDeadline } from "../src/providers/_fetch.js";
 import { pinGraphState } from "../src/state/graph-generation.js";
 import { foregroundDeferred } from "../src/providers/graph-yield.js";
@@ -128,6 +130,52 @@ it.each(["reset", "new observation"])("PR6-FIX-3 extracts a second stop after %s
 const waiting = (sessionId: string) => ({ sessionId, batchSize: 1 });
 const completed = { success: true, nodesAdded: 0, edgesAdded: 0, llm: true, batches: 1, failedBatches: 0, remaining: 0 };
 const queueKey = "yield:legacy";
+
+it("returns on deadline while waiting for graph admission without a late grant", async () => {
+  const { kv } = createGraphIndexState();
+  const run = vi.fn().mockResolvedValue(completed);
+  const q = graphResumeQueue(kv, true, run);
+  stops.push(q.stop);
+  const finish = gate();
+  const held = withKeyedLock("graph:admission", async () => finish.ready);
+  let settled = false;
+  const attempt = q.dispatch(waiting("a"), undefined, { deadline: Date.now() + 50 })
+    .then(result => { settled = true; return result; });
+  await vi.advanceTimersByTimeAsync(60);
+  const onTime = settled;
+  finish.release();
+  await held;
+  await vi.advanceTimersByTimeAsync(0);
+  expect(await attempt).toMatchObject({queued:true});
+  expect(run).not.toHaveBeenCalled();
+  expect(onTime).toBe(true);
+  expect(await kv.get(KV.graphControl, queueKey)).toBeNull();
+});
+
+it("keeps failed grant backoff across a completion read outage", async () => {
+  const { kv } = createGraphIndexState();
+  const get = kv.get.bind(kv);
+  let fail = false;
+  kv.get = async <T>(scope: string, key: string) => {
+    if (fail && key === queueKey) { fail = false; throw Error("completion read"); }
+    return get<T>(scope, key);
+  };
+  const run = vi.fn().mockImplementationOnce(async () => {
+    fail = true;
+    return { ...completed, failedBatches: 1 };
+  }).mockResolvedValue(completed);
+  const q = graphResumeQueue(kv, true, run);
+  stops.push(q.stop);
+  await expect(q.dispatch(waiting("a"))).rejects.toThrow("completion read");
+  expect(await q.dispatch(waiting("a"))).toMatchObject({queued:true});
+  expect(run).toHaveBeenCalledOnce();
+  await q.dispatch(waiting("b"));
+  expect(run).toHaveBeenCalledTimes(2);
+  expect(await get(KV.graphControl, queueKey)).toMatchObject([{sessionId:"a", notBefore: Date.now()+5000}]);
+  vi.setSystemTime(Date.now()+5001);
+  await q.dispatch(waiting("a"));
+  expect(run).toHaveBeenCalledTimes(3);
+});
 
 it("PR6-R3-1 pins a waiting stop to the active generation when its grant starts", async () => {
   const entered = gate(), finish = gate();
@@ -472,8 +520,10 @@ it("preserves prior failures and timestamps exactly", async () => {
   await f.add("s", "a");
   await f.run("s");
   const prior = structuredClone(await f.coverage("s"));
-  vi.setSystemTime(Date.now() + 500);
+  vi.setSystemTime(Date.now() + GRAPH_LLM_RETRY_MS + 1);
   const second = await f.run("s");
+  expect(fn).toHaveBeenCalledTimes(2);
+  expect(second.deferred).toBe(true);
   expect(second.failedBatches).toBe(0);
   expect(second.llmFailed).toBeUndefined();
   expect(await f.coverage("s")).toEqual(prior);
@@ -579,6 +629,62 @@ async function recoveryFixture() {
   const live = () => f.kv.get(KV.sessions, id);
   return { ...f, id, evict, live, summarize, compress };
 }
+
+it("does not let identity failure block stop or admit an unbound graph job", async () => {
+  const f = await recoveryFixture();
+  const extract = vi.fn();
+  f.handlers.set("mem::graph-extract", extract);
+  const live = await f.kv.get<import("../src/types.js").Session>(KV.sessions,f.id);
+  vi.spyOn(f.kv, "update").mockRejectedValueOnce(Error("identity unavailable"));
+  const identity = await graphStopIdentity(f.kv,live!);
+  await f.handlers.get("event::session::stopped")!({sessionId:f.id, ...identity});
+  expect(f.summarize).toHaveBeenCalledOnce();
+  expect(extract).not.toHaveBeenCalled();
+});
+
+it("holds the generation publication lock through recovered session deletion", async () => {
+  const f = await recoveryFixture();
+  await f.evict();
+  for (let i=0;i<4;i++) await f.resume();
+  const remove = f.kv.delete.bind(f.kv);
+  let locked = false;
+  f.kv.delete = async (scope, key) => {
+    if (scope === KV.sessions) locked = isKeyedLockHeld("graph:persist");
+    return remove(scope,key);
+  };
+  expect(await f.evict()).toMatchObject({staleSessions:1});
+  expect(locked).toBe(true);
+});
+
+it("keeps changed inputs after failed recovery admission", async () => {
+  const f = await recoveryFixture();
+  f.handlers.set("mem::graph-extract", async () => { throw Error("admission failed"); });
+  await f.evict();
+  await f.add(f.id, "c");
+  await f.kv.set(KV.config, "eviction", {maxObservationsPerProject:1});
+  expect(await f.evict()).toMatchObject({staleSessions:0,capEvictions:0});
+  expect(await f.kv.list(KV.observations(f.id))).toHaveLength(3);
+});
+
+it("protects an outstanding grant when cooperative mode is disabled", async () => {
+  const f = await recoveryFixture();
+  await f.evict();
+  vi.stubEnv("AGENTMEMORY_GRAPH_YIELD","false");
+  registerEvictFunction(f.sdk as never,f.kv);
+  await f.kv.set(KV.config,"eviction",{maxObservationsPerProject:1});
+  expect(await f.evict()).toMatchObject({capEvictions:0});
+  expect(await f.kv.list(KV.observations(f.id))).toHaveLength(2);
+});
+
+it("releases graph-only recovery inputs to normal caps when the queue drains", async () => {
+  const f = await recoveryFixture();
+  f.handlers.set("mem::summarize",async () => ({success:false,error:"no_provider"}));
+  await f.kv.set(KV.config,"eviction",{maxObservationsPerProject:1});
+  expect(await f.evict()).toMatchObject({capEvictions:0});
+  for (let i=0;i<4;i++) await f.resume();
+  expect(await f.evict()).toMatchObject({staleSessions:0,capEvictions:1});
+  expect(await f.live()).not.toBeNull();
+});
 
 it("readmits deferred stale work after reset instead of deleting its inputs", async () => {
   const f = await recoveryFixture();
@@ -973,6 +1079,18 @@ it("bounds traversal and ignores cycles, text and arbitrary model output", () =>
   expect(foregroundDeferred(deep)).toBe(false);
   expect(foregroundDeferred({ message: deferred.code, content: deferred })).toBe(false);
 });
+it("propagates OpenRouter deferral after a truncated first response", async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json({
+    choices:[{finish_reason:"length",message:{content:"<entities>"}}],
+  })).mockResolvedValueOnce(Response.json({error:deferred},{status:409}));
+  vi.stubGlobal("fetch",fetch);
+  const f = await setup(new OpenRouterProvider("fixture","fake",512,"https://openrouter.ai/api/v1"));
+  await f.add("s","a");
+  expect(await f.run("s")).toMatchObject({deferred:true,failedBatches:0});
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(await f.coverage("s")).toBeNull();
+});
+
 it("recognizes mixed-case JSON on HTTP errors", async () => {
   vi.stubEnv("OPENAI_API_KEY", "local-fixture-test-only-123456789");
   vi.stubGlobal(

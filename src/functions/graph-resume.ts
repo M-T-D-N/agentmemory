@@ -40,9 +40,14 @@ export async function ensureGraphOwner(kv: StateKV, session: Session) {
 
 // Capture the instance under the initiator's observation lock, before the
 // detached stop can race a forget followed by reuse of the same session ID.
-export async function graphStopIdentity(kv: StateKV, session: Session) {
-  return isGraphExtractionEnabled() && isGraphYieldEnabled()
-    ? { graphInstanceId: await ensureGraphOwner(kv, session) } : {};
+export async function graphStopIdentity(kv: StateKV, session: Session): Promise<{graphInstanceId?: string; skipGraph?: true}> {
+  if (!isGraphExtractionEnabled() || !isGraphYieldEnabled()) return {};
+  try {
+    return { graphInstanceId: await ensureGraphOwner(kv, session) };
+  } catch {
+    logger.warn("Skipping graph admission for a stop without a durable session identity", { sessionId: session.id });
+    return { skipGraph: true };
+  }
 }
 
 export async function graphGrantPending(kv: StateKV, session: Session) {
@@ -90,6 +95,9 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
   // A failed write leaves the durable head eligible. Keep the full rotation
   // until it can be saved, and fence failed grants even after their time elapses.
   const pending = new Map<string, { queue: Entry[]; blocked: Set<string> }>();
+  // A failed completion read cannot safely overwrite concurrent admissions.
+  // Apply its cooldown to the next successful read under the admission lock.
+  const unread = new Map<string, Entry>();
 
   async function checkpoint(kv: StateKV, key: string, queue: Entry[], failed?: string) {
     try {
@@ -168,6 +176,7 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
     const reserve = async (kv: StateKV, key: string, grant?: Flight): Promise<
       GraphExtractResult | { entry: Entry; single: boolean }
     > => {
+      if (cancelled || expired()) return timedOut();
       if (request?.owner && identify) {
         const live = await raceDeadline(identify(request.sessionId, request.owner), deadline);
         if (live === undefined || expired()) return timedOut();
@@ -178,8 +187,19 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
         try { await checkpoint(kv, key, unsaved.queue); }
         catch { /* Healthy sessions can still run against the local queue. */ }
       }
-      const blocked = pending.get(key)?.blocked;
       const queue = (unsaved?.queue ?? await kv.get<Entry[]>(KV.graphControl, key) ?? []).slice();
+      const failure = unread.get(key);
+      if (failure) {
+        const pos = queue.findIndex(item => item.sessionId === failure.sessionId && item.owner === failure.owner);
+        unread.delete(key);
+        if (pos >= 0) {
+          queue.splice(pos, 1);
+          queue.push(failure);
+          try { await checkpoint(kv, key, queue, failure.sessionId); }
+          catch { /* The failed owner is fenced by pending until persistence recovers. */ }
+        }
+      }
+      const blocked = pending.get(key)?.blocked;
       if (expired()) return timedOut();
       const now = Date.now();
       let waiting = request && queue.find(item => item.sessionId === id);
@@ -242,7 +262,6 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
         // Reset publishes independently of graph:yield. Only the generation
         // at grant time may receive this session's queued work and coverage.
         const current = await raceDeadline(pinQueue(), deadline);
-        clearTimeout(timeout);
         if (!current || cancelled || expired()) return timedOut();
         const { kv, key } = current;
         flight.key = key;
@@ -259,6 +278,7 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
         if (completed && !enqueue) return completed.promise;
 
         const reservation = await withKeyedLock("graph:admission", () => reserve(kv, key, flight));
+        clearTimeout(timeout);
         if (!("entry" in reservation)) return reservation;
         const { entry, single } = reservation;
         let result: GraphExtractResult;
@@ -272,7 +292,10 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
           flights.delete(flight);
           // A stop can enqueue while the provider runs. Rotate only this
           // instance, retaining all later admissions and any replacement owner.
+          const failed = !result.success || result.failedBatches > 0;
           const durable = pending.get(key)?.queue ?? await kv.get<Entry[]>(KV.graphControl, key).catch(error => {
+            if (failed) unread.set(key, { sessionId: entry.sessionId, batchSize: entry.batchSize,
+              ...(entry.owner && { owner: entry.owner }), notBefore: Date.now() + RETRY_MS });
             schedule(RETRY_MS);
             throw error;
           });
@@ -284,7 +307,6 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
             return result;
           }
           queue.splice(index, 1);
-          const failed = !result.success || result.failedBatches > 0;
           const stalled = result.batches === 0 && result.remaining > 0;
           const retry = failed || flight.recheck || result.deferred || (single && (result.remaining > 0 || result.retryAt));
           if (retry) {

@@ -53,7 +53,7 @@ export function registerEventTriggers(sdk: IIIClient, kv: StateKV): void {
   // Match the worker's queue policy at registration. Both paths still run heuristics.
   const cooperative = isGraphExtractionEnabled() && isGraphYieldEnabled();
   sdk.registerFunction("event::session::stopped", async (data: {
-    sessionId: string; skipConsolidation?: boolean; graphInstanceId?: string;
+    sessionId: string; skipConsolidation?: boolean; graphInstanceId?: string; skipGraph?: boolean;
   }) => {
     const stale = async () => data.graphInstanceId !== undefined &&
       (await kv.get<Session>(KV.sessions, data.sessionId))?.graphInstanceId !== data.graphInstanceId;
@@ -74,7 +74,7 @@ export function registerEventTriggers(sdk: IIIClient, kv: StateKV): void {
         );
     if (await stale()) return { success: false, unchanged: true };
     let admissionFailure: { error: unknown } | undefined;
-    if (cooperative) {
+    if (cooperative && !data.skipGraph) {
       // Wait for durable admission, not the provider. A retry of a stop whose
       // summary was already stored must be able to recreate a missing grant.
       try {
@@ -93,7 +93,7 @@ export function registerEventTriggers(sdk: IIIClient, kv: StateKV): void {
       fireVoid("mem::slot-reflect", { sessionId: data.sessionId });
     }
     // Unconditional: mem::graph-extract gates its LLM pass internally.
-    if (!cooperative) fireVoid("mem::graph-extract", { sessionId: data.sessionId });
+    if (!cooperative && !data.skipGraph) fireVoid("mem::graph-extract", { sessionId: data.sessionId });
     try {
       await nameSession(kv, data.sessionId);
     } catch (err) {

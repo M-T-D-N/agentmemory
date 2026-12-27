@@ -3871,6 +3871,7 @@
       g.resetSeq++;
       g.rebuildCursor = undefined;
       g.rebuildGeneration = undefined;
+      g.rebuildLlmFailed = false;
       g.flowHistory = [];
       g.tracePending = false;
       g.requestSeq++;
@@ -5549,7 +5550,8 @@
       var g = state.graph;
       g.rebuildResult = 'Building from stored observations…';
       renderGraphOverview();
-      var nodes = 0, edges = 0, busy = 0, llmFailed = false, cursor = g.rebuildCursor, result;
+      var nodes = 0, edges = 0, busy = 0, llmFailed = !!g.rebuildLlmFailed, cursor = g.rebuildCursor, result;
+      var llmWarning = ' Some LLM calls failed, so those observations have file and concept links only. Check the server log.';
       var resetSeq = g.resetSeq;
       try {
         // The server works for a limited time per call and continues where it stopped.
@@ -5562,6 +5564,7 @@
           if (g.resetSeq !== resetSeq || (result && result.reset)) {
             g.rebuildCursor = undefined;
             g.rebuildGeneration = undefined;
+            g.rebuildLlmFailed = false;
             g.rebuildResult = 'The graph was reset. Rebuild to start again.';
             return;
           }
@@ -5570,6 +5573,7 @@
           edges += result.edges || 0;
           busy += result.busySessions || 0;
           llmFailed = llmFailed || !!result.llmFailed;
+          g.rebuildLlmFailed = llmFailed;
           cursor = result.cursor;
           g.rebuildCursor = cursor;
           g.rebuildGeneration = result.cursorGeneration;
@@ -5585,12 +5589,13 @@
           g.rebuildResult = 'The build stopped early. Check the server log, then start it again to continue.';
         } else if (result.deferred || result.queued) {
           g.rebuildResult = 'Graph build paused. ' + result.remainingSessions +
-            ' sessions left. Waiting for the provider or retry window. Rebuild to continue.';
+            ' sessions left. Waiting for the provider or retry window. Rebuild to continue.' + (llmFailed ? llmWarning : '');
         } else {
           g.rebuildCursor = undefined;
+          g.rebuildLlmFailed = false;
           g.rebuildResult = 'Built from ' + (result.sessions || 0) + ' sessions: ' + nodes + ' nodes and ' + edges + ' relations extracted.' +
             (busy ? ' ' + busy + ' sessions were already being extracted. Build again later to check them.' : '') +
-            (llmFailed ? ' Some LLM calls failed, so those observations have file and concept links only. Check the server log.' : '');
+            (llmFailed ? llmWarning : '');
         }
       } finally {
         graphRebuilding = false;

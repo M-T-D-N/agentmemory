@@ -131,7 +131,8 @@ async function runRecoveredSessionConsolidation(sdk: IIIClient): Promise<void> {
 }
 
 export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
-  const cooperative = isGraphExtractionEnabled() && isGraphYieldEnabled();
+  const extractionEnabled = isGraphExtractionEnabled();
+  const cooperative = extractionEnabled && isGraphYieldEnabled();
   sdk.registerFunction("mem::evict", 
     async (data: { dryRun?: boolean }): Promise<EvictionStats> => {
       const dryRun = data?.dryRun ?? false;
@@ -140,11 +141,14 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
       // A failed stop may have written the summary but not yet queued a
       // grant. Keep its inputs intact for the receipt's next admission.
       const protectedSessions = new Set<string>();
+      // Match reservation order. No provider or summary call under these locks.
+      const withDeletionLock = <T>(id: string, remove: () => Promise<T>) =>
+        withKeyedLock("graph:admission", () => withKeyedLock(`obs:${id}`, remove));
       const removeObservation = (
         sessionId: string,
         selected: CompressedObservation,
         eligible: (current: CompressedObservation) => boolean,
-      ) => withKeyedLock(`obs:${sessionId}`, async () => {
+      ) => withDeletionLock(sessionId, async () => {
         const current = await kv.get<CompressedObservation>(KV.observations(sessionId), selected.id);
         if (!current) return undefined;
         if (!eligible(current)) return null;
@@ -211,20 +215,21 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
               if (receipt && receipt.generation !== generation) {
                 receipt = cooperative ? { ...receipt, admitted: false } : null;
               }
-              if ((!cooperative && receipt && !receipt.admitted) ||
+              if ((!extractionEnabled && receipt && !receipt.admitted) ||
                   ((dryRun || !cooperative) && await graphGrantPending(kv, session))) {
                 protectedSessions.add(session.id);
                 continue;
               }
-              if (!cooperative) receipt = null;
+              if (!extractionEnabled) receipt = null;
             } catch (error) {
               protectedSessions.add(session.id);
               logger.warn("Stale recovery read failed", { sessionId: session.id, error: String(error) });
               continue;
             }
           }
+          const durable = cooperative || !!receipt;
           if (summarized && !receipt) continue;
-          if (dryRun && !cooperative) {
+          if (dryRun && !durable) {
             stats.staleSessions++;
           } else {
             const observations = await kv
@@ -239,7 +244,7 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
                 return null;
               });
             if (!observations) {
-              if (cooperative) protectedSessions.add(session.id);
+              if (durable) protectedSessions.add(session.id);
               continue;
             }
 
@@ -282,11 +287,11 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
               continue;
             }
             if (hasCompressedObservations) {
-              if (cooperative) protectedSessions.add(session.id);
+              if (durable) protectedSessions.add(session.id);
               if (summarized && receipt?.admitted && !receipt.graphOnly) {
                 recovered = true;
               } else {
-                if (cooperative) {
+                if (durable) {
                   // Prepare before summarizing. A failed admission can then be
                   // retried even after a restart with a now-current summary.
                   const prepared = await withKeyedLock(`obs:${session.id}`, async () => {
@@ -305,7 +310,7 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
                   });
                   if (!prepared) continue;
                 }
-                const outcome = await recoverStaleSession(sdk, session.id, cooperative ? instance : undefined,
+                const outcome = await recoverStaleSession(sdk, session.id, durable ? instance : undefined,
                   receipt?.admitted && receipt.graphOnly);
                 if (!outcome) continue;
                 graphOnly = outcome === "graphOnly";
@@ -320,7 +325,7 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
             }
 
             try {
-              const removed = await withKeyedLock(`obs:${session.id}`, async () => {
+              const removed = await withDeletionLock(session.id, async () => {
                 const current = await kv.get<Session>(KV.sessions, session.id);
                 if (!current || sessionRevision(current) !== revision) return false;
                 if (instance !== current.graphInstanceId && (!recovered || instance !== undefined)) return false;
@@ -328,10 +333,10 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
                 if (JSON.stringify(currentObservations) !== observationsRevision) return false;
                 const remove = async () => {
                   const graph = cooperative || current.graphInstanceId ? await pinGraphState(kv) : kv;
-                  if (cooperative && (recovered || graphOnly) && generation !== await getGraphGeneration(kv)) return false;
+                  if (durable && (recovered || graphOnly) && generation !== await getGraphGeneration(kv)) return false;
                   const pending = await graphGrantPending(graph, current);
                   if (pending || graphOnly || changed) {
-                    if (cooperative && (recovered || graphOnly) && (!summarized || !receipt?.admitted || !!receipt.graphOnly !== graphOnly)) {
+                    if (durable && (recovered || graphOnly) && (!summarized || !receipt?.admitted || !!receipt.graphOnly !== graphOnly)) {
                       await kv.set(KV.graphControl, key, { revision: fingerprint(), admitted: true, generation,
                         owner: instance, ...(graphOnly && { graphOnly }) });
                     }
@@ -343,7 +348,7 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
                   await kv.delete(KV.summaryRepairs, session.id);
                   await graph.delete(KV.graphCoverage, session.id);
                   await kv.delete(KV.sessions, session.id);
-                  if (cooperative && (recovered || receipt)) await kv.delete(KV.graphControl, key).catch(() => {});
+                  if (durable && (recovered || receipt)) await kv.delete(KV.graphControl, key).catch(() => {});
                   return true;
                 };
                 return cooperative || current.graphInstanceId ? withKeyedLock("graph:persist", remove) : remove();

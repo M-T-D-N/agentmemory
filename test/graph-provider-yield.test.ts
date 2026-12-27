@@ -633,7 +633,7 @@ async function recoveryFixture() {
   return { ...f, id, evict, live, summarize, compress };
 }
 
-it("does not let identity failure block stop or admit an unbound graph job", async () => {
+it("recovers a transient identity failure without admitting an unbound graph job", async () => {
   const f = await recoveryFixture();
   const extract = vi.fn();
   f.handlers.set("mem::graph-extract", extract);
@@ -642,7 +642,71 @@ it("does not let identity failure block stop or admit an unbound graph job", asy
   const identity = await graphStopIdentity(f.kv,live!);
   await f.handlers.get("event::session::stopped")!({sessionId:f.id, ...identity});
   expect(f.summarize).toHaveBeenCalledOnce();
-  expect(extract).not.toHaveBeenCalled();
+  const owner = (await f.kv.get<{graphInstanceId:string}>(KV.sessions, f.id))?.graphInstanceId;
+  expect(owner).toBeTruthy();
+  expect(extract).toHaveBeenCalledWith({sessionId:f.id, graphInstanceId:owner, enqueue:true});
+});
+
+it("still reflects after a transient post-summary ownership read failure", async () => {
+  const f = await recoveryFixture();
+  vi.stubEnv("AGENTMEMORY_REFLECT", "true");
+  const {owner} = await f.grant(f.id);
+  const reflect = vi.fn();
+  f.handlers.set("mem::slot-reflect", reflect);
+  f.handlers.set("mem::summarize", async () => {
+    await f.summarize();
+    vi.spyOn(f.kv, "get").mockRejectedValueOnce(Error("temporary read failure"));
+    return {success:true};
+  });
+  await f.handlers.get("event::session::stopped")!({sessionId:f.id,graphInstanceId:owner});
+  expect(reflect).toHaveBeenCalledOnce();
+  expect(await f.kv.get(KV.graphControl, queueKey)).toMatchObject([{owner}]);
+});
+
+it.each(["pending", "not admitted"])("drains inherited recovery with yield off (%s)", async state => {
+  const f = await recoveryFixture();
+  if (state === "not admitted") f.handlers.set("mem::graph-extract", async () => { throw Error("offline"); });
+  await f.evict();
+  stops.pop()!();
+  vi.stubEnv("AGENTMEMORY_GRAPH_YIELD","false");
+  const restarted = await setup(provider(), f.state);
+  registerEventTriggers(restarted.sdk as never, f.kv);
+  registerEvictFunction(restarted.sdk as never, f.kv);
+  restarted.handlers.set("mem::summarize", async () => ({success:true,unchanged:true}));
+  const evict = () => restarted.handlers.get("mem::evict")!({});
+  expect(await evict()).toMatchObject({ staleSessions:0 });
+  await vi.advanceTimersByTimeAsync(6000);
+  expect((await f.coverage(f.id))?.observations).toMatchObject({a:{llm:true}, b:{llm:true}});
+  expect(await evict()).toMatchObject({ staleSessions:1 });
+});
+
+it("keeps owner-checked heuristic extraction available on a keyless stop", async () => {
+  const primary = {...provider(),name:"noop"};
+  const f = await setup(primary);
+  await f.add("live","a");
+  const {owner} = await f.grant("live");
+  const stop = (graphInstanceId:string) => f.handlers.get("mem::graph-extract")!({
+    sessionId:"live", graphInstanceId, enqueue:true,
+  });
+  expect(await stop("replaced")).toMatchObject({batches:0});
+  expect(await f.coverage("live")).toBeNull();
+  expect(await stop(owner)).toMatchObject({llm:false,batches:1});
+  expect(primary.compress).not.toHaveBeenCalled();
+});
+
+it("holds admission through observation deletion under the project cap", async () => {
+  const f = await setup(provider());
+  registerEvictFunction(f.sdk as never,f.kv);
+  await f.add("live","a","b");
+  await f.kv.set(KV.config,"eviction",{maxObservationsPerProject:1});
+  const remove = f.kv.delete.bind(f.kv);
+  let locked = false;
+  f.kv.delete = async (scope, key) => {
+    if (scope === KV.observations("live")) locked = isKeyedLockHeld("graph:admission") && isKeyedLockHeld("obs:live");
+    return remove(scope,key);
+  };
+  expect(await f.handlers.get("mem::evict")!({})).toMatchObject({capEvictions:1});
+  expect(locked).toBe(true);
 });
 
 it("holds the generation publication lock through recovered session deletion", async () => {
@@ -652,7 +716,7 @@ it("holds the generation publication lock through recovered session deletion", a
   const remove = f.kv.delete.bind(f.kv);
   let locked = false;
   f.kv.delete = async (scope, key) => {
-    if (scope === KV.sessions) locked = isKeyedLockHeld("graph:persist");
+    if (scope === KV.sessions) locked = isKeyedLockHeld("graph:persist") && isKeyedLockHeld("graph:admission");
     return remove(scope,key);
   };
   expect(await f.evict()).toMatchObject({staleSessions:1});
@@ -1388,8 +1452,12 @@ it.each(["stop", "build"])("extracts fresh work while one observation is cooling
   await f.resume();
   await vi.advanceTimersByTimeAsync(15000);
   await f.add("s", "fresh");
-  if (wake === "stop") await f.run("s");
-  else await f.handlers.get("mem::graph-build")!({});
+  const outcome = wake === "stop" ? await f.run("s") : await f.handlers.get("mem::graph-build")!({});
+  expect(outcome).toMatchObject({queued:true, batches:1});
+  if (wake === "build") {
+    expect(outcome).toMatchObject({remainingSessions:1,truncated:true,llm:false});
+    expect(outcome.cursor).toBeUndefined();
+  }
   expect((await f.coverage("s"))?.observations.fresh?.llm).toBe(true);
   expect(fn.mock.calls[4]?.[1]).not.toContain("recordold");
   await vi.advanceTimersByTimeAsync(GRAPH_LLM_RETRY_MS - 5001);

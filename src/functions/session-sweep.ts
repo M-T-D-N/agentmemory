@@ -73,7 +73,6 @@ export function registerSessionSweepFunction(sdk: IIIClient, kv: StateKV): void 
               .trigger({
                 function_id: "event::session::stopped",
                 payload: { sessionId: candidate.id, skipConsolidation: true,
-                  ...("skipGraph" in abandonedSession && abandonedSession.skipGraph && { skipGraph: true }),
                   ...(abandonedSession.graphInstanceId && { graphInstanceId: abandonedSession.graphInstanceId }) },
                 action: TriggerAction.Void(),
               })

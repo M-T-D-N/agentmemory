@@ -997,7 +997,7 @@ export function registerGraphFunction(
         // Snapshot work under the same lock as forget and session start.
         // Never hold the observation lock while calling the provider.
         const work = () => graphWork(kv, sessionId, llmPassEnabled());
-        const input = cooperative ? await withKeyedLock(`obs:${sessionId}`, async () =>
+        const input = pinned ? await withKeyedLock(`obs:${sessionId}`, async () =>
           owner && (await kv.get<Session>(KV.sessions, sessionId))?.graphInstanceId === owner ? work() : undefined,
         ) : await work();
         const { known, pending, fresh, retryAt } = input ?? { known: new Set<string>(), pending: [], fresh: 0 };
@@ -1005,7 +1005,7 @@ export function registerGraphFunction(
         if (pending.length === 0) {
           return { ...backoff, success: true, nodesAdded: 0, edgesAdded: 0, llm: llmPassEnabled(), batches: 0, failedBatches: 0, remaining: 0 };
         }
-        const grant = cooperative && owner ? { sessionId, owner } : undefined;
+        const grant = owner ? { sessionId, owner } : undefined;
         const result = await extractAll(kv, pending, { ...options, fresh, grant }, (batch, outcome) =>
           markGraphCoverage(kv, sessionId, known, batch, outcome),
         );
@@ -1016,12 +1016,18 @@ export function registerGraphFunction(
     });
   }
 
-  const queue = graphResumeQueue(state, cooperative, (kv, entry, single, deadline) =>
+  // A change in scheduling policy must not strand grants from a prior worker.
+  // Only an enabled extractor can drain them. Ordinary non-yield calls stay direct.
+  const queue = graphResumeQueue(state, llmPassEnabled(), (kv, entry, single, deadline) =>
     executeSession(entry.sessionId, { batchSize: entry.batchSize, single, deadline }, kv, entry.owner), queueOwner);
 
   function extractSession(sessionId: string, options: GraphExtractOptions, enqueue = false, owner?: string) {
-    if (!cooperative) return executeSession(sessionId, options);
-    const size = batchSize(options.batchSize)!;
+    if (!cooperative && !(owner && enqueue)) return executeSession(sessionId, options);
+    // No model is configured on a keyless worker. Keep the normal heuristic
+    // path, checking the stop owner on both snapshot and publication. Never
+    // consume a previously queued model grant as part of this direct call.
+    if (!llmPassEnabled()) return pinGraphState(state).then(kv => executeSession(sessionId, options, kv, owner));
+    const size = batchSize(options.batchSize) ?? getGraphBatchSize();
     return queue.dispatch({ sessionId, batchSize: size, owner },
       (pinned, entry) => executeSession(sessionId, { ...options, batchSize: size }, pinned, entry.owner),
       { deadline: options.deadline, enqueue });
@@ -1084,12 +1090,8 @@ export function registerGraphFunction(
           // this grant on the oldest runnable waiter, then revisit the cursor.
           // A cooling session stays on the durable queue. It cannot hold up
           // independent sessions that the build has not visited yet.
-          if (result.queued && !result.recheck && result.retryAt) {
-            firstSkippedQueued ??= next;
-            queuedSessions++;
-            continue;
-          }
-          const servingQueue = result.queued && !result.recheck;
+          const cooling = result.queued && !result.recheck && result.retryAt;
+          const servingQueue = result.queued && !result.recheck && !cooling;
           if (servingQueue) result = await queue.dispatch(undefined, undefined, { deadline });
           total.batches += result.batches;
           total.nodes += result.nodesAdded;
@@ -1098,6 +1100,11 @@ export function registerGraphFunction(
           llmFailed ??= result.llmFailed;
           // A concurrent stop can request a recheck even if coverage failed.
           if (!result.success && result.error !== result.llmFailed) error = result.error;
+          if (cooling && result.success && !result.deferred) {
+            firstSkippedQueued ??= next;
+            queuedSessions++;
+            continue;
+          }
           if (result.deferred || result.queued) {
             deferred = !!result.deferred;
             queued = !!result.queued;

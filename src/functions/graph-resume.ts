@@ -40,13 +40,16 @@ export async function ensureGraphOwner(kv: StateKV, session: Session) {
 
 // Capture the instance under the initiator's observation lock, before the
 // detached stop can race a forget followed by reuse of the same session ID.
-export async function graphStopIdentity(kv: StateKV, session: Session): Promise<{graphInstanceId?: string; skipGraph?: true}> {
+export async function graphStopIdentity(kv: StateKV, session: Session): Promise<{graphInstanceId?: string}> {
   if (!isGraphExtractionEnabled() || !isGraphYieldEnabled()) return {};
   try {
     return { graphInstanceId: await ensureGraphOwner(kv, session) };
   } catch {
-    logger.warn("Skipping graph admission for a stop without a durable session identity", { sessionId: session.id });
-    return { skipGraph: true };
+    // Still under obs:<session>. A lost acknowledgement may already have
+    // assigned the owner. Retry once before committing a terminal status.
+    const live = await kv.get<Session>(KV.sessions, session.id);
+    if (!live) throw Error("Missing session during graph admission");
+    return { graphInstanceId: await ensureGraphOwner(kv, live) };
   }
 }
 
@@ -317,7 +320,7 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
             else if (!flight.recheck && !result.remaining && result.retryAt) {
               next.notBefore = result.retryAt;
               next.cooling = true;
-              if (!result.batches) result.queued = true;
+              result.queued = true;
             }
             queue.push(next);
           }

@@ -55,8 +55,12 @@ export function registerEventTriggers(sdk: IIIClient, kv: StateKV): void {
   sdk.registerFunction("event::session::stopped", async (data: {
     sessionId: string; skipConsolidation?: boolean; graphInstanceId?: string; skipGraph?: boolean;
   }) => {
+    // A transient read after summary publication must not lose the only
+    // changed-summary notification. Never act on an unverified replacement.
+    const readOwner = () => kv.get<Session>(KV.sessions, data.sessionId);
     const stale = async () => data.graphInstanceId !== undefined &&
-      (await kv.get<Session>(KV.sessions, data.sessionId))?.graphInstanceId !== data.graphInstanceId;
+      (await readOwner().catch(readOwner))?.graphInstanceId !== data.graphInstanceId;
+    const durable = cooperative || !!data.graphInstanceId;
     if (await stale()) return { success: false, unchanged: true };
     const summary = await sdk.trigger<typeof data, { unchanged?: boolean } | undefined>({
       function_id: "mem::summarize",
@@ -74,7 +78,7 @@ export function registerEventTriggers(sdk: IIIClient, kv: StateKV): void {
         );
     if (await stale()) return { success: false, unchanged: true };
     let admissionFailure: { error: unknown } | undefined;
-    if (cooperative && !data.skipGraph) {
+    if (durable && !data.skipGraph) {
       // Wait for durable admission, not the provider. A retry of a stop whose
       // summary was already stored must be able to recreate a missing grant.
       try {
@@ -93,7 +97,7 @@ export function registerEventTriggers(sdk: IIIClient, kv: StateKV): void {
       fireVoid("mem::slot-reflect", { sessionId: data.sessionId });
     }
     // Unconditional: mem::graph-extract gates its LLM pass internally.
-    if (!cooperative && !data.skipGraph) fireVoid("mem::graph-extract", { sessionId: data.sessionId });
+    if (!durable && !data.skipGraph) fireVoid("mem::graph-extract", { sessionId: data.sessionId });
     try {
       await nameSession(kv, data.sessionId);
     } catch (err) {

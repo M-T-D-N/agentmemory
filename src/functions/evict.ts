@@ -397,9 +397,12 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
           .catch(() => []);
         const compressed = obs.filter((o) => o.title);
         const discarded = new Set<string>();
-        if (dryRun && session.graphInstanceId && !protectedSessions.has(session.id)) {
+        if ((dryRun || !extractionEnabled) && session.graphInstanceId && !protectedSessions.has(session.id)) {
           if (await graphGrantPending(kv, session).catch(() => true)) protectedSessions.add(session.id);
         }
+        // A paused extractor cannot discharge its old grants. Keep those
+        // inputs without charging other sessions for the suspended backlog.
+        if (!extractionEnabled && protectedSessions.has(session.id)) continue;
 
         for (const o of compressed) {
           if (protectedSessions.has(session.id)) break;

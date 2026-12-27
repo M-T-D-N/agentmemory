@@ -1001,7 +1001,7 @@ export function registerGraphFunction(
           owner && (await kv.get<Session>(KV.sessions, sessionId))?.graphInstanceId === owner ? work() : undefined,
         ) : await work();
         const { known, pending, fresh, retryAt } = input ?? { known: new Set<string>(), pending: [], fresh: 0 };
-        const backoff = options.single && retryAt ? { retryAt } : {};
+        const backoff = pinned && retryAt ? { retryAt } : {};
         if (pending.length === 0) {
           return { ...backoff, success: true, nodesAdded: 0, edgesAdded: 0, llm: llmPassEnabled(), batches: 0, failedBatches: 0, remaining: 0 };
         }

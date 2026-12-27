@@ -622,12 +622,16 @@ export function isGraphYieldEnabled(): boolean {
 
 export function graphProviderConfig(): ProviderConfig | undefined {
   const env = getMergedEnv();
-  const route = env.AGENTMEMORY_GRAPH_PROVIDER?.trim();
+  const route = env.AGENTMEMORY_GRAPH_PROVIDER?.trim().toLowerCase();
   if (!route || env.GRAPH_EXTRACTION_ENABLED !== "true") return;
   const scoped = { ...env, AGENTMEMORY_LLM_PROVIDER: route };
   const choice = resolveLlmChoice(scoped);
   if (choice.kind === "noop") {
-    throw new Error("Invalid or unavailable AGENTMEMORY_GRAPH_PROVIDER. Check the provider and its configuration.");
+    // Only echo recognized provider names, never an arbitrary environment value.
+    if (choice.hint && (isLlmProviderName(route) || route === "agent-sdk")) {
+      throw new Error(choice.hint.replace("AGENTMEMORY_LLM_PROVIDER", "AGENTMEMORY_GRAPH_PROVIDER"));
+    }
+    throw new Error(`Invalid AGENTMEMORY_GRAPH_PROVIDER. Use one of: ${LLM_PROVIDER_NAMES.join(", ")}, agent-sdk.`);
   }
   return providerSettings(scoped, choice);
 }

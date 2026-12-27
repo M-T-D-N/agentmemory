@@ -319,6 +319,90 @@ it.each(["initial", "queued"])("PR6-FIX-4 rotates a read failure (%s) behind hea
   expect(run.mock.calls.at(-1)?.[1].sessionId).toBe("b");
 });
 
+it("requires a durable grant even on a timer retry after rejected admission", async () => {
+  const { kv, intercept } = createGraphIndexState();
+  let offline = true;
+  intercept(async (fn, p) => {
+    if (offline && fn === "state::set" && p.key === queueKey) throw Error("offline");
+  });
+  const run = vi.fn(async () => {
+    expect(await kv.get(KV.graphControl, queueKey)).toMatchObject([{sessionId:"a"}]);
+    return completed;
+  });
+  const q = graphResumeQueue(kv, true, run);
+  stops.push(q.stop);
+  await expect(q.dispatch(waiting("a"), undefined, {enqueue:true})).rejects.toThrow("offline");
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(run).not.toHaveBeenCalled();
+  offline = false;
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(run).toHaveBeenCalledOnce();
+  expect(await kv.get(KV.graphControl, queueKey)).toBeNull();
+});
+
+it("retries a transient first admission read before acknowledging a stopped event", async () => {
+  const f = await setup(provider());
+  await f.add("s", "a");
+  registerEventTriggers(f.sdk as never, f.kv);
+  f.handlers.set("mem::summarize", async () => ({success:true}));
+  const read = f.kv.get.bind(f.kv);
+  let fail = true;
+  f.kv.get = async <T>(scope: string, key: string) => {
+    if (fail && key === queueKey) { fail = false; throw Error("first queue read"); }
+    return read<T>(scope,key);
+  };
+  await f.handlers.get("event::session::stopped")!({sessionId:"s",skipConsolidation:true});
+  expect(fail).toBe(false);
+  expect(await read(KV.graphControl,queueKey)).toMatchObject([{sessionId:"s"}]);
+  stops.pop()!();
+  const restarted = await setup(provider(), f.state);
+  await vi.advanceTimersByTimeAsync(6000);
+  expect((await restarted.coverage("s"))?.observations.a?.llm).toBe(true);
+});
+
+it("keeps inherited observation cooldowns on the first cooperative build", async () => {
+  vi.stubEnv("AGENTMEMORY_GRAPH_YIELD","false");
+  const first = await setup(provider(vi.fn().mockRejectedValue(Error("offline"))));
+  await first.add("s","old");
+  for (let i=0;i<3;i++) await first.run("s");
+  expect((await first.coverage("s"))?.observations.old?.failures).toBe(3);
+  stops.pop()!();
+  vi.stubEnv("AGENTMEMORY_GRAPH_YIELD","true");
+  const f = await setup(provider(),first.state);
+  expect(await f.handlers.get("mem::graph-build")!({})).toMatchObject({queued:true,remainingSessions:1});
+  expect(await f.kv.get(KV.graphControl, queueKey)).toMatchObject([{sessionId:"s",cooling:true}]);
+  await vi.advanceTimersByTimeAsync(GRAPH_LLM_RETRY_MS);
+  expect((await f.coverage("s"))?.observations.old?.llm).toBe(true);
+});
+
+it("names the graph selector and the missing provider key", () => {
+  vi.stubEnv("AGENTMEMORY_GRAPH_PROVIDER","openai");
+  vi.stubEnv("OPENAI_API_KEY","");
+  expect(() => select(provider(),vi.fn())).toThrow(/AGENTMEMORY_GRAPH_PROVIDER=openai.*OPENAI_API_KEY/);
+  vi.stubEnv("AGENTMEMORY_GRAPH_PROVIDER"," OpenAI ");
+  expect(() => select(provider(),vi.fn())).toThrow(/AGENTMEMORY_GRAPH_PROVIDER=openai.*OPENAI_API_KEY/);
+  vi.stubEnv("AGENTMEMORY_GRAPH_PROVIDER","agent-sdk");
+  vi.stubEnv("AGENTMEMORY_ALLOW_AGENT_SDK","false");
+  expect(() => select(provider(),vi.fn())).toThrow(/AGENTMEMORY_GRAPH_PROVIDER=agent-sdk.*AGENTMEMORY_ALLOW_AGENT_SDK/);
+  vi.stubEnv("AGENTMEMORY_GRAPH_PROVIDER","unknown-fixture");
+  expect(() => select(provider(),vi.fn())).not.toThrow(/unknown-fixture/);
+});
+
+it.each(["queued","unadmitted"])("does not displace other rows for paused %s extraction", async mode => {
+  const f = await recoveryFixture();
+  if (mode === "unadmitted") f.handlers.set("mem::graph-extract",async () => { throw Error("offline"); });
+  await f.evict();
+  stops.pop()!();
+  vi.stubEnv("GRAPH_EXTRACTION_ENABLED","false");
+  registerEvictFunction(f.sdk as never,f.kv);
+  await f.add("other","c","d");
+  await f.kv.set(KV.config,"eviction",{maxObservationsPerProject:1});
+  const evict = f.handlers.get("mem::evict")!;
+  for (const dryRun of [true,false]) expect(await evict({dryRun})).toMatchObject({capEvictions:1});
+  expect(await f.kv.list(KV.observations("other"))).toHaveLength(1);
+  expect(await f.kv.list(KV.observations(f.id))).toHaveLength(2);
+});
+
 it("PR6-FIX-5 retains the failed cooldown and retries the checkpoint before another grant", async () => {
   const { kv, intercept } = createGraphIndexState();
   await kv.set(KV.graphControl, queueKey, [waiting("a"), waiting("b")]);

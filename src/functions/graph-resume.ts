@@ -190,7 +190,10 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
         try { await checkpoint(kv, key, unsaved.queue); }
         catch { /* Healthy sessions can still run against the local queue. */ }
       }
-      const queue = (unsaved?.queue ?? await kv.get<Entry[]>(KV.graphControl, key) ?? []).slice();
+      // A detached stop may already have published its summary. Retry a
+      // transient admission read under the lock, never assume an empty queue.
+      const read = () => kv.get<Entry[]>(KV.graphControl, key);
+      const queue = (unsaved?.queue ?? await (enqueue ? read().catch(read) : read()) ?? []).slice();
       const failure = unread.get(key);
       if (failure) {
         const pos = queue.findIndex(item => item.sessionId === failure.sessionId && item.owner === failure.owner);
@@ -222,8 +225,10 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
       const head = queue[index];
       if (request && (!waiting || refresh)) {
         const admission = waiting ? queue : [...queue, request];
-        try { await checkpoint(kv, key, admission); }
-        catch { await checkpoint(kv, key, admission); }
+        // A local-only owner is invisible to eviction. Fence just this
+        // admission until a checkpoint succeeds, not the durable waiters.
+        try { await checkpoint(kv, key, admission, request.sessionId); }
+        catch { await checkpoint(kv, key, admission, request.sessionId); }
       }
       if (request && (enqueue || (head && head.sessionId !== id))) {
         schedule(enqueue && (!head || head.sessionId === id) ? 0 : 10, !!enqueue);
@@ -311,7 +316,7 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
           }
           queue.splice(index, 1);
           const stalled = result.batches === 0 && result.remaining > 0;
-          const retry = failed || flight.recheck || result.deferred || (single && (result.remaining > 0 || result.retryAt));
+          const retry = failed || flight.recheck || result.deferred || result.retryAt || (single && result.remaining > 0);
           if (retry) {
             const next: Entry = { sessionId: entry.sessionId, batchSize: entry.batchSize,
               ...(entry.owner && { owner: entry.owner }) };

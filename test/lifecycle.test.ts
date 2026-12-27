@@ -1231,6 +1231,28 @@ it.each([true, false])("keeps the legacy slot during overlapping archives (visib
   expect(await kv.get(KV.imageEmbeddings, ref)).toMatchObject({ owners: [older, ...neighbours, hidden] });
 });
 
+it.each([true, false])("keeps fresh explicit owners after legacy expansion (restore legacy first: %s)", async first => {
+  const { moveImageOwner, withImageOwner } = await import("../src/functions/image-refs.js");
+  const { kv, ref, search } = visionFixture();
+  const hidden = { sessionId: "other", observationId: "b" };
+  const fresh = { sessionId: "s", observationId: "new" };
+  const legacy = { sessionId: "s" };
+  const image = { imageRef: ref, vector: [1] };
+  await kv.set(KV.imageEmbeddings, ref, { ...image, owners: [legacy, hidden] });
+  await moveImageOwner(kv as never, ref, "other", "b", "vb", false, "2026-01-02");
+  await kv.set(scope, "new", { sessionId: "s", id: "new", imageRef: ref, timestamp: "2026-01-03" });
+  await kv.set(KV.imageEmbeddings, ref, { ...image, owners: withImageOwner([legacy], fresh) });
+  await moveImageOwner(kv as never, ref, "s", "a", "va", false, "2026-01-01");
+  const restoreLegacy = () => moveImageOwner(kv as never, ref, "s", "a", "va", true);
+  if (first) await restoreLegacy();
+  await moveImageOwner(kv as never, ref, "other", "b", "vb", true);
+  expect(await search()).toEqual([expect.objectContaining(fresh)]);
+  if (!first) await restoreLegacy();
+  expect(await kv.get(KV.imageEmbeddings, ref)).toMatchObject({
+    owners: [{ sessionId: "s", observationId: "a" }, hidden, fresh],
+  });
+});
+
 it("keeps an expanded capture after a visible owner with an earlier timestamp", async () => {
   const { moveImageOwner } = await import("../src/functions/image-refs.js");
   const { kv, ref, search } = visionFixture();

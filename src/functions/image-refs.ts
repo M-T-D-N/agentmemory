@@ -171,7 +171,7 @@ export function forgetImageHold(kv: StateKV, path: string, sessionId: string, ob
 // original order, but only publish its still-visible siblings.
 async function expandSessionOwner(
   kv: StateKV, path: string, sessionId: string, id: string, timestamp: string | undefined, owners: ImageOwner[],
-  aliases: Map<string, string>,
+  aliases: Map<string, string>, implicit: Set<string>,
 ): Promise<ImageOwner[]> {
   const instant = (date?: string) => {
     const ms = Date.parse(date ?? "");
@@ -203,6 +203,7 @@ async function expandSessionOwner(
   }
   const missing = captures.filter(c => !explicit.has(ownerKey({ sessionId, observationId: c.observationId })));
   if (!missing.length) return [...explicit.values()];
+  for (const { observationId } of missing) implicit.add(ownerKey({ sessionId, observationId }));
   // Keep explicit ranks stable. Insert implicit captures by timestamp, using
   // the old session slot when either timestamp is missing or they tie.
   const legacyRank = owners.findIndex(isLegacy);
@@ -259,8 +260,9 @@ export async function moveImageOwner(
     }
     const legacy = (o: ImageOwner) => !o.observationId && o.sessionId === session;
     const aliases = new Map<string, string>();
+    const implicit = new Set<string>();
     if (owners.some(legacy)) {
-      owners = await expandSessionOwner(kv, filePath, session, id, timestamp, owners, aliases);
+      owners = await expandSessionOwner(kv, filePath, session, id, timestamp, owners, aliases, implicit);
     }
     const matches = (o: ImageOwner) => o.observationId === id && (!o.sessionId || o.sessionId === session);
     if (!holds?.hidden.includes(token)) {
@@ -281,13 +283,15 @@ export async function moveImageOwner(
       // were ordered by timestamp. Later additions stay at the end.
       const slots = Array.from({ length: known.length + 1 }, () => [] as string[]);
       let left = 0;
-      const positions = current.map((key, i) => {
+      const positions = current.map(key => {
         const rank = ranks.get(key);
         if (rank !== undefined) {
           left = rank + 1;
           return rank;
         }
-        return slot >= 0 && owners[i].sessionId === session ? Math.max(slot, left) : known.length;
+        // Only implicit captures inherit the legacy slot. An explicit owner
+        // added since the first hold is newer even within the same session.
+        return slot >= 0 && implicit.has(key) ? Math.max(slot, left) : known.length;
       });
       let right = known.length;
       for (let i = current.length - 1; i >= 0; i--) {

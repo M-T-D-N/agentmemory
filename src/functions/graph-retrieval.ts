@@ -274,49 +274,48 @@ export class GraphQuery {
           (backed ? selected : queue).push(node);
         }
       };
-      // Every name containing a term is on its first character's posting.
-      // Shorter aliases that omit the first character can be found directly
-      // by name, even when every character has a long posting.
-      type Scan = { character: string; remaining: number; cursor?: string };
-      const first = new Set(names.map(name => [...name][0]));
-      const primary: Scan[] = [...first].map(character => ({ character, remaining: MAX_CANDIDATES }));
-      const secondary: Scan[] = [];
-      const examined = new Set<string>();
-      // A shorter alias is itself an indexed name. Look up substrings across
-      // terms before noisy character postings can consume the candidate cap.
+      // The 128-entry limit belongs to a posting, not to the union of
+      // unrelated terms. Rotate pages under the shared reader budget so a
+      // rejected alias cannot consume another term's last candidate.
+      type Scan = { kind: "character" | "name"; key: string; remaining: number; cursor?: string };
       const terms = names.map(name => [...name]);
+      const first = new Set(terms.map(chars => chars[0]));
+      const scans: Scan[] = [...first].map(key => ({ kind: "character", key, remaining: MAX_CANDIDATES }));
+      const examined = new Set<string>();
+      // A shorter alias may omit the first character. Its name posting is
+      // selective even on dense graphs. Keep the cursor for subsequent pages.
       const tried = new Set(names);
       let fallback = terms.some(chars => chars.length > 16);
       shorter: for (let omitted = 1; omitted < 16; omitted++) {
         for (let start = 0; start <= omitted; start++) {
           for (const chars of terms) {
             if (omitted >= chars.length) continue;
-            const part = chars.slice(start, chars.length - omitted + start);
-            const key = part.join("");
+            const key = chars.slice(start, chars.length - omitted + start).join("");
             if (tried.has(key) || !key.trim()) continue;
-            const limit = Math.min(DISCOVERY_PAGE_SIZE, MAX_CANDIDATES - examined.size, Math.floor((discoveryReads() - 1) / 2));
-            if (tried.size - names.length >= MAX_START_NODES || limit <= 0) { fallback = true; break shorter; }
+            if (tried.size - names.length >= MAX_START_NODES) { fallback = true; break shorter; }
             tried.add(key);
-            const page = await reader.posting("name", key, { limit });
-            if (page.cursor) fallback = true;
-            for (const id of page.ids) {
-              if (candidates.has(id) || examined.has(id)) continue;
-              examined.add(id);
-              const node = await reader.getNode(id);
-              if (node && !node.stale && nodeNames(node).includes(key)) {
-                candidates.set(id, node);
-                partialQueue.push(node);
-              }
-            }
+            scans.push({ kind: "name", key, remaining: MAX_CANDIDATES });
           }
         }
       }
       if (fallback) {
         this.truncated();
-        const later = new Set(terms.flatMap(chars => chars.slice(1, 16)));
-        for (const character of later) if (!first.has(character) && character.trim()) primary.push({ character, remaining: 16 });
+        // If direct alias probes were capped, every remaining character
+        // can still be the start of a shorter name. Alternate ends across
+        // terms, stopping once even a single read per scan fills the budget.
+        const later = new Set(first);
+        const width = Math.max(...terms.map(chars => chars.length));
+        for (let i = 1; i < width && scans.length < discoveryReads(); i++) {
+          for (const chars of terms) {
+            if (i >= chars.length) continue;
+            const key = i % 2 ? chars.at(-(i + 1) / 2)! : chars[i / 2];
+            if (!key.trim() || later.has(key)) continue;
+            later.add(key);
+            scans.push({ kind: "character", key, remaining: MAX_CANDIDATES });
+            if (scans.length >= discoveryReads()) break;
+          }
+        }
       }
-      partialQueue.sort(rank);
       let exactTurn = true;
       while (discoveryReads() > 0 && !reader.exhausted) {
         if (nodes.length === MAX_START_NODES && exact.has(nodes[nodes.length - 1].id) && !exactQueue.some(competitive)) {
@@ -331,23 +330,18 @@ export class GraphQuery {
         // Leave selected nodes a fair turn to contribute additional citations.
         if (selected.length && discoveryReads() > 0) await probe(selected);
         if (discoveryReads() <= 0) break;
-        const scans = primary.length ? primary : secondary;
-        if (!scans.length || examined.size >= MAX_CANDIDATES) {
-          if (scans.length) this.truncated();
+        if (!scans.length) {
           if (!exactQueue.length && !partialQueue.length) break;
           continue;
         }
         const scan = scans.shift()!;
-        const sampling = !first.has(scan.character) && !scan.cursor;
-        const limit = Math.min(scan.remaining, sampling ? 1 : DISCOVERY_PAGE_SIZE, MAX_CANDIDATES - examined.size, Math.floor((discoveryReads() - 1) / 2));
+        const sample = scan.kind === "character" && !first.has(scan.key) && !scan.cursor;
+        const limit = Math.min(scan.remaining, sample ? 1 : DISCOVERY_PAGE_SIZE, Math.floor((discoveryReads() - 1) / 2));
         if (limit <= 0) { this.truncated(); break; }
-        const page = await reader.posting("character", scan.character, { limit, cursor: scan.cursor });
+        const page = await reader.posting(scan.kind, scan.key, { limit, cursor: scan.cursor });
         const pending = partialQueue.length;
         scan.remaining -= page.ids.length;
-        if (page.cursor && page.ids.length && scan.remaining > 0) {
-          const queue = first.has(scan.character) || page.total <= 16 ? primary : secondary;
-          queue.push({ ...scan, cursor: page.cursor });
-        }
+        if (page.cursor && page.ids.length && scan.remaining > 0) scans.push({ ...scan, cursor: page.cursor });
         else if (page.cursor) this.truncated();
         for (const id of page.ids) {
           if (candidates.has(id) || examined.has(id)) continue;
@@ -365,7 +359,7 @@ export class GraphQuery {
           partialQueue.sort((a, b) => (offsets.get(a.id) ?? 0) - (offsets.get(b.id) ?? 0) || rank(a, b));
         }
       }
-      if (exactQueue.length || partialQueue.length || primary.length || secondary.length) this.truncated();
+      if (exactQueue.length || partialQueue.length || scans.length) this.truncated();
       const results = new Map<string, GraphRetrievalResult>();
       const excluded = new Set<string>();
       for (const node of nodes) await this.append(reader, node, results, excluded, 1, 0, targetLayer);

@@ -456,6 +456,52 @@ it.each(["exact","partial","late exact","wide exact","later term","wide partial"
   expect(calls.length-before).toBeLessThanOrEqual(514);
 });
 
+it.each(["foreign alias","later alias page","reverse terms","long suffix"])(
+  "keeps distinct graph postings reachable with a dense first term (%s)",async shape=>{
+    const {kv,calls}=createGraphIndexState();
+    await initializeGraphIndex(kv,{status:"ready"});
+    await kv.set(KV.lifecycle,"active",true);
+    for(const id of ["s","other"]){
+      await kv.set(KV.sessions,id,{id,project:id==="s"?"p":"elsewhere"});
+      await kv.set(KV.observations(id),id,{...row(id,"user"),sessionId:id});
+    }
+    const add=(id:string,name:string,sessionId="other")=>kv.set(KV.graphNodes,id,{
+      id,name,type:"concept",createdAt:stamp,properties:{},sourceObservationIds:[sessionId],
+    });
+    const term=shape==="long suffix"?"xxxxxxxxxxxxxxxxxyz":"xyz";
+    const primary=shape==="foreign alias";
+    await add("found",primary?"dense-hit":"yz","s");
+    if (primary) await add("foreign","e");
+    else if(shape==="long suffix") for(let i=0;i<10;i++) await add("later"+i,"yzy-"+i);
+    else {
+      for(let i=0;i<9;i++) await add("alias"+i,"yz");
+      for(let i=0;i<17;i++) await add("later"+i,"yzy-"+i);
+    }
+    for(let i=0;i<(primary?127:128);i++) await add("noise"+i,"dull"+i);
+    const query=new GraphRetrieval(kv,()=>"observation",id=>id)
+      .createQuery(async (_row,sid,read)=>(await read<{project:string}>(KV.sessions,sid))?.project==="p");
+    const before=calls.length;
+    const names=primary?["dense"]:shape==="reverse terms"?[term,"dense"]:["dense",term];
+    expect((await query.searchByEntities(names,1,5)).map(r=>r.obsId)).toEqual(["s"]);
+    expect(calls.length-before).toBeLessThanOrEqual(514);
+  },
+);
+
+it.each([["abcdefghijklmnopqrstuvwxyz","jk"],["x".repeat(50)+"ѱ"+"z".repeat(60),"ѱ"]])(
+  "does not skip interior aliases of long terms (%s)",async (name,alias)=>{
+    const {kv,calls}=createGraphIndexState();
+    await initializeGraphIndex(kv,{status:"ready"});
+    await kv.set(KV.observations("s"),"obs_ok",row("obs_ok"));
+    await kv.set(KV.graphNodes,"inner",{
+      id:"inner",name:alias,type:"concept",createdAt:stamp,properties:{},sourceObservationIds:["obs_ok"],
+    });
+    const query=new GraphRetrieval(kv,()=>"observation",()=>"s").createQuery();
+    const before=calls.length;
+    expect((await query.searchByEntities([name],1,5)).map(r=>r.obsId)).toEqual(["obs_ok"]);
+    expect(calls.length-before).toBeLessThanOrEqual(514);
+  },
+);
+
 it.each(["exact","partial","held"])("does not starve %s citations behind rejected graph results",async match=>{
   const {kv,calls} = createGraphIndexState();
   await initializeGraphIndex(kv,{status:"ready"});

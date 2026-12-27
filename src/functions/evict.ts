@@ -132,8 +132,8 @@ async function runRecoveredSessionConsolidation(sdk: IIIClient): Promise<void> {
   }
 }
 
-export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
-  const extractionEnabled = isGraphExtractionEnabled();
+export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider?: { name: string }): void {
+  const extractionEnabled = isGraphExtractionEnabled() && !graphProvider?.name.includes("noop");
   const cooperative = extractionEnabled && isGraphYieldEnabled();
   sdk.registerFunction("mem::evict", 
     async (data: { dryRun?: boolean }): Promise<EvictionStats> => {

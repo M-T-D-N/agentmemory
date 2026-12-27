@@ -342,7 +342,7 @@ async function main() {
   registerConsolidateFunction(sdk, kv, provider);
   registerPatternsFunction(sdk, kv);
   registerRememberFunction(sdk, kv);
-  registerEvictFunction(sdk, kv);
+  registerEvictFunction(sdk, kv, graphProvider);
   registerSessionSweepFunction(sdk, kv);
   registerSessionFinalizeFunction(sdk, kv);
 

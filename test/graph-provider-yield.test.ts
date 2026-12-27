@@ -155,6 +155,28 @@ it("returns on deadline while waiting for graph admission without a late grant",
   expect(await kv.get(KV.graphControl, queueKey)).toBeNull();
 });
 
+it.each(["read", "write"])("bounds completion %s while finishing reconciliation in the background",async stage=>{
+  const {kv,intercept}=createGraphIndexState();
+  const delayed=gate();
+  let completing=false, settled=false;
+  const run=vi.fn(async()=>{completing=true; return completed;});
+  const q=graphResumeQueue(kv,true,run);
+  stops.push(q.stop);
+  intercept(async(fn,p)=>{
+    if(completing && p.key===queueKey && fn===(stage==="read"?"state::get":"state::delete")) await delayed.ready;
+  });
+  const attempt=q.dispatch(waiting("a"),undefined,{deadline:Date.now()+50})
+    .then(result=>{settled=true;return result;});
+  await vi.advanceTimersByTimeAsync(60051);
+  const returned=settled;
+  delayed.release();
+  await vi.advanceTimersByTimeAsync(10);
+  expect(returned).toBe(true);
+  expect(await attempt).toMatchObject({queued:true,recheck:true,batches:1});
+  expect(await kv.get(KV.graphControl,queueKey)).toBeNull();
+  expect(run).toHaveBeenCalledOnce();
+});
+
 it("keeps failed grant backoff across a completion read outage", async () => {
   const { kv } = createGraphIndexState();
   const get = kv.get.bind(kv);
@@ -332,12 +354,61 @@ it("requires a durable grant even on a timer retry after rejected admission", as
   const q = graphResumeQueue(kv, true, run);
   stops.push(q.stop);
   await expect(q.dispatch(waiting("a"), undefined, {enqueue:true})).rejects.toThrow("offline");
+  await expect(q.dispatch(waiting("a"), undefined, {enqueue:true})).rejects.toThrow("offline");
   await vi.advanceTimersByTimeAsync(6000);
   expect(run).not.toHaveBeenCalled();
   offline = false;
   await vi.advanceTimersByTimeAsync(5000);
   expect(run).toHaveBeenCalledOnce();
   expect(await kv.get(KV.graphControl, queueKey)).toBeNull();
+});
+
+it("rearms an interrupted admission if a long grant consumed its timer", async()=>{
+  const {kv,intercept}=createGraphIndexState();
+  const delayed=gate();
+  let offline=false;
+  intercept(async(fn,p)=>{
+    if (offline && p.key===queueKey && fn==="state::get") throw Error("outage");
+  });
+  const run=vi.fn(async(_kv:unknown,entry:{sessionId:string})=>{
+    if (entry.sessionId==="a") await delayed.ready;
+    return completed;
+  });
+  const q=graphResumeQueue(kv,true,run);
+  stops.push(q.stop);
+  const first=q.dispatch(waiting("a"));
+  await vi.advanceTimersByTimeAsync(1);
+  offline=true;
+  await q.dispatch(waiting("b"),undefined,{enqueue:true});
+  await vi.advanceTimersByTimeAsync(6000);
+  offline=false;
+  delayed.release();
+  await first;
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(run.mock.calls.map(c=>c[1].sessionId)).toEqual(["a","b"]);
+});
+
+it("recovers a stop across restart after both admission reads fail without losing queued peers",async()=>{
+  const f=await setup(provider());
+  await f.add("s","a");
+  await f.add("t","b");
+  const existing=await f.grant("t");
+  await f.kv.set(KV.graphControl,queueKey,[existing]);
+  registerEventTriggers(f.sdk as never,f.kv);
+  f.handlers.set("mem::summarize",async()=>({success:true}));
+  const read=f.kv.get.bind(f.kv);
+  let failures=2;
+  f.kv.get=async<T>(scope:string,key:string)=>{
+    if(key===queueKey && failures>0){failures--;throw Error("read outage");}
+    return read<T>(scope,key);
+  };
+  await f.handlers.get("event::session::stopped")!({sessionId:"s",skipConsolidation:true});
+  expect(await read(KV.graphControl,queueKey)).toEqual([existing]);
+  stops.pop()!();
+  const restarted=await setup(provider(),f.state);
+  await vi.advanceTimersByTimeAsync(6000);
+  expect((await restarted.coverage("s"))?.observations.a?.llm).toBe(true);
+  expect((await restarted.coverage("t"))?.observations.b?.llm).toBe(true);
 });
 
 it("retries a transient first admission read before acknowledging a stopped event", async () => {
@@ -388,16 +459,18 @@ it("names the graph selector and the missing provider key", () => {
   expect(() => select(provider(),vi.fn())).not.toThrow(/unknown-fixture/);
 });
 
-it.each(["queued","unadmitted"])("does not displace other rows for paused %s extraction", async mode => {
+it.each(["queued","unadmitted","queued keyless","unadmitted keyless"])("does not displace other rows for paused %s extraction", async mode => {
   const f = await recoveryFixture();
-  if (mode === "unadmitted") f.handlers.set("mem::graph-extract",async () => { throw Error("offline"); });
+  if (mode.startsWith("unadmitted")) f.handlers.set("mem::graph-extract",async () => { throw Error("offline"); });
   await f.evict();
   stops.pop()!();
-  vi.stubEnv("GRAPH_EXTRACTION_ENABLED","false");
-  registerEvictFunction(f.sdk as never,f.kv);
+  const keyless=mode.endsWith("keyless");
+  vi.stubEnv("GRAPH_EXTRACTION_ENABLED",String(keyless));
+  const worker=await setup({...provider(),name:"noop"},f.state);
+  registerEvictFunction(worker.sdk as never,f.kv,{name:keyless?"noop":"test"});
   await f.add("other","c","d");
   await f.kv.set(KV.config,"eviction",{maxObservationsPerProject:1});
-  const evict = f.handlers.get("mem::evict")!;
+  const evict = worker.handlers.get("mem::evict")!;
   for (const dryRun of [true,false]) expect(await evict({dryRun})).toMatchObject({capEvictions:1});
   expect(await f.kv.list(KV.observations("other"))).toHaveLength(1);
   expect(await f.kv.list(KV.observations(f.id))).toHaveLength(2);

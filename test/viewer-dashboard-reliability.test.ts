@@ -451,18 +451,22 @@ describe("viewer navigation and shared components", () => {
     )(state, { confirm: () => true }, async (path: string, body: unknown) => {
       sent.push({ path, body });
       return sent.length === 1
-        ? { success: true, [reason]: true, llmFailed: true, truncated: true, cursor: "s1", cursorGeneration: "legacy", remainingSessions: 2 }
+        ? { success: true, [reason]: true, busySessions: 1, llmFailed: true, truncated: true, cursor: "s1", cursorGeneration: "legacy", remainingSessions: 2 }
         : { success: true, sessions: 3, truncated: false };
     }, () => {}, () => {});
     await rebuild();
     expect(sent).toHaveLength(1);
     expect(state.graph.rebuildResult).toMatch(/paused|waiting/i);
+    expect(state.graph.rebuildResult).toContain("1 sessions were already being extracted");
     expect(state.graph.rebuildResult).toContain("LLM calls failed");
     expect(state.graph.rebuildResult).not.toContain("Built from");
     await rebuild();
     expect(sent[1]).toEqual({ path: "graph/build", body: { timeBudgetMs: 15000, cursor: "s1", cursorGeneration: "legacy" } });
     expect(state.graph.rebuildResult).toContain("Built from");
     expect(state.graph.rebuildResult).toContain("LLM calls failed");
+    expect(state.graph.rebuildResult).toContain("1 sessions were already being extracted");
+    await rebuild();
+    expect(state.graph.rebuildResult).not.toContain("already being extracted");
   });
 
   it("clears paused progress if the server reports a reset before the viewer sees it", async () => {

@@ -27,6 +27,8 @@ type Flight = {
   recheck?: boolean;
 };
 const RETRY_MS = 5000;
+export const GRAPH_BATCH_GRACE_MS = 60_000;
+const recoveryKey = (key: string) => "admissions:" + key;
 const queueKey = async (kv: StateKV) => "yield:" + ((await getGraphGeneration(kv)) ?? "legacy");
 
 // Both operations run under obs:<session>. Do not take graph:yield here:
@@ -55,8 +57,10 @@ export function graphStopIdentity(session: Session, hasWork = true) {
 
 export async function graphGrantPending(kv: StateKV, session: Session) {
   if (!session.graphInstanceId) return false;
-  const queue = await kv.get<Entry[]>(KV.graphControl, await queueKey(kv));
-  return queue?.some(entry => entry.sessionId === session.id && entry.owner === session.graphInstanceId) ?? false;
+  const key = await queueKey(kv);
+  const matches = (entry: Entry) => entry.sessionId === session.id && entry.owner === session.graphInstanceId;
+  return !!((await kv.get<Entry[]>(KV.graphControl, key))?.some(matches) ||
+    (await kv.get<Entry[]>(KV.graphControl, recoveryKey(key)))?.some(matches));
 }
 const empty = (): GraphExtractResult => ({
   success: true,
@@ -77,6 +81,7 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
   const flights = new Set<Flight>();
 
   let stopRequested = false;
+  let wakeRecovery = true; // The startup wake must also check persisted stop intent.
   function schedule(ms: number, fromStop = false) {
     if (!enabled || stopped) return;
     stopRequested ||= fromStop;
@@ -90,6 +95,9 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
       void dispatch(undefined, undefined, { automatic }).catch(() => {
         logger.warn("Graph resume unavailable. Retrying the stored queue.");
         schedule(RETRY_MS);
+      }).finally(() => {
+        // A wake that joined a long-running grant never read the side queue.
+        if (wakeRecovery) schedule(RETRY_MS, true);
       });
     }, ms);
     timer.unref();
@@ -101,6 +109,7 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
   // A failed completion read cannot safely overwrite concurrent admissions.
   // Apply its cooldown to the next successful read under the admission lock.
   const unread = new Map<string, Entry>();
+  const interrupted = new Map<string, Map<string, Entry>>();
 
   async function checkpoint(kv: StateKV, key: string, queue: Entry[], failed?: string) {
     try {
@@ -193,7 +202,41 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
       // A detached stop may already have published its summary. Retry a
       // transient admission read under the lock, never assume an empty queue.
       const read = () => kv.get<Entry[]>(KV.graphControl, key);
-      const queue = (unsaved?.queue ?? await (enqueue ? read().catch(read) : read()) ?? []).slice();
+      let queue: Entry[];
+      try {
+        queue = (unsaved?.queue ?? await (enqueue ? read().catch(read) : read()) ?? []).slice();
+      } catch (error) {
+        if (!enqueue || !request) throw error;
+        // Never overwrite an unreadable queue. Persist stop intent separately
+        // and retain it locally until the store is writable again.
+        const retry = interrupted.get(key) ?? new Map<string, Entry>();
+        retry.set(request.sessionId, request);
+        interrupted.set(key, retry);
+        wakeRecovery = true;
+        schedule(RETRY_MS, true);
+        const saved = await kv.get<Entry[]>(KV.graphControl, recoveryKey(key)) ?? [];
+        await kv.set(KV.graphControl, recoveryKey(key), [...saved.filter(e => !retry.has(e.sessionId)), ...retry.values()]);
+        interrupted.delete(key);
+        return { ...empty(), queued: true };
+      }
+      // Reconcile on the independent recovery wake. A failing recovery read
+      // or checkpoint must not block an unrelated new stop's durable admission.
+      const saved = request ? null : await kv.get<Entry[]>(KV.graphControl, recoveryKey(key));
+      const retry = request ? undefined : interrupted.get(key);
+      if (saved?.length || retry) {
+        // Reconcile before granting. A crash after checkpoint can replay the
+        // same intent, so preserve an existing owner's position and cooldown.
+        for (const entry of [...(saved ?? []), ...(retry?.values() ?? [])]) {
+          if (identify && await identify(entry.sessionId, entry.owner) !== entry.owner) continue;
+          const index = queue.findIndex(e => e.sessionId === entry.sessionId);
+          if (index < 0) queue.push(entry);
+          else if (queue[index].owner !== entry.owner) queue[index] = entry;
+        }
+        await checkpoint(kv, key, queue);
+        if (saved?.length) await kv.delete(KV.graphControl, recoveryKey(key));
+        interrupted.delete(key);
+      }
+      if (!request) wakeRecovery = false;
       const failure = unread.get(key);
       if (failure) {
         const pos = queue.findIndex(item => item.sessionId === failure.sessionId && item.owner === failure.owner);
@@ -223,7 +266,7 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
       const index = queue.findIndex(item => !blocked?.has(item.sessionId) && (item.notBefore ?? 0) <= now &&
         (!automatic || (item.autoRetryAt ?? 0) <= now));
       const head = queue[index];
-      if (request && (!waiting || refresh)) {
+      if (request && (!waiting || refresh || (enqueue && pending.has(key)))) {
         const admission = waiting ? queue : [...queue, request];
         // A local-only owner is invisible to eviction. Fence just this
         // admission until a checkpoint succeeds, not the durable waiters.
@@ -296,7 +339,7 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
           result = { ...empty(), success: false, failedBatches: 1,
             error: error instanceof Error ? error.message : String(error) };
         }
-        return withKeyedLock("graph:admission", async () => {
+        const completion = withKeyedLock("graph:admission", async () => {
           flights.delete(flight);
           // A stop can enqueue while the provider runs. Rotate only this
           // instance, retaining all later admissions and any replacement owner.
@@ -334,6 +377,10 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
           if (queue.length) schedule(nextDelay(queue));
           return flight.recheck ? { ...result, queued: true, recheck: true } : result;
         });
+        // Let the serialized checkpoint finish, even if the build caller
+        // has spent its last batch of grace waiting for storage.
+        return await raceDeadline(completion, deadline === undefined ? undefined : deadline + GRAPH_BATCH_GRACE_MS)
+          ?? { ...result, queued: true, recheck: true };
       })).finally(() => flights.delete(flight)),
     };
     flights.add(flight);

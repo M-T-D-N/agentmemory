@@ -28,7 +28,7 @@ import {
 } from "./graph-extraction.js";
 import { getGraphBatchSize, isGraphExtractionEnabled, isGraphYieldEnabled } from "../config.js";
 import { foregroundDeferred, withGraphYield } from "../providers/graph-yield.js";
-import { ensureGraphOwner, graphResumeQueue } from "./graph-resume.js";
+import { ensureGraphOwner, GRAPH_BATCH_GRACE_MS, graphResumeQueue } from "./graph-resume.js";
 import { recordAudit, safeAudit } from "./audit.js";
 import { logger } from "../logger.js";
 import { scrubRecord } from "./privacy.js";
@@ -42,8 +42,6 @@ const SNAPSHOT_KEY = "current";
 const LIVE_ENUMERATION_BUDGET_MS = 60_000;
 
 export const GRAPH_BUILD_BUDGET_MS = 90_000;
-// A batch started within the budget may run this long past it.
-const GRAPH_BATCH_GRACE_MS = 60_000;
 
 function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {

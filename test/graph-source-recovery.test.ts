@@ -523,7 +523,7 @@ it("R24 returns inline evidence to hybrid search on the first page of an edge-on
   expect(next.map(hit => hit.obsId)).toContain("obs_2");
 });
 
-it.each([1, 25])("hybrid recall keeps inline and paged links after a hit from %i paged nodes", async size => {
+it.each([1, 25, 64, 95, 127])("hybrid recall keeps inline and paged links after a hit from %i paged nodes", async size => {
   const { kv } = await mixedSourceGraph(size);
   await kv.set(KV.observations("s"), "obs_z", { id: "obs_z", sessionId: "s", title: "paged" });
   await persistGraphRecords(kv, [node(["obs_z"], "other"), node([], "x"), node([], "y")], [{
@@ -544,13 +544,13 @@ it.each([1, 25])("hybrid recall keeps inline and paged links after a hit from %i
   }
 });
 
-it.each(["inline", "paged"])("hybrid discovery leaves traversal reads for %s owners", async kind => {
+it.each([25, 129, 256])("hybrid discovery leaves traversal reads for %i owners", async count => {
   const { kv } = createGraphIndexState();
   await initializeGraphIndex(kv, { status: "ready" });
-  const paged = kind === "paged";
+  const paged = count > 25;
   if (paged) vi.stubEnv("AGENTMEMORY_GRAPH_PROVENANCE", "all");
   for (const id of ["obs_x", "obs_y", "obs_z"]) await kv.set(KV.observations("s"), id, { id, sessionId: "s", title: id });
-  const owners = seq(paged ? 129 : 25).map(id => node(["obs_x"], "start-" + id));
+  const owners = seq(count).map(id => node(["obs_x"], "start-" + id));
   const targets = [node(["obs_y"], "first"), node(["obs_z"], "last")];
   const links = seq(paged ? 100 : 1).map(id => ({
     id, sourceNodeId: owners[0].id, targetNodeId: "first", type: "uses" as const, weight: 1,

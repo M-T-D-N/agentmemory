@@ -372,7 +372,10 @@ export interface SourceQuery {
 }
 
 export async function querySourcePage(
-  kv: SourceReader & { onVerifiedNode?: () => void }, data: SourceQuery, build: string,
+  kv: SourceReader & {
+    onVerifiedNode?: () => void;
+    reserveInline?: (candidates: ReadonlySet<string>) => Promise<number>;
+  }, data: SourceQuery, build: string,
   nodeLimit = Infinity, ownerLimit = Infinity,
 ): Promise<GraphQueryResult> {
   const { sourceId: id, sourceKind: type, sourceCursor: cursor } = data;
@@ -413,6 +416,10 @@ export async function querySourcePage(
       if (!page) return retry;
       if (!Array.isArray(page) || page.length < expected || page.length > 128) {
         throw new InvalidSource("Invalid graph source posting");
+      }
+      if (!cursor && kv.reserveInline) {
+        const candidates = new Set(page.slice(0, expected).filter(owner => owner?.kind === "node").map(owner => owner.id));
+        nodeLimit -= await kv.reserveInline(candidates);
       }
       const sourceOwners: Owner[] = [];
       let nodes = 0;

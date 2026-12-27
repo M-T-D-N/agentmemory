@@ -3,7 +3,7 @@ import { captureKey, codexTurnEventId } from "../capture/event-id.js";
 import type { StateKV } from "../state/kv.js";
 import { KV } from "../state/schema.js";
 import { withKeyedLock, withReentrantKeyedLock } from "../state/keyed-mutex.js";
-import type { ExportData, Session } from "../types.js";
+import type { ArchiveManifest, ExportData, Session } from "../types.js";
 
 export function digest(value: unknown): string {
   return createHash("sha256")
@@ -89,6 +89,21 @@ export const imageVault = (vault: string, image: string) => digest(["owner", vau
 
 export async function allowsArchive(kv: StateKV, data: Partial<ExportData>, skipHeaders?: Set<string>) {
   if (!(await kv.get(KV.lifecycle, "active"))) return true;
+  if (data.facets?.length) {
+    // Collection pages may carry tags without their target rows. A manifest
+    // reserves both the exact restore slots and the hidden target identities.
+    const slots = new Set(data.facets.map(f => f.id));
+    const targets = new Set(data.facets.map(f => f.targetType + ":" + f.targetId));
+    for (const key of await kv.listKeys(KV.lifecycle)) {
+      if (!/^[a-f0-9]{64}$/.test(key)) continue;
+      const manifest = await kv.get<Partial<ArchiveManifest>>(KV.lifecycle, key);
+      for (const row of manifest?.rows ?? []) {
+        if (row.scope === KV.facets && slots.has(row.id)) return false;
+        if (row.scope === KV.memories && targets.has("memory:" + row.id)) return false;
+        if (row.scope.startsWith(KV.observations("")) && targets.has("observation:" + row.id)) return false;
+      }
+    }
+  }
   const owners = new Map<string, string>();
   // The header and summary share the same reservation while a partial
   // archive is hidden. Neither slot may be filled by a backup in the meantime.

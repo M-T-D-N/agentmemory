@@ -564,7 +564,9 @@ export function createImporter(
       if ((strategy === "replace" || importData.graphNodes?.length || importData.graphEdges?.length) &&
           await graphArchivePending(kv)) return { success: false, error: "archive_in_progress" };
       const skipHeaders = strategy === "skip" ? new Set<string>() : undefined;
-      if (!await allowsArchive(kv, importData, skipHeaders)) return {success:false,error:"replay_blocked"};
+      if ((!skipHeaders || snapshot?.checkOnly) && !await allowsArchive(kv, importData, skipHeaders)) {
+        return {success:false,error:"replay_blocked"};
+      }
       if (snapshot?.checkOnly) {
         for (const rows of Object.values(importData.observations)) {
           const planned = budgetImportedObservationSources(withOrigin(rows), [], strategy);
@@ -647,6 +649,11 @@ export function createImporter(
       // A memory that is forgotten between the read and the delete would give up its image twice.
       const storeKeys = strategy === "replace" ? ["mem:remember", ...sessionKeys] : sessionKeys;
       const writeSessions = () => withKeyedLocks(storeKeys, async () => {
+        // Eviction can remove the remaining header while we wait for obs:*.
+        // Decide which reservations are no-ops only after taking those locks.
+        if (skipHeaders && !await allowsArchive(kv, importData, skipHeaders)) {
+          return {success:false as const,error:"replay_blocked"};
+        }
         if (strategy === "merge" && await conflictsWithRetained(kv, importData.observations)) {
           return { success: false as const, error: RETAINED_CONFLICT };
         }

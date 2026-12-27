@@ -160,7 +160,10 @@ export class GraphQuery {
     return current;
   }
 
-  private async source(reader: GraphIndexReader, id: string, reserve = FINAL_EVIDENCE_READS): Promise<Evidence | null> {
+  private async source(
+    reader: GraphIndexReader, id: string, reserve = FINAL_EVIDENCE_READS,
+    onProbe?: (sessionId: string | undefined) => void,
+  ): Promise<Evidence | null> {
     let pending = this.evidence.get(id);
     if (pending) return pending;
     // A lifecycle check may read the owner, session, event and observation
@@ -170,6 +173,7 @@ export class GraphQuery {
     pending = (async () => {
       const read = reader.read.bind(reader) as GraphIndexReader["read"];
       let sessionId = this.sessionOf?.(id);
+      onProbe?.(sessionId);
       const layer = this.resolveLayer?.(id, sessionId ?? "");
       if (layer === "lesson" || layer === "insight") return null;
       if (layer !== "memory") {
@@ -273,23 +277,33 @@ export class GraphQuery {
       // Probe a single citation per turn. Check both the oldest and newest
       // citations early without changing their display order in append().
       const probeOrder = new Map<string, string[]>();
-      const exactOwners = new Set<string>();
-      const orderCitations = (ids: string[], isExact: boolean) => {
+      const orderCitations = (ids: string[]) => {
         if (ids.length < 2) return ids;
         const seen = new Set<string>();
-        const first: string[] = [], rest: string[] = [];
+        const first: string[] = [], citations: string[] = [];
         for (let i = 0; i < ids.length; i++) {
           const id = ids[i % 2 ? ids.length - 1 - (i >> 1) : i >> 1];
-          // Try one citation per session before revisiting the same owner.
-          // This hint only controls order. source() still validates every hit.
+          citations.push(id);
           let sid: string | undefined;
           try { sid = this.sessionOf?.(id); } catch { /* The hint is optional. */ }
-          if (sid && isExact) exactOwners.add(sid);
-          if (sid && seen.has(sid)) rest.push(id);
-          else first.push(id);
+          if (!sid || !seen.has(sid)) first.push(id);
           if (sid) seen.add(sid);
         }
-        return first.concat(rest);
+        // Session diversity helps with project filters, but authors and
+        // lifecycle holds can differ within a session. Keep both orders moving.
+        const order = new Set<string>();
+        for (const [i, id] of citations.entries()) {
+          if (i < first.length) order.add(first[i]);
+          order.add(id);
+        }
+        return [...order];
+      };
+      const exactOwners = new Set<string>();
+      let exactChecks = 0, ownerChecks = 0;
+      const noteExactProbe = (sid: string | undefined) => {
+        exactChecks++;
+        if (!sid || !exactOwners.has(sid)) ownerChecks++;
+        if (sid) exactOwners.add(sid);
       };
       const probe = async (queue: GraphNode[]) => {
         const node = queue.shift();
@@ -298,12 +312,12 @@ export class GraphQuery {
         if ("indexIncomplete" in node && node.indexIncomplete) this.truncated();
         let ids = probeOrder.get(node.id);
         if (!ids) {
-          ids = orderCitations(node.sourceObservationIds ?? [], exact.has(node.id));
+          ids = orderCitations(node.sourceObservationIds ?? []);
           probeOrder.set(node.id, ids);
         }
         const offset = offsets.get(node.id) ?? 0;
         if (offset >= ids.length) return;
-        const backed = await this.source(reader, ids[offset], reserve());
+        const backed = await this.source(reader, ids[offset], reserve(), queue === exactQueue ? noteExactProbe : undefined);
         if (backed && queue !== selected) {
           nodes.push(node);
           nodes.sort(order);
@@ -364,7 +378,7 @@ export class GraphQuery {
       const initialReads = reader.remainingReads;
       let exactReads = 0;
       const partialSources = new Set<string>();
-      let partialChecks = 0, rejectedReads = 0;
+      let rejectedReads = 0;
       while (discoveryReads() > 0 && !reader.exhausted) {
         if (nodes.length === MAX_START_NODES && exact.has(nodes[nodes.length - 1].id) && !exactQueue.some(competitive)) {
           this.truncated(); break;
@@ -372,15 +386,16 @@ export class GraphQuery {
         // Keep discovering partials until ranking. Posting order need not
         // match the rank of the best MAX_START_NODES visible candidates.
         const otherReads = initialReads - reader.remainingReads - exactReads;
-        const matches = partialSources.size;
-        const matchingReads = examined.size ? otherReads * matches / examined.size : 0;
-        const screening = partialChecks ? matches * rejectedReads / partialChecks : 0;
-        // Checking a distinct exact owner normally costs an observation and
-        // a session read. Keep at least one turn in three for other postings
-        // even when all exact citations point to different sessions.
-        const ownerReads = 2 * Math.min(otherReads, exactOwners.size);
+        // Repeated aliases cost posting reads but do not represent new
+        // evidence. Only fresh probes contribute to the cost of rejection.
+        const matchingReads = examined.size ? otherReads * partialSources.size / examined.size : 0;
+        // Only probes already made can influence scheduling. New or
+        // unknown sessions warrant independent checks. Bound either queue
+        // to two reads per competing read while both have work.
+        const ownerReads = exactChecks ? 2 * otherReads * ownerChecks / exactChecks : 0;
+        const exactShare = Math.min(2 * otherReads, Math.max(otherReads / 2, ownerReads, matchingReads + rejectedReads));
         if (exactQueue.length && ((!scans.length && !partialQueue.length && !selected.length) ||
-            exactReads <= Math.max(otherReads / 2, ownerReads, matchingReads + screening))) {
+            exactReads <= exactShare)) {
           const before = reader.remainingReads;
           await probe(exactQueue);
           exactReads += before - reader.remainingReads;
@@ -388,14 +403,7 @@ export class GraphQuery {
         }
         if (partialQueue.length) {
           const before = reader.remainingReads;
-          const allowed = await probe(partialQueue);
-          const cost = before - reader.remainingReads;
-          // Repeated citations are cache hits. Count the probe, not a fresh
-          // rejection cost for each alias pointing at the same evidence.
-          if (allowed !== undefined) {
-            partialChecks++;
-            if (!allowed) rejectedReads += cost;
-          }
+          if (await probe(partialQueue) === false) rejectedReads += before - reader.remainingReads;
         }
         // Leave selected nodes a fair turn to contribute additional citations.
         if (selected.length && discoveryReads() > 0) await probe(selected);

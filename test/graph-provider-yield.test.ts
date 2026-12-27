@@ -1009,6 +1009,62 @@ it("protects an outstanding grant when cooperative mode is disabled", async () =
   expect(await f.kv.list(KV.observations(f.id))).toHaveLength(2);
 });
 
+it.each(["pruned","edited","new"])("rechecks model coverage before continuing graph-only retention (%s)",async kind=>{
+  const f=await recoveryFixture();
+  f.handlers.set("mem::summarize",async()=>({success:false,error:"no_provider"}));
+  await f.evict();
+  for(let i=0;i<4;i++) await f.resume();
+  stops.pop()!();
+  const model={...provider(),name:"noop"};
+  const worker=await setup(model,f.state);
+  registerEventTriggers(worker.sdk as never,f.kv);
+  registerEvictFunction(worker.sdk as never,f.kv,model);
+  worker.handlers.set("mem::summarize",async()=>({success:false,error:"no_provider"}));
+  const evict=worker.handlers.get("mem::evict")!;
+  await f.kv.set(KV.config,"eviction",{maxObservationsPerProject:1});
+  expect(await evict({})).toMatchObject({staleSessions:0,capEvictions:1});
+  const scope=KV.observations(f.id);
+  const [remaining]=await f.kv.list<{id:string}>(scope);
+  if(kind==="edited") await f.kv.set(scope,remaining.id,{...remaining,title:"changed"});
+  if(kind==="new") await f.add(f.id,"new");
+  await f.kv.set(KV.config,"eviction",{maxObservationsPerProject:0});
+  for(const dryRun of [true,false]) expect(await evict({dryRun})).toMatchObject({
+    staleSessions:0,capEvictions:kind==="pruned"?1:0,
+  });
+  expect(await f.kv.list(scope)).toHaveLength(kind==="pruned"?0:kind==="edited"?1:2);
+});
+
+it("does not charge protected rows to another session after a late reset",async()=>{
+  const f=await recoveryFixture();
+  f.handlers.set("mem::summarize",async()=>({success:false,error:"no_provider"}));
+  await f.evict();
+  for(let i=0;i<4;i++) await f.resume();
+  stops.pop()!();
+  const model={...provider(),name:"noop"};
+  const worker=await setup(model,f.state);
+  registerEventTriggers(worker.sdk as never,f.kv);
+  registerEvictFunction(worker.sdk as never,f.kv,model);
+  worker.handlers.set("mem::summarize",async()=>({success:false,error:"no_provider"}));
+  const evict=worker.handlers.get("mem::evict")!;
+  await f.kv.set(KV.config,"eviction",{maxObservationsPerProject:1});
+  expect(await evict({})).toMatchObject({capEvictions:1});
+  await f.add("other","c");
+  const other=KV.observations("other");
+  const list=f.kv.list.bind(f.kv);
+  let reset=true;
+  f.kv.list=async<T = unknown>(scope:string)=>{
+    if(reset && scope===other){
+      reset=false;
+      await worker.handlers.get("mem::graph-reset")!({});
+    }
+    return list<T>(scope);
+  };
+  expect(await evict({})).toMatchObject({capEvictions:0});
+  expect(reset).toBe(false);
+  expect(await list(other)).toHaveLength(1);
+  expect(await list(KV.observations(f.id))).toHaveLength(1);
+});
+
 it("releases graph-only recovery inputs to normal caps when the queue drains", async () => {
   const f = await recoveryFixture();
   f.handlers.set("mem::summarize",async () => ({success:false,error:"no_provider"}));

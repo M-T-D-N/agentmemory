@@ -121,6 +121,11 @@ function textFingerprint(observation: CompressedObservation): string {
     .slice(0, 12);
 }
 
+export function hasModelCoverage(coverage: GraphCoverage | null, observation: CompressedObservation): boolean {
+  const entry = coverage?.observations?.[observation.id];
+  return entry?.llm === true && entry.text === textFingerprint(withCleanFields(observation));
+}
+
 export type GraphPassOutcome = "llm" | "heuristic" | "failed" | "unavailable" | "deferred";
 
 /**

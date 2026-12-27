@@ -1,11 +1,13 @@
 import type { IIIClient } from "iii-sdk";
 import { createHash } from "node:crypto";
 import { ensureGraphOwner, graphGrantPending } from "./graph-resume.js";
+import { hasModelCoverage } from "./graph-extraction.js";
 import { summaryCovers, summaryObservations } from "./summary-state.js";
 import { getGraphGeneration, pinGraphState } from "../state/graph-generation.js";
 import { markCaptureEventDeleted } from "../capture/event-record.js";
 import type {
   Session,
+  GraphCoverage,
   CompressedObservation,
   RawObservation,
   SessionSummary,
@@ -143,19 +145,28 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
       // A failed stop may have written the summary but not yet queued a
       // grant. Keep its inputs intact for the receipt's next admission.
       const protectedSessions = new Set<string>();
+      const coveredOnly = new Map<string, { coverage: GraphCoverage; owner: string; generation: string | null }>();
       // Match reservation order. No provider or summary call under these locks.
       const withDeletionLock = <T>(id: string, remove: () => Promise<T>) =>
         withKeyedLock("graph:admission", () => withKeyedLock(`obs:${id}`, remove));
+      const withPruningLock = <T>(id: string, remove: () => Promise<T>) =>
+        withDeletionLock(id, () => coveredOnly.has(id) ? withKeyedLock("graph:persist", remove) : remove());
       const removeObservation = (
         sessionId: string,
         selected: CompressedObservation,
         eligible: (current: CompressedObservation) => boolean,
-      ) => withDeletionLock(sessionId, async () => {
+      ) => withPruningLock(sessionId, async () => {
         const current = await kv.get<CompressedObservation>(KV.observations(sessionId), selected.id);
         if (!current) return undefined;
         if (!eligible(current)) return null;
+        const proof = coveredOnly.get(sessionId);
         if (cooperative || tracked.has(sessionId)) {
           const session = await kv.get<Session>(KV.sessions, sessionId);
+          if (proof && (session?.graphInstanceId !== proof.owner ||
+              await getGraphGeneration(kv) !== proof.generation || !hasModelCoverage(proof.coverage, current))) {
+            protectedSessions.add(sessionId);
+            return null;
+          }
           if (session && await graphGrantPending(kv, session)) {
             protectedSessions.add(sessionId);
             return null;
@@ -268,7 +279,15 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
             const changed = !emptyRecovery && !!receipt && receipt.revision !== fingerprint();
             if (receipt && changed) {
               if (!extractionEnabled) {
-                protectedSessions.add(session.id);
+                // A previous cap or age sweep can shrink a drained batch.
+                // Coverage only permits ordinary pruning, never session expiry.
+                const coverage = receipt.graphOnly
+                  ? await kv.get<GraphCoverage>(KV.graphCoverage, session.id).catch(() => null)
+                  : null;
+                if (session.graphInstanceId && generation !== undefined && coverage?.sessionId === session.id && observations.every(row =>
+                  isCompressedObservation(row) && hasModelCoverage(coverage, row))) {
+                  coveredOnly.set(session.id, { coverage, owner: session.graphInstanceId, generation });
+                } else protectedSessions.add(session.id);
                 continue;
               }
               if (summarized && receipt.admitted && !receipt.graphOnly) continue;
@@ -489,7 +508,9 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
                 );
                 // An edit invalidates the priority order. Defer this project
                 // until the next sweep instead of deleting a higher-ranked row.
-                if (removed === null && !protectedSessions.has(o.sessionId)) break;
+                // A paused session protected after sorting no longer counts
+                // toward this cap. Recompute before evicting a different row.
+                if (removed === null && (!extractionEnabled || !protectedSessions.has(o.sessionId))) break;
                 if (removed !== null) excess--; // Already absent also satisfies the cap.
                 if (!removed) continue;
                 stats.capEvictions++;

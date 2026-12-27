@@ -142,6 +142,40 @@ it.each(["bounded","all"])("does not reverse an unseen peer retraction with a fi
   expect((await b.read()).node?.sourceObservationIds).toContain("2");
 });
 
+it.each(["equal","newer"])("admits additions once into a full bounded %s peer without pinning them",async age=>{
+  const a = await fixture("project","bounded");
+  const b = await fixture("project","bounded");
+  await a.apply({...put(),observationRefs:[ref("2")]},"original");
+  const seed = await meshGraphDelta(a.kv,0,true,true);
+  const sync = (batch:typeof seed) => persistGraphRecords(b.kv,batch.graphNodes,batch.graphEdges,
+    {mode:"lww",graphScope:"project"});
+  for (const row of [...seed.graphNodes,...seed.graphEdges]) {
+    row.sourceObservationIds = Array.from({length:32},(_,i)=>"local-"+i);
+    if (age==="newer") row.updatedAt = "2099-01-01";
+  }
+  await sync(seed);
+  await a.apply(put(),"add");
+  const delta = await meshGraphDelta(a.kv,0,true,true);
+  await sync(delta);
+  const {node,edge}=await b.read();
+  for (const row of [node!,edge!]) {
+    expect(row.sourceObservationIds).toHaveLength(32);
+    expect(row.sourceObservationIds).toEqual(expect.arrayContaining(["1","3","local-2","local-31"]));
+    expect(row.sourceObservationIds).not.toContain("2");
+    if (age==="newer") expect(row.updatedAt).toBe("2099-01-01");
+    const fresh = Array.from({length:32},(_,i)=>"fresh-"+i);
+    expect(boundSources(row.sourceObservationIds,fresh,row.sourceRevisions)).toEqual(fresh);
+  }
+  expect(await sync(delta)).toMatchObject({nodesWritten:0,edgesWritten:0});
+  const fresh = Array.from({length:32},(_,i)=>"fresh-"+i);
+  for (const row of [...seed.graphNodes,...seed.graphEdges]) row.sourceObservationIds = fresh;
+  await persistGraphDelta(b.kv,seed.graphNodes,seed.graphEdges);
+  expect(await sync(delta)).toMatchObject({nodesWritten:0,edgesWritten:0});
+  const rotated = await b.read();
+  expect(rotated.node?.sourceObservationIds).toEqual(fresh);
+  expect(rotated.edge?.sourceObservationIds).toEqual(fresh);
+});
+
 it("keeps room for extracted citations after a bulk addition and replacement",async () => {
   const f = await fixture("project","bounded");
   await f.apply({...put(),observationRefs:[ref("2")]},"start");
@@ -257,6 +291,10 @@ it("rejects malformed source revision records before updating a peer", async () 
   const before = await read();
   const delta = await meshGraphDelta(kv, 0, true, true);
   delta.graphEdges[0].sourceRevisions = { ["a".repeat(64)]: -1 };
+  await expect(persistGraphRecords(kv, delta.graphNodes, delta.graphEdges,
+    { mode: "lww", graphScope: "project" })).rejects.toThrow();
+  delete delta.graphEdges[0].sourceRevisions;
+  delta.graphEdges[0].sourceAdditions = { ["b".repeat(64)]: -1 };
   await expect(persistGraphRecords(kv, delta.graphNodes, delta.graphEdges,
     { mode: "lww", graphScope: "project" })).rejects.toThrow();
   expect(await read()).toEqual(before);

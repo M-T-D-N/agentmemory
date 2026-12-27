@@ -7,7 +7,7 @@ import { getGraphGeneration } from "../state/graph-generation.js";
 import { recordAudit } from "./audit.js";
 import { getGraphIndexStatus } from "../state/graph-retrieval-index.js";
 import { projectGraph, projectKey, projectScoped, purgeProject } from "../state/graph-project.js";
-import { allSources, digest, expandSources, protectedSources } from "../state/graph-provenance.js";
+import { allSources, digest, expandSources, mergeAdditions, protectedSources } from "../state/graph-provenance.js";
 import { verifiedObservation, validAddress } from "./verify.js";
 import { scrubRecord } from "./privacy.js";
 import type { persistGraphDelta } from "./graph.js";
@@ -147,10 +147,11 @@ async function plan(kv: StateKV, data: GraphEdit, refs: ObservationRef[]) {
       const next = old ? await expandSources(kv,old) : row;
       if (old) {
         const added = ids.filter(id => !next.sourceObservationIds.includes(id));
-        if (added.length) markEvidenceChange(next);
-        // Opt into the independent source merge path without pinning
-        // ordinary additions as replacements in the bounded window.
-        if (node && added.length && !allSources()) next.sourceRevisions ??= {};
+        if (added.length) {
+          markEvidenceChange(next);
+          next.sourceAdditions = mergeAdditions(next.sourceAdditions,
+            Object.fromEntries(added.map(id => [digest(id), Date.parse(createdAt)])));
+        }
       }
       if (next.sourceRevisions) for (const id of ids) reviseSource(next, id, "restore");
       next.sourceObservationIds = [...new Set([...next.sourceObservationIds,...ids])];

@@ -8115,12 +8115,17 @@
       } else {
         var obs = src.filter(function(id) { return typeof id === 'string' && idKind(id) === 'observation'; });
         if (obs.length) locateObservations(obs);
-        html += '<ul class="src-list">' + src.slice(0, 30).map(function(item) {
-          if (typeof item === 'string') return sourceItemHtml(item);
-          return '<li><span class="kind-tag">observation</span><span class="id-chip">' +
-            anyIdLink(item.observationId, null, item.sessionId) + copyBtn(item.observationId, 'observation id') +
-            '</span><span class="src-text">' + esc(item.sessionId) + '</span></li>';
-        }).join('') + '</ul>' + (src.length > 30 ? '<div class="ses-foot">+' + (src.length - 30) + ' more</div>' : '');
+        var sourceList = function(items) {
+          return '<ul class="src-list">' + items.map(function(item) {
+            if (typeof item === 'string') return sourceItemHtml(item);
+            return '<li><span class="kind-tag">observation</span><span class="id-chip">' +
+              anyIdLink(item.observationId, null, item.sessionId) + copyBtn(item.observationId, 'observation id') +
+              '</span><span class="src-text">' + esc(item.sessionId) + '</span></li>';
+          }).join('') + '</ul>';
+        };
+        html += sourceList(src.slice(0, 30));
+        if (src.length > 30) html += '<details><summary>Show ' + (src.length - 30) + ' more sources</summary>' +
+          sourceList(src.slice(30)) + '</details>';
       }
       html += '</div>';
       html += '<details style="margin-top:12px;"><summary style="cursor:pointer;font-size:11px;color:var(--ink-faint);font-family:var(--font-mono);">raw record</summary><pre class="gd-raw">' + esc(JSON.stringify(x, null, 2)) + '</pre></details>';

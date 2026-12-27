@@ -514,6 +514,8 @@ export type GraphNodeType =
 export interface GraphSourcePage { ids: string[]; next: string }
 export interface GraphSourceRef { tree?: true; address: string; generation: string; total: number; pages: number; hash: string }
 interface GraphSourceEdits {
+  /** Recent manual additions by source digest. These do not pin extraction slots. */
+  sourceAdditions?: Record<string, number>;
   /** Presence enables citation merging. Only replacements and retractions get entries.
    * Zero marks a first replacement. Odd removes a link, positive even explicitly restores it. */
   sourceRevisions?: Record<string, number>;

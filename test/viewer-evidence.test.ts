@@ -69,6 +69,16 @@ function viewer() {
 }
 
 describe("viewer evidence navigation", () => {
+  it("keeps legacy links accessible past thirty verified observations", () => {
+    const {ui,state} = viewer();
+    Object.assign(state,{lessons:{}});
+    const observationRefs = Array.from({length:31},(_,i)=>({sessionId:"right",observationId:"obs_"+i}));
+    const body = ui.lessonDetailHtml({id:"lesson_x",content:"lesson",sourceIds:["ses_legacy","obs_legacy"],observationRefs});
+    expect(body).toContain('href="#sessions/right?obs=obs_30"');
+    expect(body).toContain('href="#sessions/ses_legacy"');
+    expect(body).toContain('href="#sessions/legacy?obs=obs_legacy"');
+  });
+
   it("opens verified lesson citations in the exact session even with duplicate IDs", () => {
     const {ui,state} = viewer();
     Object.assign(state,{lessons:{}});

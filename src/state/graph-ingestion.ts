@@ -3,7 +3,7 @@ import type { StateKV } from "./kv.js";
 import { KV } from "./schema.js";
 import { pinGraphState, replaceGraphGeneration } from "./graph-generation.js";
 import { isKeyedLockHeld, withKeyedLock } from "./keyed-mutex.js";
-import { allSources, boundedEvidence, earlierEnd, expandSources, journalLimit, protectedSources, planSources, sourceIsActive, validateFullSources } from "./graph-provenance.js";
+import { allSources, boundedEvidence, digest, earlierEnd, expandSources, journalLimit, mergeAdditions, protectedSources, planSources, sourceIsActive, validateFullSources } from "./graph-provenance.js";
 import { hasProtectedPartition, projectKey, projectScoped, validateProject, writeGraph } from "./graph-project.js";
 import { withoutGraphRecovery } from "./graph-consistency.js";
 
@@ -85,6 +85,10 @@ function emptySnapshot(): GraphSnapshot {
 function valid(row: unknown, edge: boolean): row is GraphNode | GraphEdge {
   if (!row || typeof row !== "object") return false;
   const value = row as Record<string, unknown>;
+  const additions = value.sourceAdditions;
+  if (additions !== undefined && (!additions || typeof additions !== "object" || Array.isArray(additions) ||
+      Object.keys(additions).length > 32 || Object.entries(additions).some(([key, at]) =>
+        !/^[a-f0-9]{64}$/.test(key) || !Number.isSafeInteger(at) || at < 0))) return false;
   const revisions = value.sourceRevisions;
   if (revisions !== undefined && (!revisions || typeof revisions !== "object" || Array.isArray(revisions) ||
       Object.entries(revisions).some(([key, version]) => !/^[a-f0-9]{64}$/.test(key) ||
@@ -288,8 +292,10 @@ export async function persistGraphRecords(
           const full = allSources();
           // Corrections commute independently of timestamps and metadata. Keep
           // peer-only evidence, but never union a retracted source back in.
-          const corrected = !!(old?.sourceRevisions || incoming.sourceRevisions);
-          const revisions = corrected ? { ...old?.sourceRevisions } : undefined;
+          const revisions = old?.sourceRevisions || incoming.sourceRevisions ? { ...old?.sourceRevisions } : undefined;
+          const additions = old?.sourceAdditions || incoming.sourceAdditions
+            ? mergeAdditions(old?.sourceAdditions, incoming.sourceAdditions) : undefined;
+          const corrected = !!(revisions || additions);
           let changedRevision = false;
           if (revisions) {
             for (const [id, version] of Object.entries(incoming.sourceRevisions ?? {})) {
@@ -341,16 +347,26 @@ export async function persistGraphRecords(
               (closingLww || priorClosed || (!full && evidenceOnly));
             // Refresh shared slots too, matching boundSources for newer bounded updates.
             const refresh = !full && mode === "lww" && inParsed > oldParsed ? new Set(incomingIds) : undefined;
-            const ids = receiverLast
+            let ids = receiverLast
               ? [...new Set([...incomingIds.filter(id => !previous.has(id)), ...previousIds])]
               : refresh ? [...previousIds.filter(id => !refresh.has(id)), ...refresh]
               : [...new Set([...previousIds, ...incomingIds])];
             const base = keepMetadata ? priorRow : expanded;
-            row = bounded({ ...base, ...(revisions && { sourceRevisions: revisions }),
+            // Admit a manual addition ahead of ordinary receiver slots once.
+            // Unlike a replacement, it is free to rotate out on extraction.
+            if (receiverLast && !full && additions && incoming.sourceAdditions) {
+              const admit = new Set(incomingIds.filter(id => {
+                const key = digest(id);
+                return !previous.has(id) && additions[key] > (old.sourceAdditions?.[key] ?? -1);
+              }));
+              if (admit.size) ids = [...ids.filter(id => !admit.has(id)), ...admit];
+            }
+            row = bounded({ ...base, ...(revisions && { sourceRevisions: revisions }), ...(additions && { sourceAdditions: additions }),
               sourceObservationIds: revisions ? ids.filter(keepSource) : ids });
             // A backup can add evidence after a mesh checkpoint without
             // superseding the receiving peer's newer metadata.
-            const added = changedRevision || (full && !corrected ? ids.length > previous.size :
+            const added = changedRevision || (additions && Object.keys(additions).some(key =>
+              additions[key] > (old.sourceAdditions?.[key] ?? -1))) || (full && !corrected ? ids.length > previous.size :
               row.sourceObservationIds.some(id => !previous.has(id)));
             if (evidenceOnly && !closingLww && !added) { result[`${count}Skipped`]++; continue; }
             const updatedAt = mode === "lww" ? base.updatedAt : inParsed > oldParsed ? timestamp

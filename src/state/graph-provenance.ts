@@ -12,6 +12,14 @@ export const pageLimit = 65536;
 export const journalLimit = 8388608;
 export const allSources = () => getGraphProvenance() === "all";
 export const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+// Keep at most one bounded window of recent additions, independent of
+// arrival order. Retain receipts even if extraction rotates out the ID.
+export function mergeAdditions(a: Row["sourceAdditions"], b: Row["sourceAdditions"]) {
+  const merged = { ...a };
+  for (const [key, at] of Object.entries(b ?? {})) merged[key] = Math.max(merged[key] ?? 0, at);
+  return Object.fromEntries(Object.entries(merged)
+    .sort(([a,x],[b,y]) => y - x || (a < b ? -1 : a > b ? 1 : 0)).slice(0,32));
+}
 export const sourceIsActive = (revisions: Row["sourceRevisions"], id: string) =>
   !revisions || (revisions[digest(id)] ?? 0) % 2 === 0;
 

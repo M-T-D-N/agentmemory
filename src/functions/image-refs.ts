@@ -272,8 +272,36 @@ export async function moveImageOwner(
       // Canonicalization changes the key, not the capture's saved position.
       // Collapse mixed spellings at their last explicit rank.
       const savedOrder = (holds?.order ?? []).map(key => aliases.get(key) ?? key);
-      const known = [...new Set(savedOrder.reverse().filter(key => used.has(key)))].reverse();
-      const order = [...new Set([...(!known.includes(token) && !current.includes(token) ? [token] : []), ...known, ...current])];
+      const legacyKey = ownerKey({ sessionId: session });
+      const known = [...new Set(savedOrder.reverse().filter(key => used.has(key) || key === legacyKey))].reverse();
+      const slot = known.indexOf(legacyKey);
+      const ranks = new Map(known.map((key, i) => [key, i]));
+      // Keep hidden owners at their saved positions. Expanded captures take
+      // their old session slot, clamped between the visible neighbours that
+      // were ordered by timestamp. Later additions stay at the end.
+      const slots = Array.from({ length: known.length + 1 }, () => [] as string[]);
+      let left = 0;
+      const positions = current.map((key, i) => {
+        const rank = ranks.get(key);
+        if (rank !== undefined) {
+          left = rank + 1;
+          return rank;
+        }
+        return slot >= 0 && owners[i].sessionId === session ? Math.max(slot, left) : known.length;
+      });
+      let right = known.length;
+      for (let i = current.length - 1; i >= 0; i--) {
+        right = Math.min(positions[i], right);
+        if (!ranks.has(current[i])) slots[right].push(current[i]);
+      }
+      const merged = slots.flatMap((keys, i) => {
+        const anchor = known[i];
+        keys.reverse();
+        if (anchor && anchor !== legacyKey) keys.push(anchor);
+        return keys;
+      });
+      const order = [...new Set(merged)];
+      if (!order.includes(token)) order.unshift(token);
       await kv.set(KV.archiveRows, holdKey(filePath), { hidden, order });
     }
     if (!row || !owners.some(matches)) return;

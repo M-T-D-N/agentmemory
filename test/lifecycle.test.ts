@@ -1214,6 +1214,36 @@ function visionFixture() {
   return { ...f, ref, search };
 }
 
+it.each([true, false])("keeps the legacy slot during overlapping archives (visible neighbour %s)", async visible => {
+  const { moveImageOwner } = await import("../src/functions/image-refs.js");
+  const { kv, ref, search } = visionFixture();
+  const older = { sessionId: "s", observationId: "a" };
+  const newer = { sessionId: "other", observationId: "b" };
+  const hidden = { sessionId: "third", observationId: "c" };
+  await kv.set(KV.observations("other"), "b", { id: "b", sessionId: "other", imageRef: ref, timestamp: "2026-01-02" });
+  const neighbours = visible ? [newer] : [];
+  await kv.set(KV.imageEmbeddings, ref, { imageRef: ref, vector: [1], owners: [{ sessionId: "s" }, ...neighbours, hidden] });
+  await moveImageOwner(kv as never, ref, "third", "c", "vc", false, "2026-01-03");
+  await moveImageOwner(kv as never, ref, "s", "a", "va", false, "2026-01-01");
+  await moveImageOwner(kv as never, ref, "s", "a", "va", true);
+  expect(await search()).toEqual([expect.objectContaining(visible ? newer : older)]);
+  await moveImageOwner(kv as never, ref, "third", "c", "vc", true);
+  expect(await kv.get(KV.imageEmbeddings, ref)).toMatchObject({ owners: [older, ...neighbours, hidden] });
+});
+
+it("keeps an expanded capture after a visible owner with an earlier timestamp", async () => {
+  const { moveImageOwner } = await import("../src/functions/image-refs.js");
+  const { kv, ref, search } = visionFixture();
+  const visible = { sessionId: "other", observationId: "b" };
+  const hidden = { sessionId: "third", observationId: "c" };
+  await kv.set(KV.observations("other"), "b", { id: "b", sessionId: "other", imageRef: ref, timestamp: "2026-01-01" });
+  await kv.set(KV.imageEmbeddings, ref, { imageRef: ref, vector: [1], owners: [{ sessionId: "s" }, visible, hidden] });
+  await moveImageOwner(kv as never, ref, "third", "c", "vc", false, "2026-01-03");
+  await moveImageOwner(kv as never, ref, "s", "a", "va", false, "2026-01-02");
+  await moveImageOwner(kv as never, ref, "s", "a", "va", true);
+  expect(await search()).toEqual([expect.objectContaining({ sessionId: "s", observationId: "a" })]);
+});
+
 it("migrates a sessionless rank while a newer image owner is hidden", async () => {
   const { moveImageOwner } = await import("../src/functions/image-refs.js");
   const { kv, ref, search } = visionFixture();

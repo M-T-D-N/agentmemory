@@ -349,7 +349,9 @@ function addsNothing(
     Object.entries(incoming.properties ?? {}).every(([key, value]) => existing.properties?.[key] === value);
 }
 
-type LegacySpellings = Map<string, { spelling: string; sources: Set<string> } | null>;
+// Only a single encoded spelling may lend citations. Multiple encoded
+// variants still allow independent historical proof unless a raw claim competes.
+type LegacySpellings = Map<string, { spelling: string; sources: Set<string> } | "raw" | "variants" | "mixed">;
 
 function parseGraphXml(
   response: string,
@@ -420,19 +422,21 @@ function parseGraphXml(
     // File observations use literal paths. Even a shared observation
     // cannot establish that an independently stored path was encoded.
     const key = nameIndexKey(type, name);
+    const known = legacyNames.get(key);
     if (type === "file" || !original.name || original.name === name) {
       // A raw declaration of the decoded name is a competing spelling,
       // regardless of which one was encountered first.
-      legacyNames.set(key, null);
+      legacyNames.set(key, known === undefined || known === "raw" ? "raw" : "mixed");
+    } else if (known === "raw" || known === "mixed") {
+      legacyNames.set(key, "mixed");
     } else {
       // Only citations for this encoded spelling can identify its old row.
       // Different encodings of the same name make that repair ambiguous.
       const spelling = scrubRecord(original.name);
-      const known = legacyNames.get(key);
       if (known === undefined) legacyNames.set(key, { spelling, sources: new Set(sourceObservationIds) });
-      else if (known?.spelling === spelling) {
+      else if (known !== "variants" && known.spelling === spelling) {
         for (const id of sourceObservationIds) known.sources.add(id);
-      } else legacyNames.set(key, null);
+      } else legacyNames.set(key, "variants");
     }
     const properties: Record<string, string> = {};
     for (const match of propsBlock.matchAll(/<property\b([^<>]*)>([^<]*)<\/property\s*>/g)) {
@@ -571,7 +575,7 @@ function parseGraphXml(
     if (decoded === entry.name) continue;
     const key = nameIndexKey(entry.type, decoded);
     const candidate = legacyNames.get(key);
-    if (candidate && candidate.spelling === scrubRecord(entry.name)) legacyNames.delete(key);
+    if (typeof candidate === "object" && candidate.spelling === scrubRecord(entry.name)) legacyNames.delete(key);
   }
   return { nodes: resolved, edges, malformed, legacyNames, hasDeclaration: declarations.length > 0 };
 }
@@ -700,7 +704,7 @@ async function reconcileModelSpellings(kv: StateKV, nodes: GraphNode[], legacyNa
   const functions = new Set(nodes.filter(n => n.type === "function").map(n => n.name));
   let renamed = 0;
   for (const name of functions) {
-    if (legacyNames?.get(nameIndexKey("function", name)) === null) continue;
+    if (legacyNames?.get(nameIndexKey("function", name)) === "mixed") continue;
     const encoded = escapeXml(name);
     if (encoded === name || await resolveGraphName(kv, "function", name, resetAt)) continue;
     // XML attributes may leave the quote that is not the delimiter unescaped.
@@ -786,7 +790,8 @@ async function persistExtractedGraph(
     for (const node of nodes) {
       const indexKey = nameIndexKey(node.type, node.name);
       let existing = await resolveGraphName(kv, node.type, node.name, legacyResetAt);
-      const legacy = legacyNames?.get(indexKey);
+      const claim = legacyNames?.get(indexKey);
+      const legacy = typeof claim === "object" ? claim : undefined;
       const original = legacy?.spelling;
       const legacyKey = original && nameIndexKey(node.type, original);
       // Only repair a spelling seen in this XML response, with shared

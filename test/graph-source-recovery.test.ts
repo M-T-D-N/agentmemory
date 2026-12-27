@@ -523,8 +523,8 @@ it("R24 returns inline evidence to hybrid search on the first page of an edge-on
   expect(next.map(hit => hit.obsId)).toContain("obs_2");
 });
 
-it.each([1, 25, 64, 95, 127])("hybrid recall keeps inline and paged links after a hit from %i paged nodes", async size => {
-  const { kv } = await mixedSourceGraph(size);
+it.each([[1, 0], [25, 0], [64, 0], [95, 0], [127, 0], [26, 127], [64, 250]])("hybrid recall keeps inline and paged links after %i nodes and %i earlier edges", async (size, prefix) => {
+  const { kv } = await mixedSourceGraph(size, prefix);
   await kv.set(KV.observations("s"), "obs_z", { id: "obs_z", sessionId: "s", title: "paged" });
   await persistGraphRecords(kv, [node(["obs_z"], "other"), node([], "x"), node([], "y")], [{
     id: "direct", sourceNodeId: "paged-obs_1", targetNodeId: "other", type: "uses", weight: 1,
@@ -565,7 +565,7 @@ it.each([25, 129, 256])("hybrid discovery leaves traversal reads for %i owners",
   expect(hits.map(hit => hit.obsId).sort()).toEqual(["obs_y", "obs_z"]);
 });
 
-async function mixedSourceGraph(size: number) {
+async function mixedSourceGraph(size: number, prefix = 0) {
   const { kv, intercept } = createGraphIndexState();
   await initializeGraphIndex(kv, { status: "ready" });
   for (const id of ["obs_x", "obs_y"]) await kv.set(KV.observations("s"), id, { id, sessionId: "s", title: id });
@@ -574,7 +574,12 @@ async function mixedSourceGraph(size: number) {
     sourceObservationIds: ["obs_y"], createdAt: "2026-01-01",
   }]);
   vi.stubEnv("AGENTMEMORY_GRAPH_PROVENANCE", "all");
-  await persistGraphRecords(kv, seq(size).map(id => node(["obs_x"], "paged-" + id)), []);
+  if (prefix) {
+    await persistGraphRecords(kv, [node(["obs_x"], "paged-obs_1"), node([], "u"), node([], "v")],
+      seq(prefix).map(id => ({ id: "before-" + id, type: "uses" as const, weight: 1, createdAt: "2026-01-01",
+        sourceNodeId: "u", targetNodeId: "v", sourceObservationIds: ["obs_x"] })));
+  }
+  await persistGraphRecords(kv, seq(size).slice(prefix ? 1 : 0).map(id => node(["obs_x"], "paged-" + id)), []);
   return { kv, intercept };
 }
 

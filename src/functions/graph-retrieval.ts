@@ -275,7 +275,7 @@ export class GraphQuery {
   // provenance pages end, resume the posting independently, skipping paged
   // nodes so they cannot displace the older inline evidence on every retry.
   private async inlineOwners(
-    reader: GraphIndexReader, id: string, start: string, skip: ReadonlySet<string>, capacity: number,
+    reader: GraphIndexReader, id: string, start: string, skip: (id: string) => boolean | Promise<boolean>, capacity: number,
     scanLimit = MAX_CANDIDATES, rowLimit = scanLimit,
   ) {
     const ids: string[] = [];
@@ -293,7 +293,9 @@ export class GraphQuery {
       if (reader.exhausted) return resume(true);
       const batch: string[] = [];
       for (const candidate of page.ids) {
-        if (skip.has(candidate)) continue;
+        // A slot and its page may cost two extra reads before the raw row.
+        if (reader.remainingReads <= reserve + 3) return resume(false);
+        if (await skip(candidate)) continue;
         rowLimit--;
         const raw = await reader.read<GraphNode>(KV.graphNodes, candidate).catch(() => undefined);
         if (raw === undefined || reader.exhausted) {
@@ -363,11 +365,14 @@ export class GraphQuery {
             // Skip likely paged rows in the hybrid preview only. An interrupted
             // publication can leave a stale posting, so the normal scan below
             // must still check canonical rows before advancing its cursor.
-            reserveInline: pages > 1 && room > 1 ? async candidates => {
+            reserveInline: pages > 1 && room > 1 ? async likelyPaged => {
               previewed = true;
               // A later page can own the entire preview window. Cap raw
               // lookups separately from the cheaper posting scan.
-              const preview = await this.inlineOwners(reader, id, "", candidates, room - 1, MAX_CANDIDATES, MAX_START_NODES);
+              const preview = await this.inlineOwners(reader, id, "", candidate => likelyPaged(candidate).catch(() => {
+                this.controller.signal.throwIfAborted();
+                return false;
+              }), room - 1, MAX_CANDIDATES, MAX_START_NODES);
               for (const owner of preview.ids) verified.add(owner);
               if (verified.size) reserve = CHUNK_TRAVERSAL_RESERVE;
               partial ||= preview.partial;
@@ -396,7 +401,7 @@ export class GraphQuery {
         const probe = !previewed && !cursor && positions[i] !== null && owners.length < room;
         if (paged && (positions[i] === null || probe)) {
           const start = inline ? decodeURIComponent(cursor.slice(1)) : "";
-          const page = await this.inlineOwners(reader, id, start, verified, room - owners.length, probe ? MAX_START_NODES : MAX_CANDIDATES);
+          const page = await this.inlineOwners(reader, id, start, candidate => verified.has(candidate), room - owners.length, probe ? MAX_START_NODES : MAX_CANDIDATES);
           owners.push(...page.ids);
           if (!probe) positions[i] = page.cursor;
           partial ||= page.partial;

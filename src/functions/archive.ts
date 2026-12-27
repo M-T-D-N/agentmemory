@@ -12,6 +12,7 @@ import type { StateKV } from "../state/kv.js";
 import { KV } from "../state/schema.js";
 import { codexTurnsEnabled, MAX_IMPORT_OBS_PER_SESSION } from "../config.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
+import { nextFirstPrompt, titleFromPrompt } from "./session-title.js";
 import { assertGraphWritable, getGraphGeneration, GRAPH_TRANSITION, pinGraphState } from "../state/graph-generation.js";
 import { createGraphIndexReader } from "../state/graph-retrieval-index.js";
 import { addSessionToProjectIndex, removeSessionFromProjectIndex } from "../state/session-index.js";
@@ -259,12 +260,19 @@ const metadata = (header: Session) => Object.fromEntries(maskedFields.map(key =>
 // Renames replace a title and its timestamps, not the masked first prompt.
 // Keep each value paired with its own timestamps and the original forget fence.
 function mergeMaskedHeader(saved: Session, visible: Session): Session {
+  // A prompt recorded while the original is masked appears to be first.
+  // Reapply prompt ordering against the saved session. Explicit names and
+  // session starts have no prompt timestamps and still override old values.
+  const takeTitle = visible.title !== undefined && (!visible.titleAt ||
+    titleFromPrompt(saved, visible.title, visible.titleAt));
+  const takePrompt = visible.firstPrompt !== undefined && (!visible.firstPromptAt ||
+    nextFirstPrompt(saved, visible.firstPrompt, visible.firstPromptAt));
   return {
     ...saved,
-    ...(visible.title !== undefined && {
+    ...(takeTitle && {
       title: visible.title, titleAt: visible.titleAt, agentTitleAt: visible.agentTitleAt,
     }),
-    ...(visible.firstPrompt !== undefined && {
+    ...(takePrompt && {
       firstPrompt: visible.firstPrompt, firstPromptAt: visible.firstPromptAt,
     }),
     fallbackTitle: visible.fallbackTitle ?? saved.fallbackTitle,
@@ -534,6 +542,11 @@ async function transition(root: StateKV, d: Input, sid: string) {
           if (digest(metadata(current)) === digest({}) && (!summary || digest(summary) === digest(shared.summary))) {
             if (!summary && shared.summary) await kv.set(KV.summaries, sid, shared.summary);
             next = { ...current, ...metadata(shared.header) };
+          } else if (current.firstPromptAt || current.titleAt) {
+            // A prompt can also arrive after a successful mask. Resolve just
+            // the prompt-derived fields, leaving newer summaries untouched.
+            const { firstPrompt, firstPromptAt, title, titleAt, agentTitleAt } = mergeMaskedHeader(shared.header, current);
+            next = { ...current, firstPrompt, firstPromptAt, title, titleAt, agentTitleAt };
           } else if (current.agentTitleAt && current.firstPrompt === undefined && shared.header.firstPrompt !== undefined) {
             // A rename after the last hold also leaves the first prompt masked.
             const { firstPrompt, firstPromptAt } = shared.header;

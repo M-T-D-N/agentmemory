@@ -1370,6 +1370,33 @@ it("R3 resumes an unguarded deletion after removing the session header", async (
   expect(await kv.listKeys(KV.archiveRows)).toHaveLength(0);
 });
 
+it.each([false,true])("keeps the original first prompt and agent title (lost mask reply %s)",async lost=>{
+  const {kv,move}=archiveFixture();
+  const before="2026-01-01T00:00:00Z", later="2026-01-02T00:00:00Z";
+  const original={...session,title:"agent chosen",agentTitleAt:before,firstPrompt:"original request",firstPromptAt:before};
+  await kv.set(KV.sessions,"s",original);
+  await kv.set(scope,"a",{id:"a",sessionId:"s"});
+  const set=vi.mocked(kv.set).getMockImplementation()!;
+  if (lost) vi.mocked(kv.set).mockImplementation(async(s,k,v)=>{
+    const result=await set(s,k,v);
+    if(s===KV.sessions) throw Error("mask reply lost");
+    return result;
+  });
+  const first=await move("observation","a");
+  expect(first.success).toBe(!lost);
+  vi.mocked(kv.set).mockImplementation(set);
+  const masked=await kv.get<typeof original>(KV.sessions,"s");
+  expect(masked?.firstPrompt).toBeUndefined();
+  const {takeFromPrompt}=await import("../src/functions/session-title.js");
+  await kv.set(KV.sessions,"s",{...masked,...takeFromPrompt(masked!,"Implement the new search page for users",later)});
+  const archived=lost ? await move("observation","a") : first;
+  expect(archived).toMatchObject({success:true});
+  expect(await move("observation","a",archived.fingerprint)).toMatchObject({success:true});
+  expect(await kv.get(KV.sessions,"s")).toMatchObject({
+    title:"agent chosen",agentTitleAt:before,firstPrompt:"original request",firstPromptAt:before,observationCount:1,
+  });
+});
+
 it("R3 masks only private fields when retrying an interrupted observation archive", async () => {
   const { kv, move } = archiveFixture();
   const header = { ...session, title: "private", commitShas: ["before"] };

@@ -1235,5 +1235,9 @@ export interface ArchiveManifest {
     scope: string; id: string; hash: string; mask?: unknown;
     /** A null identity records a missing endpoint in a partial import. */
     endpoints?: Array<{ id: string; project: string; identity: string | null }>;
+    /** Existing relationships that legitimately shared the active index key. */
+    parallelEdges?: string[];
+    /** Later members of the same directed key, including its canonical owner. */
+    edgeFollowers?: string[];
   }>;
 }

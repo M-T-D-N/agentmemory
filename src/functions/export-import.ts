@@ -563,7 +563,8 @@ export function createImporter(
       }
       if ((strategy === "replace" || importData.graphNodes?.length || importData.graphEdges?.length) &&
           await graphArchivePending(kv)) return { success: false, error: "archive_in_progress" };
-      if (!await allowsArchive(kv, importData)) return {success:false,error:"replay_blocked"};
+      const skipHeaders = strategy === "skip" ? new Set<string>() : undefined;
+      if (!await allowsArchive(kv, importData, skipHeaders)) return {success:false,error:"replay_blocked"};
       if (snapshot?.checkOnly) {
         for (const rows of Object.values(importData.observations)) {
           const planned = budgetImportedObservationSources(withOrigin(rows), [], strategy);
@@ -781,8 +782,7 @@ export function createImporter(
 
         await runChunked(importData.sessions, async (session) => {
           if (strategy === "skip") {
-            const existing = await kv.get<Session>(KV.sessions, session.id).catch(() => null);
-            if (existing) {
+            if (skipHeaders?.has(session.id) || await kv.get<Session>(KV.sessions, session.id)) {
               stats.skipped++;
               return;
             }

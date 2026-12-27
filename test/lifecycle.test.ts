@@ -939,6 +939,176 @@ function archiveFixture() {
   return { ...tools, move };
 }
 
+it.each(["observation","session"])("keeps retained pages through a legacy missing-ID deletion during %s archive", async kind => {
+  const { kv, move, post, call } = archiveFixture();
+  vi.stubEnv("AGENTMEMORY_REPLAY_GUARD","false");
+  vi.stubEnv("AGENTMEMORY_RETAIN_TURN_TEXT","true");
+  const { observationId: id } = await post();
+  await kv.set(KV.sessions,"s",session);
+  const target = kind === "session" ? "s" : id;
+  const saved = await move(kind,target);
+  expect(saved.success).toBe(true);
+  const keys = await kv.listKeys(KV.turnText("s",id));
+  expect(keys.length).toBeGreaterThan(0);
+  await call("forget",{sessionId:"s",observationIds:[id]});
+  expect(await kv.listKeys(KV.turnText("s",id))).toEqual(keys);
+  const {drainDeletedTurnPages} = await import("../src/capture/event-record.js");
+  await kv.set(KV.turnPageCleanup,"s:"+id,{sessionId:"s",obsId:id});
+  await drainDeletedTurnPages(kv as never);
+  expect(await kv.listKeys(KV.turnText("s",id))).toEqual(keys);
+  expect(await move(kind,target,saved.fingerprint)).toMatchObject({success:true});
+  expect(await kv.listKeys(KV.archiveRows)).toHaveLength(0);
+  await drainDeletedTurnPages(kv as never);
+  expect(await kv.listKeys(KV.turnText("s",id))).toEqual(keys);
+  expect(await kv.listKeys(KV.turnPageCleanup)).toHaveLength(0);
+});
+
+it.each(["true","false"])("never restores forgotten prompt metadata (guard %s)", async guard => {
+  const { kv, move, call } = archiveFixture();
+  vi.stubEnv("AGENTMEMORY_REPLAY_GUARD",guard);
+  await kv.set(KV.sessions,"s",{...session,observationCount:2,title:"forgotten",firstPrompt:"forgotten",summary:"forgotten"});
+  await kv.set(KV.summaries,"s",{sessionId:"s",project:"p",title:"forgotten"});
+  for (const id of ["a","b"]) await kv.set(scope,id,{id,sessionId:"s",title:id==="b"?"forgotten":"safe"});
+  const hidden = await move("observation","a");
+  expect(await call("forget",{sessionId:"s",observationIds:["b"]})).toMatchObject({success:true,deleted:1});
+  expect(await move("observation","a",hidden.fingerprint)).toMatchObject({success:true});
+  expect(JSON.stringify(await kv.get(KV.sessions,"s"))).not.toContain('"forgotten"');
+  expect(await kv.get(KV.summaries,"s")).toBeNull();
+});
+
+it("imports independent summaries with their project and honors a held session", async () => {
+  const { kv, move } = archiveFixture();
+  const { allowsArchive } = await import("../src/functions/lifecycle.js");
+  await kv.set(KV.sessions,"s",session);
+  expect(await move("session","s")).toMatchObject({success:true});
+  const check = (sessionId:string,project:string) => allowsArchive(kv as never, {summaries:[{
+    sessionId, project, createdAt:"2026-01-01", title:"summary", narrative:"text", keyDecisions:[],
+    filesModified:[], concepts:[], observationCount:1,
+  }]});
+  expect(await check("unrelated","p")).toBe(true);
+  expect(await check("s","p")).toBe(false);
+  await kv.set(KV.sessions,"live",{...session,id:"live"});
+  expect(await check("live","different")).toBe(false);
+});
+
+it("keeps the next archive's retained-turn marker when replaying interrupted cleanup", async () => {
+  const {kv,move,call,post} = archiveFixture();
+  const { turnVault, drainDeletedTurnPages } = await import("../src/capture/event-record.js");
+  vi.stubEnv("AGENTMEMORY_RETAIN_TURN_TEXT","true");
+  const {observationId:id} = await post();
+  await kv.set(KV.sessions,"s",session);
+  const first = await move("observation",id);
+  const marker = turnVault("s",id);
+  const del = vi.mocked(kv.delete).getMockImplementation()!;
+  vi.mocked(kv.delete).mockImplementation(async (s,k) => {
+    if (s === KV.archiveRows && k === marker) throw Error("cleanup interrupted");
+    return del(s,k);
+  });
+  expect(await move("observation",id,first.fingerprint)).toMatchObject({success:false});
+  vi.mocked(kv.delete).mockImplementation(del);
+  const next = await call("archive",{action:"archive",entityType:"session",id:"s",project:"p",requestId:"second"});
+  expect(next.success).toBe(true);
+  const owner = await kv.get(KV.archiveRows,marker);
+  expect(owner).toBeTruthy();
+  expect(await move("observation",id,first.fingerprint)).toMatchObject({success:true,replayed:true});
+  expect(await kv.get(KV.archiveRows,marker)).toBe(owner);
+  await kv.set(KV.turnPageCleanup,"s:"+id,{sessionId:"s",obsId:id});
+  await drainDeletedTurnPages(kv as never);
+  expect(await move("session","s",next.fingerprint)).toMatchObject({success:true});
+});
+
+it("accepts a legacy summary label alongside its archived session but checks both holds", async () => {
+  const {kv,move} = archiveFixture();
+  const {allowsArchive} = await import("../src/functions/lifecycle.js");
+  await kv.set(KV.sessions,"s",session);
+  expect(await move("session","s")).toMatchObject({success:true});
+  const check = (sessionId:string,project:string,label:string) => allowsArchive(kv as never,{
+    sessions:[{...session,id:sessionId,project} as import("../src/types.js").Session],
+    summaries:[{sessionId,project:label,createdAt:"2026-01-01",title:"old",narrative:"text",
+      keyDecisions:[],filesModified:[],concepts:[],observationCount:1}]});
+  expect(await check("other","p","legacy")).toBe(true);
+  expect(await check("s","p","legacy")).toBe(false);
+  expect(await check("s","legacy","p")).toBe(false);
+});
+
+it("skips a reserved live header without blocking unrelated imports or filling missing slots", async () => {
+  const {kv,move} = archiveFixture();
+  await kv.set(KV.sessions,"s",{...session,title:"original"});
+  await kv.set(scope,"a",{id:"a",sessionId:"s",title:"held"});
+  expect(await move("observation","a")).toMatchObject({success:true});
+  const live = await kv.get(KV.sessions,"s");
+  const run = (extra: object = {}) => createImporter(kv as never)({
+    strategy:"skip", exportData:{version:VERSION,sessions:[{...session,title:"incoming"},{...session,id:"other"}],
+      observations:{},memories:[],summaries:[],...extra} as never,
+  });
+  expect(await run({summaries:[{sessionId:"s",project:"p"}]})).toMatchObject({success:false,error:"replay_blocked"});
+  expect(await run({observations:{s:[{id:"a",sessionId:"s"}]}})).toMatchObject({success:false,error:"replay_blocked"});
+  expect(await kv.get(KV.sessions,"other")).toBeNull();
+  expect(await run()).toMatchObject({success:true});
+  expect(await kv.get(KV.sessions,"s")).toEqual(live);
+  expect(await kv.get(KV.sessions,"other")).toMatchObject({id:"other"});
+  await kv.delete(KV.sessions,"s");
+  expect(await run()).toMatchObject({success:false,error:"replay_blocked"});
+});
+
+it("rejects imports into an archived observation's reserved summary slot", async () => {
+  const {kv,move} = archiveFixture();
+  await kv.set(KV.sessions,"s",session);
+  await kv.set(scope,"a",{id:"a",sessionId:"s",title:"held"});
+  await kv.set(KV.summaries,"s",{sessionId:"s",project:"p",title:"original"});
+  const hidden = await move("observation","a");
+  expect(hidden.success).toBe(true);
+  for (const label of ["legacy","p"]) {
+    const summary = {sessionId:"s",project:label,createdAt:"2025-01-01",title:"earlier",narrative:"text",
+      keyDecisions:[],filesModified:[],concepts:[],observationCount:1};
+    expect(await allowsArchive(kv as never,{sessions:[session as import("../src/types.js").Session],
+      summaries:[summary]})).toBe(false);
+    expect(await allowsArchive(kv as never,{summaries:[summary]})).toBe(false);
+  }
+  expect(await move("observation","a",hidden.fingerprint)).toMatchObject({success:true});
+  expect(await kv.get(KV.summaries,"s")).toMatchObject({title:"original"});
+});
+
+it.each([true,false])("retains parallel membership and extraction owner on restore (canonical=%s)",async canonical => {
+  const {kv,move} = await graphFixture();
+  const {persistGraphRecords} = await import("../src/state/graph-ingestion.js");
+  const edge = (await kv.get<import("../src/types.js").GraphEdge>(KV.graphEdges,"e"))!;
+  await persistGraphRecords(kv,[],[{...edge,id:"second"},{...edge,id:"third"}]);
+  if (canonical) await persistGraphRecords(kv,[],[{...edge,weight:2}]);
+  const key = "a|b|uses";
+  const members = JSON.stringify([KV.graphEdgeKey,key]);
+  const before = await kv.get(KV.graphMembership,members);
+  const owner = await kv.get(KV.graphEdgeKey,key);
+  expect(owner).toBe(canonical ? "e" : "third");
+  const hidden = await move("e");
+  expect(await move("e",hidden.fingerprint)).toMatchObject({success:true});
+  expect(await kv.get(KV.graphEdgeKey,key)).toBe(owner);
+  expect(await kv.get(KV.graphMembership,members)).toEqual(before);
+});
+
+it("restores a parallel relationship that shared its key before archival", async () => {
+  const {kv,move} = await graphFixture();
+  const {persistGraphRecords} = await import("../src/state/graph-ingestion.js");
+  const edge = await kv.get<import("../src/types.js").GraphEdge>(KV.graphEdges,"e");
+  await persistGraphRecords(kv,[],[{...edge!,id:"parallel"}]);
+  const hidden = await move("e");
+  expect(hidden.success).toBe(true);
+  expect(await move("e",hidden.fingerprint)).toMatchObject({success:true});
+  for (const id of ["e","parallel"]) expect(await kv.get(KV.graphEdges,id)).toMatchObject({id});
+});
+
+it("rejects an archived relationship when a reimport owns its canonical key", async () => {
+  const { kv, move } = await graphFixture();
+  const { persistGraphRecords } = await import("../src/state/graph-ingestion.js");
+  const edge = await kv.get<import("../src/types.js").GraphEdge>(KV.graphEdges,"e");
+  const hidden = await move("e");
+  expect(hidden.success).toBe(true);
+  await persistGraphRecords(kv,[],[{...edge!,id:"replacement"}]);
+  expect(await move("e",hidden.fingerprint)).toMatchObject({success:false});
+  expect(await kv.get(KV.graphEdges,"e")).toBeNull();
+  expect(await kv.get(KV.graphEdgeKey,"a|b|uses")).toBe("replacement");
+});
+
 it.each(["archive", "forget-plan", "forget"])("PR4-FIX-1 rejects unknown %s fields before dispatch", async route => {
   const { sdk, kv } = setup();
   registerApiTriggers(sdk as never, kv as never);
@@ -1229,6 +1399,103 @@ it.each([true, false])("keeps the legacy slot during overlapping archives (visib
   expect(await search()).toEqual([expect.objectContaining(visible ? newer : older)]);
   await moveImageOwner(kv as never, ref, "third", "c", "vc", true);
   expect(await kv.get(KV.imageEmbeddings, ref)).toMatchObject({ owners: [older, ...neighbours, hidden] });
+});
+
+it.each([
+  { first: true, source: "live" }, { first: false, source: "live" },
+  { first: true, source: "snapshot" }, { first: false, source: "snapshot" },
+  { first: true, source: "shared" }, { first: false, source: "shared" },
+  { first: true, source: "legacy-cap" }, { first: false, source: "legacy-cap" },
+])("keeps snapshot owners behind held screenshots ($source, restore snapshot first: $first)", async ({ first, source }) => {
+  const { mkdir, mkdtemp, writeFile, unlink, rmdir } = await import("node:fs/promises");
+  const { moveImageOwner, restoreImageRef } = await import("../src/functions/image-refs.js");
+  const { kv, search } = visionFixture();
+  const recent = { sessionId: "other", observationId: "b" };
+  const older = { sessionId: "s", observationId: "a" };
+  await mkdir(IMAGES_DIR, { recursive: true });
+  const dir = await mkdtemp(join(IMAGES_DIR, "snapshot-owner-"));
+  const ref = join(dir, "image.png");
+  await writeFile(ref, "fixture");
+  try {
+    if (source === "live") await kv.set(KV.imageEmbeddings, ref, { imageRef: ref, vector: [1], owners: [recent] });
+    await moveImageOwner(kv as never, ref, "other", "b", "vb", false, "2026-01-02");
+    const vector = { imageRef: ref, vector: [1], owners: source === "legacy-cap"
+      ? Array.from({ length: 500 }, (_, i) => ({ observationId: "unknown-" + i }))
+      : source === "shared" ? [older, recent] : [older] };
+    await restoreImageRef(kv as never, ref, { count: true, owner: older, vector });
+    expect(await search()).toEqual([expect.objectContaining(older)]);
+    await restoreImageRef(kv as never, ref, { count: false, owner: older, vector });
+    expect(await search()).toEqual([expect.objectContaining(older)]);
+    await moveImageOwner(kv as never, ref, "s", "a", "va", false, "2026-01-01");
+    expect(await search()).toEqual([]);
+    const restoreOld = () => moveImageOwner(kv as never, ref, "s", "a", "va", true);
+    if (first) await restoreOld();
+    await moveImageOwner(kv as never, ref, "other", "b", "vb", true);
+    if (!first) await restoreOld();
+    expect(await search()).toEqual([expect.objectContaining(recent)]);
+    expect(await kv.get(KV.imageEmbeddings, ref)).toMatchObject({ owners: [older, recent] });
+  } finally {
+    await unlink(ref);
+    await rmdir(dir);
+  }
+});
+
+it.each([
+  { live: true, restoreFirst: true }, { live: true, restoreFirst: false },
+  { live: false, restoreFirst: true }, { live: false, restoreFirst: false },
+])("uses hidden snapshot neighbours as rank anchors (live $live, restore first $restoreFirst)", async ({ live, restoreFirst }) => {
+  const { mkdir, mkdtemp, writeFile, unlink, rmdir } = await import("node:fs/promises");
+  const { moveImageOwner, restoreImageRef } = await import("../src/functions/image-refs.js");
+  const { kv, search } = visionFixture();
+  await mkdir(IMAGES_DIR, { recursive: true });
+  const dir = await mkdtemp(join(IMAGES_DIR, "snapshot-rank-"));
+  const ref = join(dir, "image.png");
+  const held = { sessionId: "first", observationId: "a" };
+  const later = { sessionId: "second", observationId: "b" };
+  const older = { sessionId: "previous", observationId: "z" };
+  const vector = { imageRef: ref, vector: [1], owners: [older, held, later] };
+  const move = (owner: typeof held, restore: boolean) =>
+    moveImageOwner(kv as never, ref, owner.sessionId, owner.observationId, owner.observationId, restore);
+  await writeFile(ref, "fixture");
+  try {
+    if (live) await kv.set(KV.imageEmbeddings, ref, { ...vector, owners: [older, held] });
+    await move(held, false);
+    await restoreImageRef(kv as never, ref, { count: true, owner: later, vector });
+    expect(await kv.get(KV.imageEmbeddings, ref)).toMatchObject({ owners: [older, later] });
+    await restoreImageRef(kv as never, ref, { count: false, owner: older, vector });
+    expect(await search()).toEqual([expect.objectContaining(later)]);
+    await move(later, false);
+    expect(await search()).toEqual([expect.objectContaining(older)]);
+    await move(restoreFirst ? held : later, true);
+    await move(restoreFirst ? later : held, true);
+    expect(await search()).toEqual([expect.objectContaining(later)]);
+    expect(await kv.get(KV.imageEmbeddings, ref)).toMatchObject({ owners: [older, held, later] });
+  } finally {
+    await unlink(ref);
+    await rmdir(dir);
+  }
+});
+
+it.each([true, false])("keeps fresh explicit owners after legacy expansion (restore legacy first: %s)", async first => {
+  const { moveImageOwner, withImageOwner } = await import("../src/functions/image-refs.js");
+  const { kv, ref, search } = visionFixture();
+  const hidden = { sessionId: "other", observationId: "b" };
+  const fresh = { sessionId: "s", observationId: "new" };
+  const legacy = { sessionId: "s" };
+  const image = { imageRef: ref, vector: [1] };
+  await kv.set(KV.imageEmbeddings, ref, { ...image, owners: [legacy, hidden] });
+  await moveImageOwner(kv as never, ref, "other", "b", "vb", false, "2026-01-02");
+  await kv.set(scope, "new", { sessionId: "s", id: "new", imageRef: ref, timestamp: "2026-01-03" });
+  await kv.set(KV.imageEmbeddings, ref, { ...image, owners: withImageOwner([legacy], fresh) });
+  await moveImageOwner(kv as never, ref, "s", "a", "va", false, "2026-01-01");
+  const restoreLegacy = () => moveImageOwner(kv as never, ref, "s", "a", "va", true);
+  if (first) await restoreLegacy();
+  await moveImageOwner(kv as never, ref, "other", "b", "vb", true);
+  expect(await search()).toEqual([expect.objectContaining(fresh)]);
+  if (!first) await restoreLegacy();
+  expect(await kv.get(KV.imageEmbeddings, ref)).toMatchObject({
+    owners: [{ sessionId: "s", observationId: "a" }, hidden, fresh],
+  });
 });
 
 it("keeps an expanded capture after a visible owner with an earlier timestamp", async () => {

@@ -136,9 +136,40 @@ export async function restoreImageRef(
     if (count) await addImageRef(kv, filePath);
     else await reconcileRelease(kv, filePath, "claim");
     if (!existsSync(filePath)) return;
-    const row = await kv.get<StoredEmbedding>(KV.imageEmbeddings, filePath) ?? vector as StoredEmbedding | undefined;
-    // The restored capture is older than those that the row names already.
-    if (row) await kv.set(KV.imageEmbeddings, filePath, { ...row, owners: imageOwners(row).reduce(withImageOwner, withImageOwner([], owner)) });
+    const live = await kv.get<StoredEmbedding>(KV.imageEmbeddings, filePath);
+    const row = live ?? vector as StoredEmbedding | undefined;
+    if (!row) return;
+    const holds = await kv.get<ImageHolds>(KV.archiveRows, holdKey(filePath));
+    // Filter a backup before applying the cap. A hidden capture or an
+    // unverified alias must not displace the capture being restored.
+    const hidden = new Set(holds?.hidden);
+    const visible = (o: ImageOwner) => !!o.sessionId && !!o.observationId && !hidden.has(ownerKey(o));
+    const prior = imageOwners(row);
+    const source = holds && !live ? prior.filter(visible) : prior;
+    const candidates = new Map<string, ImageOwner>();
+    if ((!holds || visible(owner)) && (owner.sessionId || owner.observationId)) candidates.set(ownerKey(owner), owner);
+    for (const capture of source) {
+      if (!capture.sessionId && !capture.observationId) continue;
+      const key = ownerKey(capture);
+      candidates.delete(key);
+      candidates.set(key, capture);
+    }
+    const order = snapshotOrder(holds?.order ?? [], live ? prior : [], candidates, vector as StoredEmbedding | undefined);
+    const owners = order.flatMap(key => candidates.has(key) ? [candidates.get(key)!] : []).slice(-MAX_IMAGE_OWNERS);
+    if (holds) {
+      // Publish the ranks first so a subsequent archive sees the same order.
+      const retained = new Set([...holds.hidden, ...owners.map(ownerKey)]);
+      const next = order.filter(key => retained.has(key));
+      if (next.length !== holds.order.length || next.some((key, i) => key !== holds.order[i])) {
+        await kv.set(KV.archiveRows, holdKey(filePath), { ...holds, order: next });
+      }
+    }
+    if (holds && !live) {
+      const { observationId: _id, sessionId: _sid, ...embedding } = row;
+      await kv.set(KV.imageEmbeddings, filePath, { ...embedding, owners });
+    } else {
+      await kv.set(KV.imageEmbeddings, filePath, { ...row, owners });
+    }
   });
 }
 
@@ -147,6 +178,27 @@ export async function restoreImageRef(
 type ImageHolds = { hidden: string[]; order: string[] };
 const holdKey = (path: string) => "image-holds:" + digest(path);
 const ownerKey = (owner: ImageOwner) => digest([owner.sessionId, owner.observationId]);
+
+// Keep the live timeline fixed. Even a hidden owner in the original snapshot
+// anchors later captures, but it must not reappear in the visible owner list.
+function snapshotOrder(saved: string[], live: ImageOwner[], candidates: Map<string, ImageOwner>, vector?: StoredEmbedding) {
+  const known = [...new Set([...saved, ...live.map(ownerKey)])];
+  const ranks = new Map(known.map((key, i) => [key, i]));
+  const missing = new Set([...candidates.keys()].filter(key => !ranks.has(key)));
+  if (!missing.size) return known;
+  const slots = Array.from({ length: known.length + 1 }, () => [] as string[]);
+  const backup = vector ? imageOwners(vector) : [];
+  let slot = 0;
+  if (Array.isArray(backup)) {
+    for (const key of [...new Set(backup.filter(Boolean).map(ownerKey).reverse())].reverse()) {
+      const rank = ranks.get(key);
+      if (rank !== undefined) slot = Math.max(slot, rank + 1);
+      else if (missing.delete(key)) slots[slot].push(key);
+    }
+  }
+  // With no shared neighbour, a snapshot claim predates live captures.
+  return [...missing, ...slots.flatMap((group, i) => i < known.length ? [...group, known[i]] : group)];
+}
 
 export async function hasImageHolds(kv: StateKV, path: string) {
   return !!await kv.get(KV.archiveRows, holdKey(path));
@@ -171,7 +223,7 @@ export function forgetImageHold(kv: StateKV, path: string, sessionId: string, ob
 // original order, but only publish its still-visible siblings.
 async function expandSessionOwner(
   kv: StateKV, path: string, sessionId: string, id: string, timestamp: string | undefined, owners: ImageOwner[],
-  aliases: Map<string, string>,
+  aliases: Map<string, string>, implicit: Set<string>,
 ): Promise<ImageOwner[]> {
   const instant = (date?: string) => {
     const ms = Date.parse(date ?? "");
@@ -203,6 +255,7 @@ async function expandSessionOwner(
   }
   const missing = captures.filter(c => !explicit.has(ownerKey({ sessionId, observationId: c.observationId })));
   if (!missing.length) return [...explicit.values()];
+  for (const { observationId } of missing) implicit.add(ownerKey({ sessionId, observationId }));
   // Keep explicit ranks stable. Insert implicit captures by timestamp, using
   // the old session slot when either timestamp is missing or they tie.
   const legacyRank = owners.findIndex(isLegacy);
@@ -259,8 +312,9 @@ export async function moveImageOwner(
     }
     const legacy = (o: ImageOwner) => !o.observationId && o.sessionId === session;
     const aliases = new Map<string, string>();
+    const implicit = new Set<string>();
     if (owners.some(legacy)) {
-      owners = await expandSessionOwner(kv, filePath, session, id, timestamp, owners, aliases);
+      owners = await expandSessionOwner(kv, filePath, session, id, timestamp, owners, aliases, implicit);
     }
     const matches = (o: ImageOwner) => o.observationId === id && (!o.sessionId || o.sessionId === session);
     if (!holds?.hidden.includes(token)) {
@@ -281,13 +335,15 @@ export async function moveImageOwner(
       // were ordered by timestamp. Later additions stay at the end.
       const slots = Array.from({ length: known.length + 1 }, () => [] as string[]);
       let left = 0;
-      const positions = current.map((key, i) => {
+      const positions = current.map(key => {
         const rank = ranks.get(key);
         if (rank !== undefined) {
           left = rank + 1;
           return rank;
         }
-        return slot >= 0 && owners[i].sessionId === session ? Math.max(slot, left) : known.length;
+        // Only implicit captures inherit the legacy slot. An explicit owner
+        // added since the first hold is newer even within the same session.
+        return slot >= 0 && implicit.has(key) ? Math.max(slot, left) : known.length;
       });
       let right = known.length;
       for (let i = current.length - 1; i >= 0; i--) {

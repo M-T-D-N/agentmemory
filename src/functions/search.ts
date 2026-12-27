@@ -189,6 +189,7 @@ export function vectorIndexRemove(id: string): void {
 // isolation don't need to wire persistence.
 type IndexPersistenceHook = {
   removeWhileDisabled?: (id: string) => void;
+  confirmVectorRemoval?: (id: string) => Promise<void>;
   scheduleSave: () => void;
   save: () => Promise<void>;
   status?: () => IndexPersistenceStatus;
@@ -442,10 +443,13 @@ export async function repairRetainedIndex(kv: StateKV, obs: CompressedObservatio
   // Keyword-only recovery cannot replace a stale embedding. Invalidate
   // persisted copies too, before acknowledging the repaired generation.
   const canEmbed = vectorIndex && currentEmbeddingProvider
-  if (!canEmbed) vectorIndexRemove(obs.id)
+  if (!canEmbed) {
+    vectorIndexRemove(obs.id)
+    scheduleIndexSave()
+    await indexPersistence?.confirmVectorRemoval?.(obs.id)
+    return
+  }
   scheduleIndexSave()
-
-  if (!canEmbed) return
   const revision = idx.watchRevision(obs.id)
   // Keep a working vector until its guarded replacement is ready.
   return async () => {

@@ -1014,6 +1014,54 @@ it("separates cleanup for delimiters in imported session and observation IDs", a
   expect(await kv.list(KV.turnPageCleanup)).toHaveLength(0);
 });
 
+it("keeps the repair marker until an offline vector removal survives restart", async () => {
+  const { IndexPersistence } = await import("../src/state/index-persistence.js");
+  const { kv, sdk, send } = retained();
+  const id = (await send("offline-replay", "stop", "replayfixture")).observationId!;
+  const row = (await kv.get<CompressedObservation>(KV.observations("s"), id))!;
+  const key = KV.turnText("s", id);
+  await kv.set(KV.turnPageCleanup, key, { sessionId: "s", obsId: id, reindex: [row.turnText!.gen] });
+  const saved = new VectorIndex(), restored = new VectorIndex();
+  const store = { ...kv, listGroups: async () => [] };
+  const initial = new IndexPersistence(store as never, saved);
+  const recovered = new IndexPersistence(store as never, restored, { requireRecoveryPlan: true });
+  let unavailable = true;
+  const offline = new IndexPersistence({ ...store, set: async (scope: string, k: string, value: unknown) => {
+    if (scope === KV.vectorPendingLog && unavailable) throw Error("journal unavailable");
+    return kv.set(scope, k, value);
+  } } as never, null);
+  const previous = getVectorIndex(), provider = getEmbeddingProvider();
+  try {
+    saved.add(id, "s", new Float32Array([1, 0]));
+    await initial.save();
+    initial.stop();
+    setVectorIndex(null);
+    setEmbeddingProvider(null);
+    search.setIndexPersistence(offline);
+    const capture = registerCaptureFunctions(sdk as never, kv as never, { durableAfterMs: 0 });
+    await capture.prune();
+    expect(await kv.get(KV.turnPageCleanup, key)).not.toBeNull();
+    unavailable = false;
+    await capture.prune();
+    expect(await kv.get(KV.turnPageCleanup, key)).toBeNull();
+    expect(await kv.get(KV.vectorPendingLog, id)).toMatchObject({ t: 1 });
+    offline.stop();
+    const loaded = await recovered.load();
+    expect(loaded.vector?.has(id)).toBe(true);
+    await recovered.prepareBackfill(loaded);
+    if (loaded.vector) restored.restoreFrom(loaded.vector);
+    await recovered.replayPendingLog(2);
+    expect(restored.has(id)).toBe(false);
+  } finally {
+    initial.stop();
+    offline.stop();
+    recovered.stop();
+    search.setIndexPersistence(null);
+    setEmbeddingProvider(provider);
+    setVectorIndex(previous);
+  }
+});
+
 it.each(["disabled", "offline"])("retires stale vectors on keyword-only recovery (%s)", async mode => {
   const { kv, sdk, send } = retained();
   const id = (await send("stale-vector", "stop", "keywordfixture")).observationId!;

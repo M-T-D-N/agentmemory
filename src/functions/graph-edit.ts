@@ -148,9 +148,9 @@ async function plan(kv: StateKV, data: GraphEdit, refs: ObservationRef[]) {
       if (old) {
         const added = ids.filter(id => !next.sourceObservationIds.includes(id));
         if (added.length) markEvidenceChange(next);
-        // Plain bounded nodes retain revision-only LWW. Mark just the
-        // manually added citations for the independent source merge path.
-        if (node && !allSources()) for (const id of added) reviseSource(next, id, "replace");
+        // Opt into the independent source merge path without pinning
+        // ordinary additions as replacements in the bounded window.
+        if (node && added.length && !allSources()) next.sourceRevisions ??= {};
       }
       if (next.sourceRevisions) for (const id of ids) reviseSource(next, id, "restore");
       next.sourceObservationIds = [...new Set([...next.sourceObservationIds,...ids])];

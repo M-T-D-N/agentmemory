@@ -142,6 +142,21 @@ it.each(["bounded","all"])("does not reverse an unseen peer retraction with a fi
   expect((await b.read()).node?.sourceObservationIds).toContain("2");
 });
 
+it("keeps room for extracted citations after a bulk addition and replacement",async () => {
+  const f = await fixture("project","bounded");
+  await f.apply({...put(),observationRefs:[ref("2")]},"start");
+  const extra = Array.from({length:31},(_,i)=>ref("added-"+i));
+  for (const {observationId:id} of extra) await f.kv.set(KV.observations("A"),id,{id,sessionId:"A",title:id});
+  await f.apply({...put(),observationRefs:extra},"bulk");
+  await f.apply(fix,"correct");
+  const {node} = await f.read();
+  expect(node?.sourceObservationIds).toHaveLength(32);
+  const next = boundSources(node!.sourceObservationIds,["extracted"],node!.sourceRevisions);
+  expect(next).toHaveLength(32);
+  expect(next).toEqual(expect.arrayContaining(["4","extracted"]));
+  expect(next).not.toContain("2");
+});
+
 it.each(["equal", "newer"])("retains the replacement citation on a full bounded %s receiver", async age => {
   const a = await fixture("project","bounded");
   const b = await fixture("project","bounded");

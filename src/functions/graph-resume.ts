@@ -11,6 +11,8 @@ type Entry = {
   sessionId: string;
   batchSize: number;
   owner?: string;
+  // A recovered intent cannot run until its separate durable copy is gone.
+  recovering?: true;
   notBefore?: number;
   cooling?: true;
   // A new stop or explicit resume can wake a deferred provider early.
@@ -221,22 +223,40 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
       }
       // Reconcile on the independent recovery wake. A failing recovery read
       // or checkpoint must not block an unrelated new stop's durable admission.
-      const saved = request ? null : await kv.get<Entry[]>(KV.graphControl, recoveryKey(key));
-      const retry = request ? undefined : interrupted.get(key);
-      if (saved?.length || retry) {
-        // Reconcile before granting. A crash after checkpoint can replay the
-        // same intent, so preserve an existing owner's position and cooldown.
-        for (const entry of [...(saved ?? []), ...(retry?.values() ?? [])]) {
-          if (identify && await identify(entry.sessionId, entry.owner) !== entry.owner) continue;
-          const index = queue.findIndex(e => e.sessionId === entry.sessionId);
-          if (index < 0) queue.push(entry);
-          else if (queue[index].owner !== entry.owner) queue[index] = entry;
+      if (!request) {
+        try {
+          const saved = await kv.get<Entry[]>(KV.graphControl, recoveryKey(key));
+          const retry = interrupted.get(key);
+          if (saved?.length || retry) {
+            const merged = queue.slice();
+            for (const entry of [...(saved ?? []), ...(retry?.values() ?? [])]) {
+              if (identify && await identify(entry.sessionId, entry.owner) !== entry.owner) continue;
+              const index = merged.findIndex(e => e.sessionId === entry.sessionId);
+              if (index < 0) merged.push({ ...entry, recovering: true });
+              else if (merged[index].owner !== entry.owner) merged[index] = { ...entry, recovering: true };
+              else merged[index] = { ...merged[index], recovering: true };
+            }
+            // Publish only on success. The recovery ledger already owns
+            // failures, so don't replace healthy waiters with uncommitted work.
+            if (merged.length) await kv.set(KV.graphControl, key, merged);
+            queue = merged;
+            pending.delete(key);
+            if (saved?.length) await kv.delete(KV.graphControl, recoveryKey(key));
+            interrupted.delete(key);
+          }
+          // If a delete acknowledgement was lost, the next read also
+          // confirms the handoff. Preserve the original per-owner cooldown.
+          if (queue.some(entry => entry.recovering)) {
+            const ready = queue.map(({ recovering: _, ...entry }) => entry);
+            await kv.set(KV.graphControl, key, ready);
+            queue = ready;
+          }
+          wakeRecovery = false;
+        } catch {
+          wakeRecovery = true;
+          schedule(RETRY_MS);
         }
-        await checkpoint(kv, key, queue);
-        if (saved?.length) await kv.delete(KV.graphControl, recoveryKey(key));
-        interrupted.delete(key);
       }
-      if (!request) wakeRecovery = false;
       const failure = unread.get(key);
       if (failure) {
         const pos = queue.findIndex(item => item.sessionId === failure.sessionId && item.owner === failure.owner);
@@ -258,12 +278,12 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
       }
       // Observation cooldown excludes only the failed observations. A named
       // wake can discover new ones, but must respect failed-grant backoff.
-      const refresh = waiting?.cooling && !blocked?.has(waiting.sessionId);
+      const refresh = waiting?.cooling && !waiting.recovering && !blocked?.has(waiting.sessionId);
       if (refresh && waiting) {
         waiting = { sessionId: waiting.sessionId, owner: waiting.owner, batchSize: waiting.batchSize };
         queue[queue.findIndex(item => item.sessionId === id)] = waiting;
       }
-      const index = queue.findIndex(item => !blocked?.has(item.sessionId) && (item.notBefore ?? 0) <= now &&
+      const index = queue.findIndex(item => !item.recovering && !blocked?.has(item.sessionId) && (item.notBefore ?? 0) <= now &&
         (!automatic || (item.autoRetryAt ?? 0) <= now));
       const head = queue[index];
       if (request && (!waiting || refresh || (enqueue && pending.has(key)))) {
@@ -388,7 +408,7 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
   }
 
   function nextDelay(queue: Entry[], blocked?: Set<string>) {
-    const earliest = queue.reduce((min, row) => blocked?.has(row.sessionId) ? min
+    const earliest = queue.reduce((min, row) => row.recovering || blocked?.has(row.sessionId) ? min
       : Math.min(min, Math.max(row.notBefore ?? 0, row.autoRetryAt ?? 0)), Infinity);
     return earliest === Infinity ? RETRY_MS : Math.max(10, earliest - Date.now());
   }

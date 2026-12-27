@@ -363,6 +363,24 @@ it("requires a durable grant even on a timer retry after rejected admission", as
   expect(await kv.get(KV.graphControl, queueKey)).toBeNull();
 });
 
+it.each(["get","delete"])("drains healthy stops while recovery %s fails without repeating grants",async op=>{
+  const {kv,intercept}=createGraphIndexState();
+  await kv.set(KV.graphControl,"admissions:"+queueKey,[waiting("recover")]);
+  let offline=true;
+  intercept(async(fn,p)=>{
+    if(offline && fn==="state::"+op && p.key==="admissions:"+queueKey) throw Error("recovery offline");
+  });
+  const run=vi.fn(async(_kv:unknown,entry:{sessionId:string})=>({...completed,session:entry.sessionId}));
+  const q=graphResumeQueue(kv,true,run);
+  stops.push(q.stop);
+  await q.dispatch(waiting("healthy"),undefined,{enqueue:true});
+  await vi.advanceTimersByTimeAsync(11000);
+  expect(run.mock.calls.map(c=>c[1].sessionId)).toEqual(["healthy"]);
+  offline=false;
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(run.mock.calls.map(c=>c[1].sessionId)).toEqual(["healthy","recover"]);
+});
+
 it("rearms an interrupted admission if a long grant consumed its timer", async()=>{
   const {kv,intercept}=createGraphIndexState();
   const delayed=gate();
@@ -457,6 +475,20 @@ it("names the graph selector and the missing provider key", () => {
   expect(() => select(provider(),vi.fn())).toThrow(/AGENTMEMORY_GRAPH_PROVIDER=agent-sdk.*AGENTMEMORY_ALLOW_AGENT_SDK/);
   vi.stubEnv("AGENTMEMORY_GRAPH_PROVIDER","unknown-fixture");
   expect(() => select(provider(),vi.fn())).not.toThrow(/unknown-fixture/);
+});
+
+it("expires admitted drained recoveries after restarting without a model",async()=>{
+  const f=await recoveryFixture();
+  expect(await f.evict()).toMatchObject({staleSessions:0});
+  for(let i=0;i<4;i++) await f.resume();
+  stops.pop()!();
+  const model={...provider(),name:"noop"};
+  const worker=await setup(model,f.state);
+  registerEvictFunction(worker.sdk as never,f.kv,model);
+  const evict=worker.handlers.get("mem::evict")!;
+  expect(await evict({dryRun:true})).toMatchObject({staleSessions:1});
+  expect(await evict({})).toMatchObject({staleSessions:1});
+  expect(await f.live()).toBeNull();
 });
 
 it.each(["queued","unadmitted","queued keyless","unadmitted keyless"])("does not displace other rows for paused %s extraction", async mode => {

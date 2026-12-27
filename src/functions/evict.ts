@@ -222,7 +222,8 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
                 protectedSessions.add(session.id);
                 continue;
               }
-              if (!extractionEnabled) receipt = null;
+              // A matching admitted recovery with no grant left can finish
+              // retention even when the worker restarted without a model.
             } catch (error) {
               protectedSessions.add(session.id);
               logger.warn("Stale recovery read failed", { sessionId: session.id, error: String(error) });

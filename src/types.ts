@@ -1235,5 +1235,7 @@ export interface ArchiveManifest {
     endpoints?: Array<{ id: string; project: string; identity: string | null }>;
     /** Existing relationships that legitimately shared the active index key. */
     parallelEdges?: string[];
+    /** Later members of the same directed key, including its canonical owner. */
+    edgeFollowers?: string[];
   }>;
 }

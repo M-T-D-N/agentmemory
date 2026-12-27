@@ -90,8 +90,17 @@ export const imageVault = (vault: string, image: string) => digest(["owner", vau
 export async function allowsArchive(kv: StateKV, data: Partial<ExportData>) {
   if (!(await kv.get(KV.lifecycle, "active"))) return true;
   const owners = new Map<string, string>();
+  // The header and summary share the same reservation while a partial
+  // archive is hidden. Neither slot may be filled by a backup in the meantime.
+  const reserved = async (sid: string, project: string) => {
+    const live = await kv.get<{ project: string }>(KV.sessions, sid);
+    for (const p of new Set([project, live?.project])) {
+      if (p !== undefined && await kv.get(KV.archiveRows, sessionVault(p, sid))) return true;
+    }
+    return false;
+  };
   for (const s of data.sessions ?? []) {
-    if (await blocked(kv, s.project ?? "", s.id)) return false;
+    if (await blocked(kv, s.project ?? "", s.id) || await reserved(s.id, s.project ?? "")) return false;
     owners.set(s.id, s.project ?? "");
   }
   const owner = async (sid: string) =>
@@ -111,7 +120,7 @@ export async function allowsArchive(kv: StateKV, data: Partial<ExportData>) {
   for (const summary of data.summaries ?? []) {
     const project = await owner(summary.sessionId);
     const p = summary.project ?? project;
-    if (typeof p !== "string" || await blocked(kv, p, summary.sessionId)) return false;
+    if (typeof p !== "string" || await blocked(kv, p, summary.sessionId) || await reserved(summary.sessionId, p)) return false;
     // Migrations preserve historical labels. A bundled header establishes
     // ownership and was checked above. Standalone imports still need a match.
     if (project !== undefined && p !== project && !owners.has(summary.sessionId)) return false;

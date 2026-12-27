@@ -10,7 +10,7 @@ export interface GraphIngestionOptions {
   mode?: "merge" | "skip" | "lww";
   replace?: boolean;
   /** Internal lifecycle operation. Journal each bounded batch of the verified set. */
-  archive?: { remove: boolean; history: GraphMutationWrite[]; checkOnly?: boolean };
+  archive?: { remove: boolean; history: GraphMutationWrite[]; checkOnly?: boolean; edgeFollowers?: Map<string, string[]> };
 }
 
 const TOP_N = 500;
@@ -146,6 +146,16 @@ export async function persistGraphRecords(
           if (canonical) ids.add(canonical);
           if (add) ids.add(id); else ids.delete(id);
           const members = [...ids];
+          const followers = add && scope === KV.graphEdgeKey ? options.archive?.edgeFollowers?.get(id) : undefined;
+          if (followers) {
+            // The last member receives new extraction evidence. Insert a
+            // restored peer before its surviving followers in the same journal.
+            const next = followers.find(other => ids.has(other));
+            if (next !== undefined) {
+              members.splice(members.indexOf(id), 1);
+              members.splice(members.indexOf(next), 0, id);
+            }
+          }
           set(KV.graphMembership, memberKey, members.length ? { ids: members } : null);
           set(scope, key, members.at(-1) ?? null);
         };

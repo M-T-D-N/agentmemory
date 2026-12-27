@@ -54,11 +54,20 @@ async function parallelEdges(kv: StateKV, edge: GraphEdge) {
   const keys = [`${edge.sourceNodeId}|${edge.targetNodeId}|${edge.type}`];
   if (edge.type === "related_to") keys.push(`${edge.targetNodeId}|${edge.sourceNodeId}|${edge.type}`);
   const ids = new Set<string>();
+  let followers: string[] = [];
   for (const key of keys) {
     const canonical = await kv.get<string>(KV.graphEdgeKey, key);
     const members = await kv.get<{ ids: string[] }>(KV.graphMembership, JSON.stringify([KV.graphEdgeKey, key]));
-    if (canonical) ids.add(canonical);
-    for (const id of members?.ids ?? []) ids.add(id);
+    const ordered = new Set(members?.ids ?? []);
+    if (canonical) {
+      ordered.delete(canonical);
+      ordered.add(canonical);
+    }
+    if (key === keys[0]) {
+      const direct = [...ordered];
+      followers = direct.slice(direct.indexOf(edge.id) + 1);
+    }
+    for (const id of ordered) ids.add(id);
   }
   ids.delete(edge.id);
   const identities: string[] = [];
@@ -67,7 +76,7 @@ async function parallelEdges(kv: StateKV, edge: GraphEdge) {
     if (!other || other.id !== id) return conflict();
     identities.push(digest([id, graphOwnerProject(other), other.sourceNodeId, other.targetNodeId, other.type, other.createdAt]));
   }
-  return identities.sort();
+  return { identities: identities.sort(), followers };
 }
 
 async function resolveRows(kv: StateKV, d: Input, sid: string) {
@@ -84,7 +93,8 @@ async function resolveRows(kv: StateKV, d: Input, sid: string) {
       const edge = value as GraphEdge;
       if (scope === KV.graphEdges && !edge.stale && edge.isLatest !== false) {
         const peers = await parallelEdges(kv, edge);
-        if (peers.length) row.parallelEdges = peers;
+        if (peers.identities.length) row.parallelEdges = peers.identities;
+        if (peers.followers.length) row.edgeFollowers = peers.followers;
       }
       row.endpoints = [];
       for (const end of new Set([edge.sourceNodeId, edge.targetNodeId])) {
@@ -350,7 +360,7 @@ async function transition(root: StateKV, d: Input, sid: string) {
       const edge = item.value as GraphEdge;
       if (item.row.scope === KV.graphEdges && !edge.stale && edge.isLatest !== false) {
         const original = new Set(item.row.parallelEdges);
-        if ((await parallelEdges(kv, edge)).some(peer => !original.has(peer))) return conflict();
+        if ((await parallelEdges(kv, edge)).identities.some(peer => !original.has(peer))) return conflict();
       }
       for (const end of [edge.sourceNodeId, edge.targetNodeId]) {
         if (!end) continue;
@@ -401,6 +411,8 @@ async function transition(root: StateKV, d: Input, sid: string) {
       {
         archive: {
           checkOnly, remove: !restoring,
+          edgeFollowers: new Map(active.filter(x => x.row.scope === KV.graphEdges && x.row.edgeFollowers)
+            .map(x => [x.row.id, x.row.edgeFollowers!])),
           history: active
             .filter(x => x.row.scope === KV.graphEdgeHistory)
             .map(({ row, value }) => ({ scope: row.scope, key: row.id, value: restoring ? value : null })),

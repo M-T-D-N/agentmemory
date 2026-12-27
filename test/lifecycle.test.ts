@@ -1031,6 +1031,41 @@ it("accepts a legacy summary label alongside its archived session but checks bot
   expect(await check("s","legacy","p")).toBe(false);
 });
 
+it("rejects imports into an archived observation's reserved summary slot", async () => {
+  const {kv,move} = archiveFixture();
+  await kv.set(KV.sessions,"s",session);
+  await kv.set(scope,"a",{id:"a",sessionId:"s",title:"held"});
+  await kv.set(KV.summaries,"s",{sessionId:"s",project:"p",title:"original"});
+  const hidden = await move("observation","a");
+  expect(hidden.success).toBe(true);
+  for (const label of ["legacy","p"]) {
+    const summary = {sessionId:"s",project:label,createdAt:"2025-01-01",title:"earlier",narrative:"text",
+      keyDecisions:[],filesModified:[],concepts:[],observationCount:1};
+    expect(await allowsArchive(kv as never,{sessions:[session as import("../src/types.js").Session],
+      summaries:[summary]})).toBe(false);
+    expect(await allowsArchive(kv as never,{summaries:[summary]})).toBe(false);
+  }
+  expect(await move("observation","a",hidden.fingerprint)).toMatchObject({success:true});
+  expect(await kv.get(KV.summaries,"s")).toMatchObject({title:"original"});
+});
+
+it.each([true,false])("retains parallel membership and extraction owner on restore (canonical=%s)",async canonical => {
+  const {kv,move} = await graphFixture();
+  const {persistGraphRecords} = await import("../src/state/graph-ingestion.js");
+  const edge = (await kv.get<import("../src/types.js").GraphEdge>(KV.graphEdges,"e"))!;
+  await persistGraphRecords(kv,[],[{...edge,id:"second"},{...edge,id:"third"}]);
+  if (canonical) await persistGraphRecords(kv,[],[{...edge,weight:2}]);
+  const key = "a|b|uses";
+  const members = JSON.stringify([KV.graphEdgeKey,key]);
+  const before = await kv.get(KV.graphMembership,members);
+  const owner = await kv.get(KV.graphEdgeKey,key);
+  expect(owner).toBe(canonical ? "e" : "third");
+  const hidden = await move("e");
+  expect(await move("e",hidden.fingerprint)).toMatchObject({success:true});
+  expect(await kv.get(KV.graphEdgeKey,key)).toBe(owner);
+  expect(await kv.get(KV.graphMembership,members)).toEqual(before);
+});
+
 it("restores a parallel relationship that shared its key before archival", async () => {
   const {kv,move} = await graphFixture();
   const {persistGraphRecords} = await import("../src/state/graph-ingestion.js");

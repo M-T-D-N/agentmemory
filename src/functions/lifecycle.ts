@@ -111,8 +111,10 @@ export async function allowsArchive(kv: StateKV, data: Partial<ExportData>) {
   for (const summary of data.summaries ?? []) {
     const project = await owner(summary.sessionId);
     const p = summary.project ?? project;
-    if (typeof p !== "string" || (project !== undefined && p !== project) ||
-        await blocked(kv, p, summary.sessionId)) return false;
+    if (typeof p !== "string" || await blocked(kv, p, summary.sessionId)) return false;
+    // Migrations preserve historical labels. A bundled header establishes
+    // ownership and was checked above. Standalone imports still need a match.
+    if (project !== undefined && p !== project && !owners.has(summary.sessionId)) return false;
   }
   for (const [kind, rows] of [
     ["memory", data.memories],

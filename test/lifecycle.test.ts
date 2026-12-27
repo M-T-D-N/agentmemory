@@ -991,6 +991,57 @@ it("imports independent summaries with their project and honors a held session",
   expect(await check("live","different")).toBe(false);
 });
 
+it("keeps the next archive's retained-turn marker when replaying interrupted cleanup", async () => {
+  const {kv,move,call,post} = archiveFixture();
+  const { turnVault, drainDeletedTurnPages } = await import("../src/capture/event-record.js");
+  vi.stubEnv("AGENTMEMORY_RETAIN_TURN_TEXT","true");
+  const {observationId:id} = await post();
+  await kv.set(KV.sessions,"s",session);
+  const first = await move("observation",id);
+  const marker = turnVault("s",id);
+  const del = vi.mocked(kv.delete).getMockImplementation()!;
+  vi.mocked(kv.delete).mockImplementation(async (s,k) => {
+    if (s === KV.archiveRows && k === marker) throw Error("cleanup interrupted");
+    return del(s,k);
+  });
+  expect(await move("observation",id,first.fingerprint)).toMatchObject({success:false});
+  vi.mocked(kv.delete).mockImplementation(del);
+  const next = await call("archive",{action:"archive",entityType:"session",id:"s",project:"p",requestId:"second"});
+  expect(next.success).toBe(true);
+  const owner = await kv.get(KV.archiveRows,marker);
+  expect(owner).toBeTruthy();
+  expect(await move("observation",id,first.fingerprint)).toMatchObject({success:true,replayed:true});
+  expect(await kv.get(KV.archiveRows,marker)).toBe(owner);
+  await kv.set(KV.turnPageCleanup,"s:"+id,{sessionId:"s",obsId:id});
+  await drainDeletedTurnPages(kv as never);
+  expect(await move("session","s",next.fingerprint)).toMatchObject({success:true});
+});
+
+it("accepts a legacy summary label alongside its archived session but checks both holds", async () => {
+  const {kv,move} = archiveFixture();
+  const {allowsArchive} = await import("../src/functions/lifecycle.js");
+  await kv.set(KV.sessions,"s",session);
+  expect(await move("session","s")).toMatchObject({success:true});
+  const check = (sessionId:string,project:string,label:string) => allowsArchive(kv as never,{
+    sessions:[{...session,id:sessionId,project} as import("../src/types.js").Session],
+    summaries:[{sessionId,project:label,createdAt:"2026-01-01",title:"old",narrative:"text",
+      keyDecisions:[],filesModified:[],concepts:[],observationCount:1}]});
+  expect(await check("other","p","legacy")).toBe(true);
+  expect(await check("s","p","legacy")).toBe(false);
+  expect(await check("s","legacy","p")).toBe(false);
+});
+
+it("restores a parallel relationship that shared its key before archival", async () => {
+  const {kv,move} = await graphFixture();
+  const {persistGraphRecords} = await import("../src/state/graph-ingestion.js");
+  const edge = await kv.get<import("../src/types.js").GraphEdge>(KV.graphEdges,"e");
+  await persistGraphRecords(kv,[],[{...edge!,id:"parallel"}]);
+  const hidden = await move("e");
+  expect(hidden.success).toBe(true);
+  expect(await move("e",hidden.fingerprint)).toMatchObject({success:true});
+  for (const id of ["e","parallel"]) expect(await kv.get(KV.graphEdges,id)).toMatchObject({id});
+});
+
 it("rejects an archived relationship when a reimport owns its canonical key", async () => {
   const { kv, move } = await graphFixture();
   const { persistGraphRecords } = await import("../src/state/graph-ingestion.js");

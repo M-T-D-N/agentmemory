@@ -33,6 +33,7 @@ interface Input {
   fingerprint?: string;
 }
 type Row = ArchiveManifest["rows"][number];
+type CleanupKey = string | { key: string; owner: string };
 type Owner = { project?: string; properties?: { project?: string } };
 
 const valid = (s: unknown): s is string => typeof s === "string" && !!s && s.trim() === s;
@@ -49,6 +50,26 @@ function endpointIdentity(node: GraphNode) {
   return { id: node.id, project, identity: digest([node.id, project, node.type, node.name, node.createdAt]) };
 }
 
+async function parallelEdges(kv: StateKV, edge: GraphEdge) {
+  const keys = [`${edge.sourceNodeId}|${edge.targetNodeId}|${edge.type}`];
+  if (edge.type === "related_to") keys.push(`${edge.targetNodeId}|${edge.sourceNodeId}|${edge.type}`);
+  const ids = new Set<string>();
+  for (const key of keys) {
+    const canonical = await kv.get<string>(KV.graphEdgeKey, key);
+    const members = await kv.get<{ ids: string[] }>(KV.graphMembership, JSON.stringify([KV.graphEdgeKey, key]));
+    if (canonical) ids.add(canonical);
+    for (const id of members?.ids ?? []) ids.add(id);
+  }
+  ids.delete(edge.id);
+  const identities: string[] = [];
+  for (const id of ids) {
+    const other = await kv.get<GraphEdge>(KV.graphEdges, id);
+    if (!other || other.id !== id) return conflict();
+    identities.push(digest([id, graphOwnerProject(other), other.sourceNodeId, other.targetNodeId, other.type, other.createdAt]));
+  }
+  return identities.sort();
+}
+
 async function resolveRows(kv: StateKV, d: Input, sid: string) {
   const rows: Row[] = [];
   const endpoints = new Map<string, ReturnType<typeof endpointIdentity>>();
@@ -61,6 +82,10 @@ async function resolveRows(kv: StateKV, d: Input, sid: string) {
     const row: Row = { scope, id, hash: digest(value), mask };
     if (scope === KV.graphEdges || scope === KV.graphEdgeHistory) {
       const edge = value as GraphEdge;
+      if (scope === KV.graphEdges && !edge.stale && edge.isLatest !== false) {
+        const peers = await parallelEdges(kv, edge);
+        if (peers.length) row.parallelEdges = peers;
+      }
       row.endpoints = [];
       for (const end of new Set([edge.sourceNodeId, edge.targetNodeId])) {
         if (!end) continue;
@@ -192,7 +217,7 @@ async function transition(root: StateKV, d: Input, sid: string) {
   const done = await kv.get<{
     input: string;
     fingerprint: string;
-    cleanup?: { id: string; rows: string[] };
+    cleanup?: { id: string; rows: CleanupKey[] };
   }>(KV.lifecycle, op);
   if (done) {
     if (done.input !== input) return conflict();
@@ -324,13 +349,8 @@ async function transition(root: StateKV, d: Input, sid: string) {
       if (item.row.scope !== KV.graphEdges && item.row.scope !== KV.graphEdgeHistory) continue;
       const edge = item.value as GraphEdge;
       if (item.row.scope === KV.graphEdges && !edge.stale && edge.isLatest !== false) {
-        const keys = [`${edge.sourceNodeId}|${edge.targetNodeId}|${edge.type}`];
-        if (edge.type === "related_to") keys.push(`${edge.targetNodeId}|${edge.sourceNodeId}|${edge.type}`);
-        for (const key of keys) {
-          const canonical = await kv.get<string>(KV.graphEdgeKey, key);
-          const members = await kv.get<{ids:string[]}>(KV.graphMembership, JSON.stringify([KV.graphEdgeKey, key]));
-          if ((canonical && canonical !== edge.id) || members?.ids.some(other => other !== edge.id)) return conflict();
-        }
+        const original = new Set(item.row.parallelEdges);
+        if ((await parallelEdges(kv, edge)).some(peer => !original.has(peer))) return conflict();
       }
       for (const end of [edge.sourceNodeId, edge.targetNodeId]) {
         if (!end) continue;
@@ -416,7 +436,7 @@ async function transition(root: StateKV, d: Input, sid: string) {
     }
   }
   if (graph) await applyGraph(false);
-  const ownerKeys: string[] = [];
+  const ownerKeys: CleanupKey[] = [];
   for (const { row, value } of items) {
     if (graph) continue;
     if (row.scope === KV.sessions && d.entityType === "observation") {
@@ -453,7 +473,8 @@ async function transition(root: StateKV, d: Input, sid: string) {
       getSearchIndex().remove(row.id);
       vectorIndexRemove(row.id);
       if (row.scope === bucket) {
-        if (restoring && (value as CompressedObservation).turnText) ownerKeys.push(turnVault(sid, row.id));
+        if (restoring && (value as CompressedObservation).turnText)
+          ownerKeys.push({ key: turnVault(sid, row.id), owner: vault(row) });
         const { imageRefsOf, moveImageOwner } = await import("./image-refs.js");
         for (const ref of imageRefsOf(value as CompressedObservation)) {
           const key = imageVault(vault(row), ref);
@@ -487,7 +508,7 @@ async function transition(root: StateKV, d: Input, sid: string) {
     undefined,
     { id: "aud_" + digest(op), timestamp: at },
   );
-  const cleanup = rows.filter((row) => !deferred.has(row)).map(vault);
+  const cleanup: CleanupKey[] = rows.filter((row) => !deferred.has(row)).map(vault);
   if (restoring) {
     cleanup.push(...ownerKeys);
     if (shared) {
@@ -512,11 +533,15 @@ async function finishRestore(
   input: string,
   fingerprint: string,
   id: string,
-  keys: string[],
+  keys: CleanupKey[],
 ) {
   const held = await kv.get<ArchiveManifest>(KV.lifecycle, id);
   if (held?.input === input) await kv.delete(KV.lifecycle, id);
-  for (const key of keys) await kv.delete(KV.archiveRows, key);
+  for (const entry of keys) {
+    // A later archive can own the same turn after a cleanup interruption.
+    if (typeof entry === "string") await kv.delete(KV.archiveRows, entry);
+    else if (await kv.get(KV.archiveRows, entry.key) === entry.owner) await kv.delete(KV.archiveRows, entry.key);
+  }
   await kv.set(KV.lifecycle, op, { input, fingerprint });
 }
 

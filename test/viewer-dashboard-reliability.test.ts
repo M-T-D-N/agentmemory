@@ -445,7 +445,7 @@ describe("viewer navigation and shared components", () => {
 
   it("Rebuild Graph follows the cursor to the end, also through calls that only read finished sessions", async () => {
     const answers = [
-      { success: true, sessions: 3, batches: 1, nodes: 2, edges: 1, remainingSessions: 2, truncated: true, cursor: "s1", llmFailed: "busy" },
+      { success: true, sessions: 3, batches: 1, nodes: 2, edges: 1, remainingSessions: 2, truncated: true, cursor: "s1", llmFailed: "invalid record", partialModelBatches: 1 },
       { success: true, sessions: 3, batches: 0, nodes: 0, edges: 0, remainingSessions: 1, busySessions: 1, truncated: true, cursor: "s2" },
       { success: true, sessions: 3, batches: 1, nodes: 3, edges: 2, remainingSessions: 0, truncated: false },
     ];
@@ -459,6 +459,8 @@ describe("viewer navigation and shared components", () => {
     expect(state.graph.rebuildResult).toContain("5 nodes and 3 relations");
     expect(state.graph.rebuildResult).toContain("1 sessions were already being extracted. Build again later to check them.");
     expect(state.graph.rebuildResult).toContain("Some LLM calls failed");
+    expect(state.graph.rebuildResult).toContain("Valid model records were saved");
+    expect(state.graph.rebuildResult).not.toContain("file and concept links only");
   });
 
   it("Rebuild Graph waits for a whole call and says when another build is running", async () => {

@@ -507,6 +507,8 @@ export interface GraphNode {
   id: string;
   type: GraphNodeType;
   name: string;
+  /** The spelling still contains an XML entity after decoding exactly once. */
+  literalName?: true;
   properties: Record<string, unknown>;
   sourceObservationIds: string[];
   createdAt: string;

@@ -4,6 +4,7 @@ import { KV } from "./schema.js";
 import { pinGraphState, replaceGraphGeneration } from "./graph-generation.js";
 import { isKeyedLockHeld, withKeyedLock } from "./keyed-mutex.js";
 import { withoutGraphRecovery } from "./graph-consistency.js";
+import { payloadByteLength, SAFE_PAYLOAD_BYTES } from "./frame-guard.js";
 
 export interface GraphIngestionOptions {
   mode?: "merge" | "skip" | "lww";
@@ -16,6 +17,37 @@ const MAX_SNAPSHOT_EDGES = 2000;
 const nodeKey = (node: GraphNode) => `${node.type}|${node.name}`;
 const edgeKey = (edge: GraphEdge) => `${edge.sourceNodeId}|${edge.targetNodeId}|${edge.type}`;
 const membershipKey = (scope: string, key: string) => JSON.stringify([scope, key]);
+
+// Imports can register several nodes under one name. Supersession may
+// retire the selected member without updating the canonical pointer.
+// The caller holds graph:persist and may repair the pointer on a fallback.
+export async function resolveGraphName(
+  kv: StateKV, type: GraphNode["type"], name: string, resetAt?: string, renamed?: string,
+): Promise<GraphNode | null> {
+  const key = `${type}|${name}`;
+  const canonical = await kv.get<string>(KV.graphNameIndex, key);
+  const read = async (id: string) => {
+    const node = await kv.get<GraphNode>(KV.graphNodes, id);
+    if (!node || node.id !== id || node.stale || node.type !== type ||
+        (resetAt && typeof node.createdAt === "string" && node.createdAt < resetAt)) return null;
+    return node;
+  };
+  if (canonical) {
+    const current = await read(canonical);
+    if (current && (current.name === name || (renamed && current.name === renamed))) return current;
+  }
+  const members = await kv.get<GraphIndexMembership>(KV.graphMembership, membershipKey(KV.graphNameIndex, key));
+  if (!members) return null;
+  for (let i = members.ids.length - 1; i >= 0; i--) {
+    const id = members.ids[i];
+    if (id === canonical) continue;
+    const candidate = await read(id);
+    if (candidate?.name !== name) continue;
+    await kv.set(KV.graphNameIndex, key, candidate.id);
+    return candidate;
+  }
+  return null;
+}
 
 function emptySnapshot(): GraphSnapshot {
   return { version: 1, topNodes: [], topEdges: [], topDegrees: {}, selfLinksExcluded: true,
@@ -75,6 +107,7 @@ export async function persistGraphRecords(
         const before = structuredClone(snapshot);
         const next = structuredClone(snapshot);
         const writes = new Map<string, GraphMutationWrite>();
+        let rename = false;
         const get = async <T>(scope: string, key: string): Promise<T | null> => {
           const staged = writes.get(JSON.stringify([scope, key]));
           return staged ? staged.value as T | null : target.get<T>(scope, key);
@@ -108,10 +141,23 @@ export async function persistGraphRecords(
           const canonical = await get<string>(scope, key);
           const ids = new Set(saved?.ids ?? []);
           if (canonical) ids.add(canonical);
-          if (add) ids.add(id); else ids.delete(id);
+          if (add && scope !== KV.graphNameIndex) ids.add(id);
+          else ids.delete(id);
           const members = [...ids];
+          // Removing a repaired owner must not revive a superseded one.
+          // A removal never takes another owner's pointer away.
+          while (scope === KV.graphNameIndex && (add || !canonical || canonical === id) && members.length) {
+            const last = members[members.length - 1];
+            const prior = await get<GraphNode>(KV.graphNodes, last);
+            if (prior && !prior.stale && prior.id === last && nodeKey(prior) === key) break;
+            members.pop();
+          }
+          if (add && scope === KV.graphNameIndex) members.push(id);
           set(KV.graphMembership, memberKey, members.length ? { ids: members } : null);
-          set(scope, key, members.at(-1) ?? null);
+          // A read can repair the pointer without rewriting older membership
+          // lists. Removing a different member must keep that live selection.
+          const keepOwner = scope === KV.graphNameIndex && !add && canonical && canonical !== id;
+          set(scope, key, keepOwner ? canonical : members.at(-1) ?? null);
         };
         const updateAdjacency = async (edge: GraphEdge, add: boolean) => {
           for (const id of new Set([edge.sourceNodeId, edge.targetNodeId])) {
@@ -140,6 +186,7 @@ export async function persistGraphRecords(
             continue;
           }
           const row = bounded(incoming);
+          if (records.length === 1 && !item.edge && old && keyFor(old) !== keyFor(row)) rename = true;
           if (old && JSON.stringify(old) === JSON.stringify(row)) {
             // Still reconcile old imports whose raw row predates the indexes.
             const members = await get<GraphIndexMembership>(KV.graphMembership, membershipKey(indexScope, keyFor(row)));
@@ -202,10 +249,16 @@ export async function persistGraphRecords(
         if (next.stats.totalNodes === 0) { next.topNodes = []; next.topEdges = []; next.topDegrees = {}; }
         next.updatedAt = new Date().toISOString();
         next.dirty = false;
-        const pending = { ...before, dirty: true, pendingMutation: { writes: [...writes.values()], snapshot: next } };
-        // Absolute writes make replay idempotent even if the engine committed a
-        // write whose response was lost. The final snapshot clears the journal.
-        if (Buffer.byteLength(JSON.stringify(pending), "utf8") > 8 * 1024 * 1024) {
+        // Replay uses only the absolute writes and the final overview. For
+        // a single rename, avoid embedding the existing sample a second time.
+        const mutation = { writes: [...writes.values()], snapshot: next };
+        const pending = { ...(rename ? emptySnapshot() : before), dirty: true, pendingMutation: mutation };
+        const size = payloadByteLength(pending);
+        const limit = 8 * 1024 * 1024;
+        // A large existing overview does not spend the rename's write
+        // budget. Bound both the mutation and the complete transport frame.
+        if (size > limit && (!rename || size > SAFE_PAYLOAD_BYTES ||
+            payloadByteLength(mutation.writes) > limit || size - payloadByteLength(before) > limit)) {
           throw new Error("Graph reconciliation batch exceeds the 8 MiB state payload budget; reduce graph record size");
         }
         await target.set(KV.graphSnapshot, "current", pending);

@@ -1,8 +1,10 @@
 import { getGraphIndexStatus } from "../state/graph-retrieval-index.js";
+import { persistGraphRecords, resolveGraphName } from "../state/graph-ingestion.js";
 import { backfillPromotedEdges, queryGraphIndex, type IndexedGraphQuery } from "./graph-index-query.js";
 import { isLegacyGraphState, pinGraphState, resetGraphGeneration } from "../state/graph-generation.js";
 import type { IIIClient } from "iii-sdk";
 import type {
+  GraphCoverage,
   GraphNode,
   GraphEdge,
   GraphQueryResult,
@@ -11,18 +13,21 @@ import type {
   MemoryProvider,
   Session,
 } from "../types.js";
+import { lookupObservationSession } from "../state/obs-index.js";
 import { KV, generateId } from "../state/schema.js";
 import type { StateKV } from "../state/kv.js";
 import { collectAll } from "../state/kv.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { GRAPH_EXTRACTION_SYSTEM } from "../prompts/graph-extraction.js";
-import { answerBlocks, answerText, blankComments } from "../prompts/xml.js";
+import { answerBlocks, answerText, blankComments, decodeXmlText, escapeXml } from "../prompts/xml.js";
 import { withinDeadline, withLlmDeadline } from "../providers/_fetch.js";
 import {
   batchForGraphPrompt,
+  graphInputText,
   batchWithoutPrompt,
   graphWork,
   markGraphCoverage,
+  textFingerprint,
   withCleanFields,
   type GraphPassOutcome,
 } from "./graph-extraction.js";
@@ -295,14 +300,40 @@ function mergeEdge(existing: GraphEdge, incoming: GraphEdge): GraphEdge {
   };
 }
 
-function parseAttrs(raw: string): Record<string, string> {
+function parseAttrs(raw: string, original?: { name?: string }): Record<string, string> | null {
   const attrs: Record<string, string> = {};
-  const attrRegex = /([A-Za-z_][\w:-]*)="([^"]*)"/g;
-  let m;
-  while ((m = attrRegex.exec(raw)) !== null) {
-    attrs[m[1]] = m[2];
+  const attrRegex = /([A-Za-z_][\w:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  let offset = 0;
+  for (const match of raw.matchAll(attrRegex)) {
+    const [, key, doubleQuoted, singleQuoted] = match;
+    if (match.index === offset || raw.slice(offset, match.index).trim() || Object.hasOwn(attrs, key)) return null;
+    if (original && key === "name") original.name = (doubleQuoted ?? singleQuoted).trim();
+    attrs[key] = decodeXmlText(doubleQuoted ?? singleQuoted);
+    offset = match.index + match[0].length;
   }
-  return attrs;
+  return raw.slice(offset).trim() ? null : attrs;
+}
+
+const graphNodeTypes = new Set<GraphNode["type"]>([
+  "file", "function", "concept", "error", "decision", "pattern", "library",
+  "person", "project", "preference", "location", "organization", "event",
+]);
+
+const graphEdgeTypes = new Set<GraphEdge["type"]>([
+  "uses", "imports", "modifies", "causes", "fixes", "depends_on", "related_to",
+  "works_at", "prefers", "blocked_by", "caused_by", "optimizes_for", "rejected",
+  "avoids", "located_in", "succeeded_by",
+]);
+
+// Sources persist without a session address. A missing or repeated ID cannot identify an input.
+function repeatedIds(observations: readonly CompressedObservation[]): Set<string> {
+  const seen = new Set<string>();
+  const repeated = new Set<string>();
+  for (const { id } of observations) {
+    if (!id || typeof id !== "string" || seen.has(id)) repeated.add(id);
+    seen.add(id);
+  }
+  return repeated;
 }
 
 // Every graph write costs a round trip per posting it touches, so a repeated
@@ -318,75 +349,231 @@ function addsNothing(
     Object.entries(incoming.properties ?? {}).every(([key, value]) => existing.properties?.[key] === value);
 }
 
+type LegacySpellings = Map<string, { spelling: string; sources: Set<string> } | null>;
+
 function parseGraphXml(
   response: string,
   observationIds: string[],
+  heuristicNodes: readonly GraphNode[] = [],
+  aliases: readonly GraphNode[] = [],
 ): {
   nodes: GraphNode[];
   edges: GraphEdge[];
+  malformed: boolean;
+  legacyNames: LegacySpellings;
+  hasDeclaration: boolean;
 } {
   const xml = answerText(response, "entities", "relationships");
   const nodes: GraphNode[] = [];
   const edges: GraphEdge[] = [];
   const now = new Date().toISOString();
+  const idByRef = new Map(observationIds.map((id, index) => [String(index + 1), id]));
+  let malformed = false;
 
-  const entitySelfClose = /<entity\b([^>]*?)\/>/g;
-  const entityWithBody = /<entity\b([^>]*[^/])>([\s\S]*?)<\/entity>/g;
+  const citedSources = (attrs: Record<string, string>): string[] => {
+    // Stored IDs may contain CSV delimiters or whitespace. Only split the batch-local references.
+    if (attrs.source_observation_ids !== undefined) return [];
+    // Legacy single-observation responses have only one possible input source.
+    const citation = attrs.source_refs ?? (observationIds.length === 1 ? "1" : "");
 
-  const addEntity = (rawAttrs: string, propsBlock = ""): void => {
-    const attrs = parseAttrs(rawAttrs);
-    const type = attrs["type"] as GraphNode["type"] | undefined;
-    const name = attrs["name"];
-    if (!type || !name) return;
-    const properties: Record<string, string> = {};
-    const propRegex = /<property\s+key="([^"]+)">([^<]*)<\/property>/g;
-    let propMatch;
-    while ((propMatch = propRegex.exec(propsBlock)) !== null) {
-      properties[propMatch[1]] = propMatch[2];
+    const ids = new Set<string>();
+    for (const ref of citation.split(",")) {
+      const id = idByRef.get(ref.trim());
+      if (typeof id !== "string" || id.length === 0) return [];
+      ids.add(id);
     }
-    nodes.push({
-      id: generateId("gn"),
-      type,
-      name,
-      properties,
-      sourceObservationIds: observationIds,
-      createdAt: now,
-    });
+    return [...ids];
   };
 
-  let match;
-  while ((match = entitySelfClose.exec(xml)) !== null) {
-    addEntity(match[1]);
-  }
-  while ((match = entityWithBody.exec(xml)) !== null) {
-    addEntity(match[1], match[2]);
+  const observed = [...heuristicNodes, ...aliases];
+  const legacyNames: LegacySpellings = new Map();
+  const declarations: GraphNode[] = [];
+  const uncitedTypes = new Map<string, Set<string>>();
+  const invalidCitations = new Set<string>();
+  const addEntity = (rawAttrs: string, propsBlock = ""): void => {
+    const original: { name?: string } = {};
+    const attrs = parseAttrs(rawAttrs, original);
+    const type = attrs?.type as GraphNode["type"] | undefined;
+    const name = attrs?.name?.trim();
+    if (!attrs || !name) {
+      malformed = true;
+      return;
+    }
+    const sourceObservationIds = citedSources(attrs);
+    if (!sourceObservationIds.length && (attrs.source_refs !== undefined || attrs.source_observation_ids !== undefined)) {
+      invalidCitations.add(name);
+      malformed = true;
+      return;
+    }
+    if (!type) {
+      malformed = true;
+      return;
+    }
+    if (!graphNodeTypes.has(type) || !sourceObservationIds.length) {
+      const types = uncitedTypes.get(name) ?? new Set<string>();
+      uncitedTypes.set(name, types.add(type));
+      // An uncited declaration can be a type hint for an independently observed endpoint.
+      if (!graphNodeTypes.has(type) ||
+          !observed.some(node => node.name === name && node.type === type)) malformed = true;
+      return;
+    }
+    // File observations use literal paths. Even a shared observation
+    // cannot establish that an independently stored path was encoded.
+    const key = nameIndexKey(type, name);
+    if (type === "file" || !original.name || original.name === name) {
+      // A raw declaration of the decoded name is a competing spelling,
+      // regardless of which one was encountered first.
+      legacyNames.set(key, null);
+    } else {
+      // Only citations for this encoded spelling can identify its old row.
+      // Different encodings of the same name make that repair ambiguous.
+      const spelling = scrubRecord(original.name);
+      const known = legacyNames.get(key);
+      if (known === undefined) legacyNames.set(key, { spelling, sources: new Set(sourceObservationIds) });
+      else if (known?.spelling === spelling) {
+        for (const id of sourceObservationIds) known.sources.add(id);
+      } else legacyNames.set(key, null);
+    }
+    const properties: Record<string, string> = {};
+    for (const match of propsBlock.matchAll(/<property\b([^<>]*)>([^<]*)<\/property\s*>/g)) {
+      const key = parseAttrs(match[1])?.key;
+      if (key) properties[key] = decodeXmlText(match[2]);
+    }
+    const declaration = { id: generateId("gn"), type, name, properties, sourceObservationIds, createdAt: now };
+    declarations.push(declaration);
+    nodes.push(declaration);
+  };
+
+  // Stop at the next tag even if the current one has no closing bracket.
+  const entityBody = /((?:[^<]|<(?!\/?(?:entity|relationship)\b))*)<\/entity\s*>/y;
+  for (const match of xml.matchAll(/<entity\b([^<>]*?)(\/?>|(?=<|$))/g)) {
+    if (match[2] === "/>") {
+      addEntity(match[1]);
+      continue;
+    }
+    entityBody.lastIndex = match.index + match[0].length;
+    const body = match[2] && entityBody.exec(xml);
+    if (body) addEntity(match[1], body[1]);
+    else if (match[1].trim()) malformed = true;
   }
 
-  const relRegex = /<relationship\b([^>]*?)\/>/g;
-  while ((match = relRegex.exec(xml)) !== null) {
+  type Candidate = { node: GraphNode; sources: Set<string> };
+  const candidates = new Map<string, Map<string, Candidate>>();
+  const canonical = new Map(heuristicNodes.map(node => [node.id, node]));
+  const addCandidate = (spelling: string, node: GraphNode, id: string) => {
+    const byId = candidates.get(spelling) ?? new Map<string, Candidate>();
+    const candidate = byId.get(node.id) ?? { node, sources: new Set<string>() };
+    candidate.sources.add(id);
+    byId.set(node.id, candidate);
+    candidates.set(spelling, byId);
+  };
+  const localOwners = new Map<string, Map<string, GraphNode>>();
+  for (const entry of observed) {
+    const key = nameIndexKey(entry.type, entry.name);
+    // An exact spelling in another observation cannot take over this alias.
+    const owner = canonical.get(entry.id) ?? entry;
+    const owners = localOwners.get(key) ?? new Map<string, GraphNode>();
+    localOwners.set(key, owners);
+    for (const id of entry.sourceObservationIds) {
+      addCandidate(entry.name, owner, id);
+      owners.set(id, owner);
+    }
+  }
+
+  // A model declaration can cite several observations whose aliases
+  // resolve differently. Never publish a local alias as a global spelling.
+  const declaredOwners = new Map(heuristicNodes.map(node => [nameIndexKey(node.type, node.name), node]));
+  const resolved: GraphNode[] = [];
+  for (const node of nodes) {
+    const key = nameIndexKey(node.type, node.name);
+    const groups = new Map<string, GraphNode>();
+    for (const id of node.sourceObservationIds) {
+      const owner = localOwners.get(key)?.get(id) ?? declaredOwners.get(key) ?? node;
+      if (owner === node) declaredOwners.set(key, node);
+      const group = groups.get(owner.id) ?? { ...node, id: owner.id, name: owner.name, sourceObservationIds: [] };
+      group.sourceObservationIds.push(id);
+      groups.set(owner.id, group);
+      addCandidate(node.name, owner, id);
+    }
+    resolved.push(...groups.values());
+  }
+
+  const relationshipEnd = /\s*<\/relationship\s*>/y;
+  for (const match of xml.matchAll(/<relationship\b([^<>]*?)(\/?>|(?=<|$))/g)) {
+    if (match[2] !== "/>") {
+      relationshipEnd.lastIndex = match.index + match[0].length;
+      if (!match[2] || !relationshipEnd.test(xml)) {
+        if (match[1].trim()) malformed = true;
+        continue;
+      }
+    }
     const attrs = parseAttrs(match[1]);
-    const type = attrs["type"] as GraphEdge["type"] | undefined;
-    const sourceName = attrs["source"];
-    const targetName = attrs["target"];
-    if (!type || !sourceName || !targetName) continue;
+    const type = attrs?.type as GraphEdge["type"] | undefined;
+    const sourceName = attrs?.source?.trim();
+    const targetName = attrs?.target?.trim();
+    const sourceObservationIds = attrs ? citedSources(attrs) : [];
+    if (!attrs || !type || !graphEdgeTypes.has(type) || !sourceName || !targetName || !sourceObservationIds.length) {
+      malformed = true;
+      continue;
+    }
     const parsedWeight = parseFloat(attrs["weight"] ?? "");
     const weight = Number.isFinite(parsedWeight) ? parsedWeight : 0.5;
 
-    const sourceNode = nodes.find((n) => n.name === sourceName);
-    const targetNode = nodes.find((n) => n.name === targetName);
-    if (!sourceNode || !targetNode) continue;
+    const endpoints = (name: string): Candidate[] => {
+      const declared = declarations.filter(node => node.name === name);
+      const cited = declared.filter(node => node.sourceObservationIds.some(id => sourceObservationIds.includes(id)));
+      const hints = uncitedTypes.get(name);
+      const types = cited.length
+        ? new Set([...cited.map(node => node.type), ...(hints ?? [])])
+        : hints ?? new Set(declared.map(node => node.type));
+      if (!cited.length && (types.size > 1 || (!declared.length && invalidCitations.has(name)))) return [];
+      return [...(candidates.get(name)?.values() ?? [])].filter(({ node }) => !types.size || types.has(node.type));
+    };
+    const targets = endpoints(targetName);
+    let pair: { source: GraphNode; target: GraphNode; shared: string[] } | undefined;
+    let ambiguous = false;
+    for (const from of endpoints(sourceName)) {
+      for (const to of targets) {
+        const shared = sourceObservationIds.filter(id => from.sources.has(id) && to.sources.has(id));
+        if (!shared.length) continue;
+        if (pair) {
+          // Multiple aliases can each refer back to themselves. No possible
+          // edge is lost in that case, so a model retry would be pointless.
+          if (pair.source.id === pair.target.id && from.node.id === to.node.id) continue;
+          ambiguous = true;
+          break;
+        }
+        pair = { source: from.node, target: to.node, shared };
+      }
+      if (ambiguous) break;
+    }
+    if (ambiguous) {
+      malformed = true;
+      continue;
+    }
+    if (!pair || pair.source.id === pair.target.id) continue;
+    const { source: sourceNode, target: targetNode, shared } = pair;
     edges.push({
       id: generateId("ge"),
       type,
       sourceNodeId: sourceNode.id,
       targetNodeId: targetNode.id,
       weight: Math.max(0, Math.min(1, weight)),
-      sourceObservationIds: observationIds,
+      sourceObservationIds: shared,
       createdAt: now,
     });
   }
 
-  return { nodes, edges };
+  // Only a literal claim on the exact old spelling can veto its repair.
+  // Several distinct literals can decode to the same destination.
+  for (const entry of [...observed, ...nodes]) {
+    const decoded = decodeXmlText(entry.name);
+    if (decoded === entry.name) continue;
+    const key = nameIndexKey(entry.type, decoded);
+    const candidate = legacyNames.get(key);
+    if (candidate && candidate.spelling === scrubRecord(entry.name)) legacyNames.delete(key);
+  }
+  return { nodes: resolved, edges, malformed, legacyNames, hasDeclaration: declarations.length > 0 };
 }
 
 const HEURISTIC_EDGE_WEIGHT = 0.4;
@@ -394,7 +581,9 @@ const MAX_HEURISTIC_EDGES_PER_OBS = 12;
 
 export function extractGraphHeuristics(
   observations: CompressedObservation[],
-): { nodes: GraphNode[]; edges: GraphEdge[] } {
+): { nodes: GraphNode[]; edges: GraphEdge[]; conceptAliases: GraphNode[] } {
+  const conceptAliases: GraphNode[] = [];
+  const repeated = repeatedIds(observations);
   const now = new Date().toISOString();
   const nodes: GraphNode[] = [];
   const nodeByKey = new Map<string, GraphNode>();
@@ -408,7 +597,7 @@ export function extractGraphHeuristics(
   ): GraphNode | null => {
     const trimmed = name.trim();
     if (!trimmed) return null;
-    const key = `${type}\u0000${trimmed.toLowerCase()}`;
+    const key = nameIndexKey(type, trimmed);
     let node = nodeByKey.get(key);
     if (!node) {
       node = {
@@ -428,6 +617,7 @@ export function extractGraphHeuristics(
   };
 
   for (const obs of observations) {
+    if (!obs.id || repeated.has(obs.id)) continue;
     let budget = MAX_HEURISTIC_EDGES_PER_OBS;
     const link = (a: GraphNode | null, b: GraphNode | null): void => {
       if (!a || !b || a.id === b.id) return;
@@ -457,9 +647,18 @@ export function extractGraphHeuristics(
     const fileNodes = (obs.files ?? []).map((f) =>
       nodeFor("file", f, obs.id),
     );
-    const conceptNodes = (obs.concepts ?? []).map((c) =>
-      nodeFor("concept", c, obs.id),
-    );
+    // Fold aliases only inside one observation. Never transfer evidence between spellings.
+    const aliases = new Map<string, GraphNode | null>();
+    const conceptNodes = (obs.concepts ?? []).map((concept) => {
+      const key = concept.trim().toLowerCase();
+      if (!aliases.has(key)) aliases.set(key, nodeFor("concept", concept, obs.id));
+      const node = aliases.get(key)!;
+      // The alias is evidence for this row only, never another persisted node.
+      if (node && node.name !== concept.trim()) {
+        conceptAliases.push({ ...node, name: concept.trim(), sourceObservationIds: [obs.id] });
+      }
+      return node;
+    });
 
     for (const concept of conceptNodes) {
       for (const file of fileNodes) link(concept, file);
@@ -472,20 +671,75 @@ export function extractGraphHeuristics(
     }
   }
 
-  return { nodes, edges };
+  return { nodes, edges, conceptAliases };
+}
+
+// Older model replies stored XML entities verbatim. Do not reinterpret literal
+// paths, Graphify symbols, or spellings that no longer have verifiable evidence.
+async function confirmsModelSpelling(kv: StateKV, prior: GraphNode, name: string) {
+  let confirmed = false;
+  const sources = prior.sourceObservationIds;
+  if (!Array.isArray(sources) || sources.length > MAX_GRAPH_SOURCE_OBSERVATIONS) return false;
+  for (const id of sources) {
+    const session = await lookupObservationSession(kv, id);
+    if (!session) return false;
+    const row = await kv.get<CompressedObservation>(KV.observations(session), id);
+    if (!row || row.id !== id || row.sessionId !== session) return false;
+    const clean = withCleanFields(row);
+    const text = [clean.title, clean.narrative, ...clean.concepts, ...clean.files];
+    if (text.some(value => value.includes(prior.name))) return false;
+    if (!text.some(value => value.includes(name))) continue;
+    const entry = (await kv.get<GraphCoverage>(KV.graphCoverage, session))?.observations?.[id];
+    if (!entry?.llm || entry.text !== textFingerprint(clean)) return false;
+    confirmed = true;
+  }
+  return confirmed;
+}
+
+async function reconcileModelSpellings(kv: StateKV, nodes: GraphNode[], resetAt?: string) {
+  const functions = new Set(nodes.filter(n => n.type === "function").map(n => n.name));
+  const renamed: GraphNode[] = [];
+  for (const name of functions) {
+    const encoded = escapeXml(name);
+    if (encoded === name || functions.has(encoded)) continue;
+    if (await kv.get(KV.graphNameIndex, nameIndexKey("function", name))) continue;
+    const id = await kv.get<string>(KV.graphNameIndex, nameIndexKey("function", encoded));
+    if (!id) continue;
+    const prior = await kv.get<GraphNode>(KV.graphNodes, id);
+    if (!prior || prior.id !== id || prior.type !== "function" || prior.name !== encoded || prior.stale ||
+        prior.literalName || prior.properties?.source || (resetAt && prior.createdAt < resetAt)) continue;
+    if (await confirmsModelSpelling(kv, prior, name)) renamed.push({ ...prior, name });
+  }
+  if (renamed.length) await persistGraphRecords(kv, renamed, []);
+  return renamed.length;
 }
 
 export async function persistGraphDelta(
   kv: StateKV,
   rawNodes: GraphNode[],
   rawEdges: GraphEdge[],
+  options: { fromModel?: boolean } = {},
+): Promise<{ newNodeCount: number; newEdgeCount: number }> {
+  return persistExtractedGraph(kv, rawNodes, rawEdges, undefined, [], options);
+}
+
+async function persistExtractedGraph(
+  kv: StateKV,
+  rawNodes: GraphNode[],
+  rawEdges: GraphEdge[],
+  legacyNames?: LegacySpellings,
+  observations: readonly CompressedObservation[] = [],
+  options: { fromModel?: boolean } = {},
 ): Promise<{ newNodeCount: number; newEdgeCount: number }> {
   kv = await pinGraphState(kv);
   const nodes = rawNodes.map((node) => scrubRecord(node));
   const edges = rawEdges.map((edge) => scrubRecord(edge));
   return withKeyedLock("graph:persist", async () => {
-    const snap = (await readSnapshotStrict(kv)) ?? emptySnapshot();
+    let snap = (await readSnapshotStrict(kv)) ?? emptySnapshot();
     const legacyResetAt = await isLegacyGraphState(kv) ? snap.resetAt : undefined;
+    if (options.fromModel && await reconcileModelSpellings(kv, nodes, legacyResetAt)) {
+      snap = (await readSnapshotStrict(kv)) ?? emptySnapshot();
+    }
     const capturedAt = new Date().toISOString();
     let newNodeCount = 0;
     let newEdgeCount = 0;
@@ -500,27 +754,64 @@ export async function persistGraphDelta(
     // same edge-index key instead of duplicating.
     const idRemap = new Map<string, string>();
 
+    // A caller can provide observations inline. Only a stored observation
+    // with the same graph input may authorize changing an existing identity.
+    const verified = new Map<string, boolean>();
+    async function sharesStoredSource(candidate: GraphNode, sources: Set<string>) {
+      for (const row of observations) {
+        if (!sources.has(row.id) || !candidate.sourceObservationIds?.includes(row.id) ||
+            typeof row.sessionId !== "string" || !row.sessionId) continue;
+        if (!verified.has(row.id)) {
+          const saved = await kv.get<CompressedObservation>(KV.observations(row.sessionId), row.id);
+          verified.set(row.id, !!saved && saved.id === row.id && saved.sessionId === row.sessionId &&
+            graphInputText(withCleanFields(saved)) === graphInputText(row));
+        }
+        if (verified.get(row.id)) return true;
+      }
+      return false;
+    }
+
     for (const node of nodes) {
       const indexKey = nameIndexKey(node.type, node.name);
-      const existingId = await kv.get<string>(KV.graphNameIndex, indexKey);
-
-      let existing: GraphNode | null = null;
-      if (existingId) {
-        existing = await kv.get<GraphNode>(KV.graphNodes, existingId);
-        if (
-          existing &&
-          legacyResetAt &&
-          typeof existing.createdAt === "string" &&
-          existing.createdAt < legacyResetAt
-        ) {
-          existing = null;
+      let existing = await resolveGraphName(kv, node.type, node.name, legacyResetAt);
+      const legacy = legacyNames?.get(indexKey);
+      const original = legacy?.spelling;
+      const legacyKey = original && nameIndexKey(node.type, original);
+      // Only repair a spelling seen in this XML response, with shared
+      // evidence and no literal spelling in the batch. Never decode a
+      // stored name a second time or conflate unrelated literal filenames.
+      let repair: string | undefined;
+      if (legacy && legacyKey && legacyKey !== indexKey) {
+        const candidate = await resolveGraphName(kv, node.type, legacy.spelling, legacyResetAt, node.name);
+        if (candidate && (!existing || existing.id === candidate.id) &&
+            (candidate.name === node.name || !candidate.literalName) &&
+            await sharesStoredSource(candidate, legacy.sources)) {
+          existing = candidate;
+          repair = legacyKey;
         }
       }
 
       if (existing) {
         idRemap.set(node.id, existing.id);
-        if (addsNothing(existing, node)) continue;
+        if (!repair && (!node.literalName || existing.literalName) && addsNothing(existing, node)) continue;
         const merged = mergeNode(existing, node, capturedAt);
+        if (node.literalName) merged.literalName = true;
+        if (repair) {
+          // The ingestion journal covers the row, both name memberships
+          // and the overview. Include earlier writes from this extraction
+          // before ingestion takes its own snapshot under graph:persist.
+          if (newNodeCount || snapMutated) {
+            snap.updatedAt = capturedAt;
+            await kv.set(KV.graphSnapshot, SNAPSHOT_KEY, snap);
+          }
+          await persistGraphRecords(kv, [{ ...merged, name: node.name }], []);
+          // Older workers could leave an extra key after writing the row.
+          if (existing.name === node.name && await kv.get(KV.graphNameIndex, repair) === existing.id) {
+            await kv.delete(KV.graphNameIndex, repair);
+          }
+          snap = (await readSnapshotStrict(kv)) ?? emptySnapshot();
+          continue;
+        }
         await kv.set(KV.graphNodes, existing.id, merged);
         // Update topNodes entry if present so a stale clone isn't
         // returned from the snapshot fast path.
@@ -770,6 +1061,7 @@ interface GraphBatchResult {
   newNodes: number;
   newEdges: number;
   outcome: GraphPassOutcome;
+  partialModel?: boolean;
   llmError?: string;
 }
 
@@ -778,9 +1070,10 @@ export interface GraphExtractResult {
   error?: string;
   nodesAdded: number;
   edgesAdded: number;
-  // False when the counts come from file and concept links alone.
+  // A failed batch can still contribute individually validated model records.
   llm: boolean;
   llmFailed?: string;
+  partialModelBatches?: number;
   batches: number;
   failedBatches: number;
   remaining: number;
@@ -795,6 +1088,7 @@ export interface GraphBuildResult {
   nodes?: number;
   edges?: number;
   failedBatches?: number;
+  partialModelBatches?: number;
   // Sessions that this build did not finish, including the busy ones.
   remainingSessions?: number;
   // Sessions skipped because their own extraction was already running.
@@ -816,34 +1110,44 @@ export function registerGraphFunction(
   const llmPassEnabled = () =>
     isGraphExtractionEnabled() && !provider.name.includes("noop");
 
-  async function llmPass(prompt: string, obsIds: string[], hardDeadline?: number) {
+  async function llmPass(
+    prompt: string,
+    obsIds: string[],
+    heuristicNodes: readonly GraphNode[],
+    aliases: readonly GraphNode[],
+    hardDeadline?: number,
+  ) {
     const call = () => provider.compress(GRAPH_EXTRACTION_SYSTEM, prompt);
     const response = blankComments(hardDeadline === undefined
       ? await call()
       : await withinDeadline(withLlmDeadline(hardDeadline, call), hardDeadline));
     // An empty block is an answer. A refusal, or a block cut off before its first
-    // whole entity, is not, and must not mark the batch as done.
-    const parsed = parseGraphXml(response, obsIds);
+    // whole entity, is not. A valid declaration can reuse an observed alias.
+    const parsed = parseGraphXml(response, obsIds, heuristicNodes, aliases);
     const blocks = answerBlocks(response, "entities", "relationships");
     const last = blocks.filter(({ name }) => name === "entities").at(-1);
     const answered = last
-      ? last.complete || parseGraphXml(last.content, obsIds).nodes.length > 0
-      : blocks.length === 0 && parsed.nodes.length > 0;
+      ? last.complete || parseGraphXml(last.content, obsIds).hasDeclaration
+      : blocks.length === 0 && parsed.hasDeclaration;
     if (!answered) throw new Error("The response has no <entities> block");
     return parsed;
   }
 
   async function extractBatch(
     kv: StateKV,
-    observations: CompressedObservation[],
+    batch: CompressedObservation[],
     prompt: string | undefined,
+    repeated: Set<string>,
     hardDeadline?: number,
   ): Promise<GraphBatchResult> {
-    const obsIds = observations.map((o) => o.id);
+    const obsIds = batch.map((o) => o.id);
+    const observations = repeated.size ? batch.filter((row) => !repeated.has(row.id)) : batch;
     let nodes: GraphNode[] = [];
     let edges: GraphEdge[] = [];
+    let conceptAliases: GraphNode[] = [];
+    let legacyNames: LegacySpellings | undefined;
     try {
-      ({ nodes, edges } = extractGraphHeuristics(observations));
+      ({ nodes, edges, conceptAliases } = extractGraphHeuristics(observations));
     } catch (err) {
       logger.warn("heuristic graph extraction failed", {
         error: err instanceof Error ? err.message : String(err),
@@ -852,12 +1156,21 @@ export function registerGraphFunction(
 
     let outcome: GraphPassOutcome = "heuristic";
     let llmError: string | undefined;
+    let partialModel = false;
+    if (prompt !== undefined && !observations.length) {
+      return { nodes: 0, edges: 0, newNodes: 0, newEdges: 0, outcome: "failed", llmError: "No unambiguous observation IDs" };
+    }
     if (prompt !== undefined) {
       try {
-        const parsed = await llmPass(prompt, obsIds, hardDeadline);
+        // Keep the numbered positions, even for IDs repeated across batch boundaries.
+        const refs = obsIds.map(id => repeated.has(id) ? "" : id);
+        const parsed = await llmPass(prompt, refs, nodes, conceptAliases, hardDeadline);
+        legacyNames = parsed.legacyNames;
         nodes = nodes.concat(parsed.nodes);
         edges = edges.concat(parsed.edges);
-        outcome = "llm";
+        outcome = parsed.malformed ? "failed" : "llm";
+        partialModel = parsed.malformed && (parsed.nodes.length > 0 || parsed.edges.length > 0);
+        if (parsed.malformed) llmError = "Invalid graph record or source reference";
       } catch (err) {
         llmError = (err instanceof Error ? err.message : String(err)) || "LLM graph extraction failed";
         // An open breaker refused the call before the provider saw this batch.
@@ -868,12 +1181,15 @@ export function registerGraphFunction(
 
     const counts = { nodes: nodes.length, edges: edges.length };
     if (counts.nodes === 0 && counts.edges === 0) return { ...counts, newNodes: 0, newEdges: 0, outcome, llmError };
-    const { newNodeCount, newEdgeCount } = await persistGraphDelta(kv, nodes, edges);
+    // These names are already decoded or came directly from observations.
+    // Remember the distinction only where another decode could change one.
+    for (const node of nodes) if (decodeXmlText(node.name) !== node.name) node.literalName = true;
+    const { newNodeCount, newEdgeCount } = await persistExtractedGraph(kv, nodes, edges, legacyNames, observations, { fromModel: prompt !== undefined });
     await recordAudit(kv, "observe", "mem::graph-extract", obsIds, {
       nodesExtracted: counts.nodes,
       edgesExtracted: counts.edges,
     });
-    return { ...counts, newNodes: newNodeCount, newEdges: newEdgeCount, outcome, llmError };
+    return { ...counts, newNodes: newNodeCount, newEdges: newEdgeCount, outcome, llmError, partialModel };
   }
 
   // Each batch is stored before the next one starts, so a run that stops early
@@ -885,8 +1201,9 @@ export function registerGraphFunction(
     onStored?: (batch: CompressedObservation[], outcome: GraphPassOutcome) => Promise<void>,
   ): Promise<GraphExtractResult> {
     const llmEnabled = llmPassEnabled();
+    const repeated = repeatedIds(observations);
     const batches = llmEnabled
-      ? batchForGraphPrompt(observations, options.batchSize)
+      ? batchForGraphPrompt(observations, options.batchSize, repeated)
       : batchWithoutPrompt(observations, options.batchSize);
     const { deadline, mayStopFirst = false } = options;
     // A first batch that has to run gets the full grace even when reading the
@@ -896,16 +1213,18 @@ export function registerGraphFunction(
     let done = 0;
     let handled = 0;
     let failedBatches = 0;
+    let partialModelBatches = 0;
     let llmFailed: string | undefined;
     let error: string | undefined;
     let refused = false;
     for (const batch of batches) {
       if ((done > 0 || mayStopFirst) && deadline !== undefined && Date.now() >= deadline) break;
       try {
-        const result = await extractBatch(kv, batch.observations, batch.prompt, hardDeadline);
+        const result = await extractBatch(kv, batch.observations, batch.prompt, repeated, hardDeadline);
         for (const key of ["nodes", "edges", "newNodes", "newEdges"] as const) total[key] += result[key];
         if (result.llmError) {
           failedBatches++;
+          if (result.partialModel) partialModelBatches++;
           llmFailed ??= result.llmError;
         }
         refused ||= result.outcome === "unavailable";
@@ -926,6 +1245,7 @@ export function registerGraphFunction(
       ...(llmFailed ? { llmFailed } : {}),
       batches: done,
       failedBatches,
+      ...(partialModelBatches ? { partialModelBatches } : {}),
       // While the breaker refuses calls, asking again for tried observations would only
       // hold up the sessions that follow.
       remaining: Math.max(0, (refused ? options.fresh ?? observations.length : observations.length) - handled),
@@ -985,6 +1305,7 @@ export function registerGraphFunction(
         const first = after === undefined ? 0 : sessions.filter((id) => id <= after).length;
         let next = first;
         const total = { batches: 0, nodes: 0, edges: 0, failedBatches: 0, busySessions: 0 };
+        let partialModelBatches = 0;
         let llmFailed: string | undefined;
         let error: string | undefined;
         for (; next < sessions.length; next++) {
@@ -1001,6 +1322,7 @@ export function registerGraphFunction(
           total.nodes += result.nodesAdded;
           total.edges += result.edgesAdded;
           total.failedBatches += result.failedBatches;
+          partialModelBatches += result.partialModelBatches ?? 0;
           llmFailed ??= result.llmFailed;
           // Anything but a provider failure means that the store is in trouble.
           if (!result.success && result.error !== result.llmFailed) error = result.error;
@@ -1010,6 +1332,7 @@ export function registerGraphFunction(
         const summary = {
           sessions: sessions.length,
           ...total,
+          ...(partialModelBatches ? { partialModelBatches } : {}),
           remainingSessions: sessions.length - next + total.busySessions,
           truncated,
           ...(truncated && next > 0 ? { cursor: sessions[next - 1] } : {}),

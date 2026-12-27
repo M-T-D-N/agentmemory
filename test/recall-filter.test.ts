@@ -375,7 +375,8 @@ it.each(["a","z","exact","active"])("finds an in-project partial match despite r
   expect((await q.searchByEntities(["dense"],1,5)).map(hit=>hit.obsId)).toEqual(["obs_ok"]);
 });
 
-it.each(["exact","partial","late exact","wide exact","later term","wide partial","ranked partial","ranked held","reversed held"])("preserves %s hits across a full candidate group",async match=>{
+it.each(["exact","partial","late exact","wide exact","later term","wide partial","ranked partial","ranked held","reversed held",
+  "short term","dense short term","shared character","same initial","last slot","inner citation","selected citations","underfilled citations","last partial"])("preserves %s hits across a full candidate group",async match=>{
   const {kv,calls} = createGraphIndexState();
   await initializeGraphIndex(kv,{status:"ready"});
   await kv.set(KV.lifecycle,"active",true);
@@ -392,7 +393,32 @@ it.each(["exact","partial","late exact","wide exact","later term","wide partial"
     }
     return ids;
   };
-  if(match==="ranked held" || match==="reversed held"){
+  if(match==="shared character" || match==="same initial"){
+    await add("short",match==="shared character"?"ad":"de",["obs_ok"]);
+    for(let i=0;i<128;i++) await add("noise"+i,"dull"+i,["obs_shared"]);
+  } else if(match==="last slot"){
+    await add("tail","dense-z",["obs_shared","obs_ok"]);
+    for(let i=0;i<40;i++) await add("no"+i,"dense-a"+i,await held("h"+i,2));
+    for(let i=0;i<24;i++) await add("exact"+i,"dense",["obs_shared"]);
+  } else if(match.endsWith("short term")){
+    await add("short","yz",["obs_ok"]);
+    if(match==="dense short term") for(let i=0;i<17;i++) await add("later"+i,"yzy-"+i,["obs_shared"]);
+    for(let i=0;i<128;i++) await add("noise"+i,"dull"+i,["obs_shared"]);
+  } else if(match==="inner citation"){
+    const ids=await held("hidden",31);
+    ids.splice(16,0,"obs_ok");
+    await add("exact","dense",ids);
+    for(let i=0;i<128;i++) await add("noise"+i,"edens-"+i,["obs_shared"]);
+  } else if(match.endsWith(" citations")){
+    for(let i=0;i<75;i++) await add("noise"+i,"dense-z"+i,await held("no"+i,1));
+    const count=match==="selected citations"?25:24;
+    for(let i=0;i<count;i++) await add("high"+i,"dense-a"+i,i?["obs_shared"]:["obs_shared","obs_ok"]);
+  } else if(match==="last partial"){
+    await add("good","dense-hit",["obs_ok"]);
+    for(let i=0;i<100;i++) await add("noise"+i,"edens-"+i,["obs_shared"]);
+    for(let i=0;i<16;i++) await add("held"+i,"dense-z"+i,await held("blocked"+i,1));
+    for(let i=0;i<11;i++) await add("exact"+i,"dense",await held(String(i),32));
+  } else if(match==="ranked held" || match==="reversed held"){
     if(match==="ranked held") await add("good","dense-a",["obs_ok"]);
     for(let i=0;i<52;i++) await add("p"+i,"dense-z"+i,await held(String(i),1));
     if(match==="reversed held") await add("good","dense-a",["obs_ok"]);
@@ -425,7 +451,7 @@ it.each(["exact","partial","late exact","wide exact","later term","wide partial"
   const query = new GraphRetrieval(kv,()=>"observation",()=>"s")
     .createQuery(async (_row,sid,read) => (await read<{project:string}>(KV.sessions,sid))?.project==="p");
   const before = calls.length;
-  const names = match==="later term" ? ["dense","xyz"] : ["dense"];
+  const names = match==="shared character" ? ["dense","xad"] : match.endsWith("term") ? ["dense","xyz"] : ["dense"];
   expect((await query.searchByEntities(names,1,5)).map(hit=>hit.obsId)).toContain("obs_ok");
   expect(calls.length-before).toBeLessThanOrEqual(514);
 });

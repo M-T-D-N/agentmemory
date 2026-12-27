@@ -54,8 +54,17 @@ export class GraphRetrieval {
       if (!matchesRecall(row, options)) return false;
       // Reject out-of-scope citations before spending the lifecycle reads.
       // Both gates run again on freshly loaded results in finish().
-      if (authorize && !await authorize(row, sid, read)) return false;
-      const visible = await recallVisibility({ get: read });
+      // Project and lifecycle checks can read the same owner and active flag.
+      // Share only within this decision, never between rows or with finish().
+      const reads = new Map<string, Promise<unknown>>();
+      const once = <T>(scope: string, key: string): Promise<T | null> => {
+        if (scope !== KV.sessions && scope !== KV.lifecycle) return read<T>(scope, key);
+        const address = JSON.stringify([scope, key]);
+        if (!reads.has(address)) reads.set(address, read<T>(scope, key));
+        return reads.get(address)! as Promise<T | null>;
+      };
+      if (authorize && !await authorize(row, sid, once)) return false;
+      const visible = await recallVisibility({ get: once });
       return !visible || visible(row, sid);
     };
     return new GraphQuery(this.kv, this.resolveLayer, this.sessionOf, allowed);
@@ -238,47 +247,89 @@ export class GraphQuery {
         compareText(normalizeGraphIndexText(a.name), normalizeGraphIndexText(b.name)) || compareText(a.id, b.id);
       const exactQueue = [...candidates.values()].sort(rank);
       const partialQueue: GraphNode[] = [];
-      const backed = new Set<string>();
-      let backedExact = 0;
+      const order = (a: GraphNode, b: GraphNode) => Number(exact.has(b.id)) - Number(exact.has(a.id)) || rank(a, b);
+      const nodes: GraphNode[] = [];
+      const selected: GraphNode[] = [];
+      const competitive = (node: GraphNode) => nodes.length < MAX_START_NODES || order(node, nodes[nodes.length - 1]) < 0;
       const offsets = new Map<string, number>();
       // Probe a single citation per turn. Check both the oldest and newest
       // citations early without changing their display order in append().
       const probe = async (queue: GraphNode[]) => {
         const node = queue.shift();
         if (!node) return;
+        if (queue === selected ? !nodes.includes(node) : !competitive(node)) { this.truncated(); return; }
         if ("indexIncomplete" in node && node.indexIncomplete) this.truncated();
         const ids = node.sourceObservationIds ?? [];
         const offset = offsets.get(node.id) ?? 0;
         if (offset >= ids.length) return;
         const index = offset % 2 ? ids.length - 1 - (offset >> 1) : offset >> 1;
-        if (await this.source(reader, ids[index])) {
-          backed.add(node.id);
-          if (exact.has(node.id)) backedExact++;
-        } else if (offset + 1 < ids.length) {
+        const backed = await this.source(reader, ids[index]);
+        if (backed && queue !== selected) {
+          nodes.push(node);
+          nodes.sort(order);
+          if (nodes.length > MAX_START_NODES) { nodes.pop(); this.truncated(); }
+        }
+        if (offset + 1 < ids.length) {
           offsets.set(node.id, offset + 1);
-          queue.push(node);
+          (backed ? selected : queue).push(node);
         }
       };
-      // Page primary postings round-robin across terms. Secondary characters
-      // are bounded fallbacks for names shorter than the search term.
+      // Every name containing a term is on its first character's posting.
+      // Shorter aliases that omit the first character can be found directly
+      // by name, even when every character has a long posting.
       type Scan = { character: string; remaining: number; cursor?: string };
-      const primary: Scan[] = [], secondary: Scan[] = [];
-      const first = new Set<string>(), later = new Set<string>();
-      for (const name of names) {
-        const chars = [...new Set([...name].filter(value => value.trim()))];
-        if (chars.length > 16) this.truncated();
-        if (chars.length) first.add(chars[0]);
-        for (const c of chars.slice(1, 16)) later.add(c);
-      }
-      for (const character of first) primary.push({ character, remaining: MAX_CANDIDATES });
-      for (const character of later) if (!first.has(character)) secondary.push({ character, remaining: 16 });
+      const first = new Set(names.map(name => [...name][0]));
+      const primary: Scan[] = [...first].map(character => ({ character, remaining: MAX_CANDIDATES }));
+      const secondary: Scan[] = [];
       const examined = new Set<string>();
+      // A shorter alias is itself an indexed name. Look up substrings across
+      // terms before noisy character postings can consume the candidate cap.
+      const terms = names.map(name => [...name]);
+      const tried = new Set(names);
+      let fallback = terms.some(chars => chars.length > 16);
+      shorter: for (let omitted = 1; omitted < 16; omitted++) {
+        for (let start = 0; start <= omitted; start++) {
+          for (const chars of terms) {
+            if (omitted >= chars.length) continue;
+            const part = chars.slice(start, chars.length - omitted + start);
+            const key = part.join("");
+            if (tried.has(key) || !key.trim()) continue;
+            const limit = Math.min(DISCOVERY_PAGE_SIZE, MAX_CANDIDATES - examined.size, Math.floor((discoveryReads() - 1) / 2));
+            if (tried.size - names.length >= MAX_START_NODES || limit <= 0) { fallback = true; break shorter; }
+            tried.add(key);
+            const page = await reader.posting("name", key, { limit });
+            if (page.cursor) fallback = true;
+            for (const id of page.ids) {
+              if (candidates.has(id) || examined.has(id)) continue;
+              examined.add(id);
+              const node = await reader.getNode(id);
+              if (node && !node.stale && nodeNames(node).includes(key)) {
+                candidates.set(id, node);
+                partialQueue.push(node);
+              }
+            }
+          }
+        }
+      }
+      if (fallback) {
+        this.truncated();
+        const later = new Set(terms.flatMap(chars => chars.slice(1, 16)));
+        for (const character of later) if (!first.has(character) && character.trim()) primary.push({ character, remaining: 16 });
+      }
+      partialQueue.sort(rank);
+      let exactTurn = true;
       while (discoveryReads() > 0 && !reader.exhausted) {
-        if (backedExact >= MAX_START_NODES) { this.truncated(); break; }
+        if (nodes.length === MAX_START_NODES && exact.has(nodes[nodes.length - 1].id) && !exactQueue.some(competitive)) {
+          this.truncated(); break;
+        }
         // Keep discovering partials until ranking. Posting order need not
         // match the rank of the best MAX_START_NODES visible candidates.
-        if (exactQueue.length) await probe(exactQueue);
-        if (partialQueue.length && discoveryReads() > 0) await probe(partialQueue);
+        if (exactQueue.length && partialQueue.length) {
+          await probe(exactTurn ? exactQueue : partialQueue);
+          exactTurn = !exactTurn;
+        } else await probe(exactQueue.length ? exactQueue : partialQueue);
+        // Leave selected nodes a fair turn to contribute additional citations.
+        if (selected.length && discoveryReads() > 0) await probe(selected);
         if (discoveryReads() <= 0) break;
         const scans = primary.length ? primary : secondary;
         if (!scans.length || examined.size >= MAX_CANDIDATES) {
@@ -287,12 +338,16 @@ export class GraphQuery {
           continue;
         }
         const scan = scans.shift()!;
-        const limit = Math.min(scan.remaining, DISCOVERY_PAGE_SIZE, MAX_CANDIDATES - examined.size, Math.floor((discoveryReads() - 1) / 2));
+        const sampling = !first.has(scan.character) && !scan.cursor;
+        const limit = Math.min(scan.remaining, sampling ? 1 : DISCOVERY_PAGE_SIZE, MAX_CANDIDATES - examined.size, Math.floor((discoveryReads() - 1) / 2));
         if (limit <= 0) { this.truncated(); break; }
         const page = await reader.posting("character", scan.character, { limit, cursor: scan.cursor });
         const pending = partialQueue.length;
         scan.remaining -= page.ids.length;
-        if (page.cursor && page.ids.length && scan.remaining > 0) scans.push({ ...scan, cursor: page.cursor });
+        if (page.cursor && page.ids.length && scan.remaining > 0) {
+          const queue = first.has(scan.character) || page.total <= 16 ? primary : secondary;
+          queue.push({ ...scan, cursor: page.cursor });
+        }
         else if (page.cursor) this.truncated();
         for (const id of page.ids) {
           if (candidates.has(id) || examined.has(id)) continue;
@@ -310,10 +365,7 @@ export class GraphQuery {
           partialQueue.sort((a, b) => (offsets.get(a.id) ?? 0) - (offsets.get(b.id) ?? 0) || rank(a, b));
         }
       }
-      if (backed.size > MAX_START_NODES || exactQueue.length || partialQueue.length || primary.length || secondary.length) this.truncated();
-      const rankedNodes = [...candidates.values()].sort((a, b) =>
-        Number(exact.has(b.id)) - Number(exact.has(a.id)) || rank(a, b));
-      const nodes = rankedNodes.filter(node => backed.has(node.id)).slice(0, MAX_START_NODES);
+      if (exactQueue.length || partialQueue.length || primary.length || secondary.length) this.truncated();
       const results = new Map<string, GraphRetrievalResult>();
       const excluded = new Set<string>();
       for (const node of nodes) await this.append(reader, node, results, excluded, 1, 0, targetLayer);

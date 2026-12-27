@@ -1434,19 +1434,32 @@ it.each(["single","bulk"])("guards %s governance memory deletion against backup 
   expect(await allowsArchive(kv as never,{memories:[memory as never]})).toBe(false);
 });
 
+it("keeps the masked first prompt when renamed after the last hold",async()=>{
+  const {kv,move}=archiveFixture();
+  await kv.set(KV.sessions,"s",{...session,observationCount:1,firstPrompt:"original",firstPromptAt:"start"});
+  await kv.set(scope,"a",{id:"a",sessionId:"s",title:"a"});
+  const hidden=await move("observation","a");
+  await kv.set(KV.sessions,"s",{...await kv.get<typeof session>(KV.sessions,"s"),title:"new",agentTitleAt:"later"});
+  expect(await move("observation","a",hidden.fingerprint)).toMatchObject({success:true});
+  expect(await kv.get(KV.sessions,"s")).toMatchObject({title:"new",agentTitleAt:"later",firstPrompt:"original",firstPromptAt:"start"});
+});
+
 it.each(["a","b"])("keeps newer metadata across overlapping holds (%s first)",async first=>{
   const {kv,move}=archiveFixture();
-  await kv.set(KV.sessions,"s",{...session,observationCount:2,title:"old"});
+  await kv.set(KV.sessions,"s",{...session,observationCount:2,title:"old",titleAt:"before",
+    firstPrompt:"original request", firstPromptAt:"start"});
   for (const id of ["a","b"]) await kv.set(scope,id,{id,sessionId:"s",title:id});
   const a=await move("observation","a");
-  await kv.set(KV.sessions,"s",{...await kv.get<typeof session>(KV.sessions,"s"),title:"new"});
+  await kv.set(KV.sessions,"s",{...await kv.get<typeof session>(KV.sessions,"s"),title:"new",agentTitleAt:"later"});
   await kv.set(KV.summaries,"s",{sessionId:"s",text:"new"});
   const b=await move("observation","b");
   for (const id of first === "a" ? ["a","b"] : ["b","a"]) {
     expect(await move("observation",id,(id === "a" ? a : b).fingerprint)).toMatchObject({success:true});
     if (id === first) expect(await kv.get(KV.summaries,"s")).toBeNull();
   }
-  expect(await kv.get(KV.sessions,"s")).toMatchObject({title:"new"});
+  expect(await kv.get(KV.sessions,"s")).toMatchObject({title:"new",agentTitleAt:"later",
+    firstPrompt:"original request",firstPromptAt:"start"});
+  expect((await kv.get<{titleAt?:string}>(KV.sessions,"s"))?.titleAt).toBeUndefined();
   expect(await kv.get(KV.summaries,"s")).toMatchObject({text:"new"});
 });
 

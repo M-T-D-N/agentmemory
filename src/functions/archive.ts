@@ -256,6 +256,21 @@ type Deferred = { row: Row; vault: string; parent: string };
 type Manifest = ArchiveManifest & { deferred?: Deferred[]; at: string; restoringGeneration?: string | null };
 const maskedFields = ["fallbackTitle", "firstPrompt", "firstPromptAt", "title", "titleAt", "agentTitleAt", "summary"] as const;
 const metadata = (header: Session) => Object.fromEntries(maskedFields.map(key => [key, header[key]]));
+// Renames replace a title and its timestamps, not the masked first prompt.
+// Keep each value paired with its own timestamps and the original forget fence.
+function mergeMaskedHeader(saved: Session, visible: Session): Session {
+  return {
+    ...saved,
+    ...(visible.title !== undefined && {
+      title: visible.title, titleAt: visible.titleAt, agentTitleAt: visible.agentTitleAt,
+    }),
+    ...(visible.firstPrompt !== undefined && {
+      firstPrompt: visible.firstPrompt, firstPromptAt: visible.firstPromptAt,
+    }),
+    fallbackTitle: visible.fallbackTitle ?? saved.fallbackTitle,
+    summary: visible.summary ?? saved.summary,
+  };
+}
 async function transition(root: StateKV, d: Input, sid: string) {
   const kv = await pinGraphState(root);
   const restoring = d.action === "restore";
@@ -478,7 +493,7 @@ async function transition(root: StateKV, d: Input, sid: string) {
     const header = items.find(item => item.row.scope === KV.sessions)!.value as Session;
     const original = {
       ...shared,
-      header: shared && digest(metadata(header)) === digest({}) ? shared.header : header,
+      header: shared ? mergeMaskedHeader(shared.header, header) : header,
       summary: items.find(item => item.row.scope === KV.summaries)?.value ?? shared?.summary ?? null,
       holders: shared?.holders ?? [],
     };
@@ -509,11 +524,15 @@ async function transition(root: StateKV, d: Input, sid: string) {
         for (const field of maskedFields) delete next[field];
       } else if (shared) {
         const summary = await kv.get(KV.summaries, sid);
-        if (last && !shared.metadataInvalidated && current.forgottenAt === shared.header.forgottenAt &&
-            digest(metadata(current)) === digest({}) &&
-            (!summary || digest(summary) === digest(shared.summary))) {
-          if (!summary && shared.summary) await kv.set(KV.summaries, sid, shared.summary);
-          next = { ...current, ...metadata(shared.header) };
+        if (last && !shared.metadataInvalidated && current.forgottenAt === shared.header.forgottenAt) {
+          if (digest(metadata(current)) === digest({}) && (!summary || digest(summary) === digest(shared.summary))) {
+            if (!summary && shared.summary) await kv.set(KV.summaries, sid, shared.summary);
+            next = { ...current, ...metadata(shared.header) };
+          } else if (current.agentTitleAt && current.firstPrompt === undefined && shared.header.firstPrompt !== undefined) {
+            // A rename after the last hold also leaves the first prompt masked.
+            const { firstPrompt, firstPromptAt } = shared.header;
+            next = { ...current, firstPrompt, firstPromptAt };
+          }
         }
       } else if (unchanged) next = value as Session;
       await kv.set(KV.sessions, sid, { ...next, observationCount: count });

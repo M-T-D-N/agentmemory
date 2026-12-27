@@ -32,7 +32,6 @@ vi.mock("node:util", async () => {
 });
 
 vi.mock("node:fs", () => ({
-  readFileSync: vi.fn().mockReturnValue(""),
   existsSync: vi.fn().mockReturnValue(true),
   mkdirSync: vi.fn(),
   writeFileSync: vi.fn(),
@@ -300,7 +299,7 @@ describe("Snapshot Functions", () => {
     expect(Array.isArray(result.snapshots)).toBe(true);
   });
 
-  it("can replace unrelated data and undo it without stranding an observation archive", async () => {
+  it.each([false,true])("can replace unrelated data and undo it without stranding an observation archive (visible rename %s)", async visible => {
     const { registerRememberFunction } = await import("../src/functions/remember.js");
     registerRememberFunction(sdk as never,kv as never);
     const move = (fingerprint?:string) => sdk.trigger("mem::archive", {
@@ -308,16 +307,22 @@ describe("Snapshot Functions", () => {
       action:fingerprint ? "restore" : "archive", requestId:fingerprint ? "show" : "hide", fingerprint,
     }) as Promise<{success:boolean;fingerprint:string}>;
     const bucket = KV.observations("ses_1");
+    if (visible) await kv.set(bucket,"rename",{id:"rename",sessionId:"ses_1",title:"session_updated",
+      timestamp:"2026-01-01",facts:[],files:[],concepts:[],narrative:"rename",
+      source:{hookType:"session_updated",originalBytes:48,truncated:false,payload:{title:"Revise the billing report"}}});
     await kv.set(bucket,"held",{id:"held",sessionId:"ses_1",title:"hidden"});
     const hidden = await move();
     expect(hidden.success).toBe(true);
     const state = () => vi.mocked(writeFileSync).mock.calls.filter(([path])=>String(path).endsWith("state.json")).at(-1)![1] as string;
     expect(await sdk.trigger("mem::snapshot-create",{})).toMatchObject({success:true});
     const target = JSON.parse(state());
-    target.sessions = [];
-    target.observations = {};
+    if (!visible) {
+      target.sessions = [];
+      target.observations = {};
+      target.counts.sessions = 0;
+    }
     target.memories = [];
-    target.counts.sessions = target.counts.memories = 0;
+    target.counts.memories = 0;
     const replace = async (data:string) => {
       snapshotContent.mockReturnValueOnce(data).mockImplementationOnce(state);
       const result = await sdk.trigger("mem::snapshot-restore",{commitHash:"abc1234",mode:"replace",force:true});
@@ -327,6 +332,7 @@ describe("Snapshot Functions", () => {
     expect(await kv.get(KV.memories,"mem_1")).toBeNull();
     expect(await kv.get(bucket,"held")).toBeNull();
     await replace(state());
+    expect(await kv.get(KV.sessions,"ses_1")).not.toHaveProperty("title");
     expect(await kv.get(KV.memories,"mem_1")).toMatchObject({id:"mem_1"});
     expect(await kv.get(bucket,"held")).toBeNull();
     expect(await move(hidden.fingerprint)).toMatchObject({success:true});

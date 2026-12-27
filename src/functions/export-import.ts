@@ -667,12 +667,12 @@ export function createImporter(
           stats.sourceOmitted += planned.sourceOmitted;
         }
 
+        const held = new Set<string>();
         if (strategy === "replace") {
           const existing = replaceSessions;
           // The archive owns its masked session header even when the
           // replacement has no rows for that session. Keep its identity
           // available for restore, including if replacement is interrupted.
-          const held = new Set<string>();
           if (await kv.get(KV.lifecycle,"active")) {
             await runChunked(existing, async s => {
               if (await kv.get(KV.archiveRows,sessionVault(s.project,s.id))) held.add(s.id);
@@ -811,7 +811,9 @@ export function createImporter(
             }
           }
           await kv.set(KV.sessions, session.id, session);
-          writtenSessions.push(session.id);
+          // Naming a masked header from a visible row would change the
+          // archive's reserved identity and invalidate the undo snapshot.
+          if (!held.has(session.id)) writtenSessions.push(session.id);
           stats.sessions++;
           await addSessionToProjectIndex(kv, session.project, {
             id: session.id,

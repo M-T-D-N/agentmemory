@@ -206,7 +206,9 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
               generation = await getGraphGeneration(kv);
               receipt = await kv.get<RecoveryReceipt>(KV.graphControl, key);
               if (receipt?.owner && receipt.owner !== session.graphInstanceId) receipt = null;
-              if (receipt && receipt.generation !== generation) receipt = { ...receipt, admitted: false };
+              if (receipt && receipt.generation !== generation) {
+                receipt = cooperative ? { ...receipt, admitted: false } : null;
+              }
               if ((!cooperative && receipt && !receipt.admitted) ||
                   ((dryRun || !cooperative) && await graphGrantPending(kv, session))) {
                 protectedSessions.add(session.id);
@@ -244,9 +246,12 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
             const observationsRevision = JSON.stringify(observations);
             const fingerprint = () => createHash("sha256").update(JSON.stringify([instance, revision]))
               .update(observationsRevision).digest("hex");
-            const changed = !!receipt && receipt.revision !== fingerprint();
+            // A graph-only receipt never certifies the summary. An empty
+            // session needs neither graph input nor a replacement summary.
+            const emptyRecovery = observations.length === 0 && !!receipt?.graphOnly;
+            const changed = !emptyRecovery && !!receipt && receipt.revision !== fingerprint();
             if (receipt && changed) {
-              if (summarized && receipt.admitted) continue;
+              if (summarized && receipt.admitted && !receipt.graphOnly) continue;
               // A changed input invalidates the old deletion authority. Retry
               // unfinished admission against the new revision under protection.
               if (!receipt.admitted) protectedSessions.add(session.id);
@@ -263,13 +268,13 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
               if (hasCompressedObservations && !((summarized || receipt?.graphOnly) && receipt?.admitted)) {
                 protectedSessions.add(session.id);
               }
-              if (changed || (receipt?.graphOnly && !summarized)) continue;
+              if (changed || (receipt?.graphOnly && !emptyRecovery)) continue;
               if (hasCompressedObservations || observations.length === 0) stats.staleSessions++;
               continue;
             }
             if (hasCompressedObservations) {
               if (cooperative) protectedSessions.add(session.id);
-              if (summarized && receipt?.admitted) {
+              if (summarized && receipt?.admitted && !receipt.graphOnly) {
                 recovered = true;
               } else {
                 if (cooperative) {
@@ -317,7 +322,7 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
                   if (cooperative && (recovered || graphOnly) && generation !== await getGraphGeneration(kv)) return false;
                   const pending = await graphGrantPending(graph, current);
                   if (pending || graphOnly || changed) {
-                    if (cooperative && (recovered || graphOnly) && (!summarized || !receipt?.admitted)) {
+                    if (cooperative && (recovered || graphOnly) && (!summarized || !receipt?.admitted || !!receipt.graphOnly !== graphOnly)) {
                       await kv.set(KV.graphControl, key, { revision: fingerprint(), admitted: true, generation,
                         owner: instance, ...(graphOnly && { graphOnly }) });
                     }

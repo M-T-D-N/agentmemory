@@ -686,6 +686,44 @@ it("releases graph-only recovery inputs to normal caps when the queue drains", a
   expect(await f.live()).not.toBeNull();
 });
 
+it("never accepts an old summary as proof for a graph-only readmission", async () => {
+  const f = await recoveryFixture();
+  const admit = f.handlers.get("mem::graph-extract")!;
+  f.handlers.set("mem::graph-extract", async () => { throw Error("admission failed"); });
+  await f.evict();
+  await f.add(f.id, "new");
+  f.handlers.set("mem::graph-extract", admit);
+  f.handlers.set("mem::summarize",async () => ({success:false,error:"no_provider"}));
+  await f.evict();
+  for (let i = 0; i < 5; i++) await f.resume();
+  expect(await f.handlers.get("mem::evict")!({dryRun:true})).toMatchObject({staleSessions:0});
+  expect(await f.evict()).toMatchObject({staleSessions:0});
+  expect(await f.live()).not.toBeNull();
+  f.handlers.set("mem::summarize",f.summarize);
+  expect(await f.evict()).toMatchObject({staleSessions:1});
+});
+
+it("retires protection from discarded generations when yield is disabled", async () => {
+  const f = await recoveryFixture();
+  await f.evict();
+  await f.handlers.get("mem::graph-reset")!({});
+  vi.stubEnv("AGENTMEMORY_GRAPH_YIELD","false");
+  registerEvictFunction(f.sdk as never,f.kv);
+  await f.kv.set(KV.config,"eviction",{maxObservationsPerProject:1});
+  expect(await f.evict()).toMatchObject({capEvictions:1});
+});
+
+it("expires a drained graph-only session after its last input is removed", async () => {
+  const f = await recoveryFixture();
+  f.handlers.set("mem::summarize",async () => ({success:false,error:"no_provider"}));
+  await f.evict();
+  for (let i=0;i<4;i++) await f.resume();
+  for (const id of ["a","b"]) await f.kv.delete(KV.observations(f.id),id);
+  expect(await f.handlers.get("mem::evict")!({dryRun:true})).toMatchObject({staleSessions:1});
+  expect(await f.evict()).toMatchObject({staleSessions:1});
+  expect(await f.live()).toBeNull();
+});
+
 it("readmits deferred stale work after reset instead of deleting its inputs", async () => {
   const f = await recoveryFixture();
   await f.evict();

@@ -6609,6 +6609,9 @@
                   "project": {},
                   "query": {
                     "type": "string"
+                  },
+                  "trackAccess": {
+                    "type": "boolean"
                   }
                 },
                 "required": [

@@ -1214,6 +1214,31 @@ function visionFixture() {
   return { ...f, ref, search };
 }
 
+it("migrates a sessionless rank while a newer image owner is hidden", async () => {
+  const { moveImageOwner } = await import("../src/functions/image-refs.js");
+  const { kv, ref, search } = visionFixture();
+  const newest = { sessionId: "other", observationId: "z" };
+  await kv.set(scope, "b", { id: "b", sessionId: "s", imageRef: ref, timestamp: "2026-01-02" });
+  await kv.set(KV.imageEmbeddings, ref, { imageRef: ref, vector: [1],
+    owners: [{ sessionId: "s" }, { observationId: "b" }, newest] });
+  await moveImageOwner(kv as never, ref, "other", "z", "v1", false, "2026-01-03");
+  await moveImageOwner(kv as never, ref, "s", "a", "v2", false, "2026-01-01");
+  await moveImageOwner(kv as never, ref, "other", "z", "v1", true);
+  expect(await search()).toEqual([expect.objectContaining(newest)]);
+});
+
+it("breaks image timestamp ties using the deduplicated legacy slot", async () => {
+  const { moveImageOwner } = await import("../src/functions/image-refs.js");
+  const { kv, ref, search } = visionFixture();
+  const older = { sessionId: "other", observationId: "b" };
+  const newest = { sessionId: "other", observationId: "z" };
+  await kv.set(scope, "c", { id: "c", sessionId: "s", imageRef: ref });
+  await kv.set(KV.imageEmbeddings, ref, { imageRef: ref, vector: [1],
+    owners: [older, older, { sessionId: "s" }, newest] });
+  await moveImageOwner(kv as never, ref, "s", "a", "v", false);
+  expect(await search()).toEqual([expect.objectContaining(newest)]);
+});
+
 it.each(["a", "b", "both"])("R3 preserves capture order after restoring %s on a shared image", async target => {
   const { kv, move, ref, search } = visionFixture();
   await kv.set(KV.sessions, "s", { ...session, observationCount: 2 });

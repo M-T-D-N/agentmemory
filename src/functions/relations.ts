@@ -12,7 +12,7 @@ import { KV, generateId } from "../state/schema.js";
 import { StateKV, collectAll } from "../state/kv.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { safeAudit } from "./audit.js";
-import { memoryHeld, recordAccessBatch } from "./access-tracker.js";
+import { accessHold, blocksAccess, memoryHeld, recordAccessBatch } from "./access-tracker.js";
 import { logger } from "../logger.js";
 
 const MEMORY_TYPES = new Set([
@@ -66,7 +66,7 @@ export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
       return withKeyedLock("mem:remember", async () => {
         const source = await kv.get<Memory>(KV.memories, data.sourceId);
         const target = await kv.get<Memory>(KV.memories, data.targetId);
-        if (!source || !target || await memoryHeld(kv, data.sourceId) || await memoryHeld(kv, data.targetId)) {
+        if (!source || !target || await memoryHeld(kv, data.sourceId, source) || await memoryHeld(kv, data.targetId, target)) {
           return {
             success: false,
             error: "source or target memory not found",
@@ -160,7 +160,7 @@ export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
       }
       return withKeyedLock("mem:remember", async () => {
         const existing = await kv.get<Memory>(KV.memories, data.memoryId);
-        if (!existing || await memoryHeld(kv, data.memoryId)) {
+        if (!existing || await memoryHeld(kv, data.memoryId, existing)) {
           return { success: false, error: "memory not found", code: "not_found" };
         }
         if (existing.isLatest === false) {
@@ -289,17 +289,27 @@ export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
         hop: number;
         confidence: number;
       }> = [];
-      const queue: Array<{ id: string; hop: number }> = [
+      const directLinks = (m: Memory) => [...(m.relatedIds ?? []), ...(m.supersedes ?? []), ...(m.parentId ? [m.parentId] : [])];
+      // Relate writes both rows. Evolve only names the previous version
+      // on the successor, and versions belong to the same project.
+      const confirms = (live: Memory, other: Memory) => directLinks(live).includes(other.id) ||
+        ((live.project || "global") === (other.project || "global") &&
+          other.parentId === live.id && other.supersedes?.includes(live.id));
+      const queue: Array<{ id: string; hop: number; from?: Memory; reused?: boolean }> = [
         { id: data.memoryId, hop: 0 },
       ];
 
       while (queue.length > 0 && visited.size < MAX_VISITED) {
         const current = queue.shift()!;
         if (visited.has(current.id) || current.hop > maxHops) continue;
-        visited.add(current.id);
-
         const memory = await kv.get<Memory>(KV.memories, current.id);
-        if (!memory || await memoryHeld(kv, current.id)) continue;
+        const hold = memory ? await accessHold(kv, current.id) : null;
+        if (!memory || blocksAccess(hold, memory)) { visited.add(current.id); continue; }
+        // A dangling ID-only relation cannot establish a link to a new
+        // owner of the ID. Verify the reused side in either direction.
+        if (current.from && ((hold && !confirms(memory, current.from)) ||
+            (current.reused && !confirms(current.from, memory)))) continue;
+        visited.add(current.id);
 
         if (current.hop > 0) {
           const matchingRelations = allRelations.filter(
@@ -316,21 +326,17 @@ export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
           }
         }
 
-        const relatedIds = memory.relatedIds || [];
-        const supersedes = memory.supersedes || [];
-        const parentId = memory.parentId ? [memory.parentId] : [];
-
         const kvLinked = allRelations
           .filter((r) => r.sourceId === current.id || r.targetId === current.id)
           .map((r) => (r.sourceId === current.id ? r.targetId : r.sourceId));
 
         const allLinks = [
-          ...new Set([...relatedIds, ...supersedes, ...parentId, ...kvLinked]),
+          ...new Set([...directLinks(memory), ...kvLinked]),
         ];
 
         for (const nextId of allLinks) {
           if (!visited.has(nextId)) {
-            queue.push({ id: nextId, hop: current.hop + 1 });
+            queue.push({ id: nextId, hop: current.hop + 1, from: memory, reused: !!hold });
           }
         }
       }

@@ -4,6 +4,7 @@ import type { StateKV } from "../state/kv.js";
 import { KV } from "../state/schema.js";
 import { withKeyedLock, withReentrantKeyedLock } from "../state/keyed-mutex.js";
 import type { ArchiveManifest, ExportData, Session } from "../types.js";
+import { accessHold } from "./access-tracker.js";
 
 export function digest(value: unknown): string {
   return createHash("sha256")
@@ -89,6 +90,14 @@ export const imageVault = (vault: string, image: string) => digest(["owner", vau
 
 export async function allowsArchive(kv: StateKV, data: Partial<ExportData>, skipHeaders?: Set<string>, snapshotReplace = false) {
   if (!(await kv.get(KV.lifecycle, "active"))) return true;
+  // While moving or restoring, even a different project must not claim
+  // the live ID between publishing the memory and its ID-keyed access log.
+  const ids = new Set((data.memories ?? []).map(m => m.id));
+  for (const log of data.accessLogs ?? []) ids.add(log.memoryId);
+  for (const id of ids) {
+    const hold = await accessHold(kv, id);
+    if (hold && hold.phase !== "hidden") return false;
+  }
   if (data.facets?.length) {
     // Collection pages may carry tags without their target rows. A manifest
     // reserves both the exact restore slots and the hidden target identities.

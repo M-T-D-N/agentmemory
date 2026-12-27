@@ -21,7 +21,7 @@ import { recordAudit } from "./audit.js";
 import { checkArchiveRow, persistGraphRecords } from "../state/graph-ingestion.js";
 import { address, digest, lifecycle, lifecycleLocks, eventAddresses, graphOwnerProject,
   sessionVault, imageVault, type ObservationVault } from "./lifecycle.js";
-import { accessVault, memoryHeld } from "./access-tracker.js";
+import { accessHold, accessVault } from "./access-tracker.js";
 import { turnVault } from "../capture/event-record.js";
 import { flushIndexSave, getSearchIndex, indexRecords, vectorIndexRemove } from "./search.js";
 import { readTurnText } from "./observation-source.js";
@@ -336,7 +336,8 @@ async function transition(root: StateKV, d: Input, sid: string) {
   if (graph) await assertGraphWritable(kv, id);
   let state = await kv.get<Manifest>(KV.lifecycle, id);
   if (!state) {
-    if (d.entityType === "memory" && await memoryHeld(kv, d.id)) return conflict();
+    // The vault itself still has a single slot per ID across projects.
+    if (d.entityType === "memory" && await accessHold(kv, d.id)) return conflict();
     if (restoring || (sid && (await kv.get(KV.lifecycle, address(d.project, "session", sid)))))
       return conflict();
     const rows = await resolveRows(kv, d, sid);

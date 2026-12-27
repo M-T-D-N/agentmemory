@@ -2,7 +2,7 @@ import { KV } from "../state/schema.js";
 import type { StateKV } from "../state/kv.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { createHash } from "node:crypto";
-import type { ArchiveManifest } from "../types.js";
+import type { ArchiveManifest, Memory } from "../types.js";
 import { logger } from "../logger.js";
 
 const RECENT_CAP = 20;
@@ -10,11 +10,25 @@ const RECENT_CAP = 20;
 // Access logs are keyed by ID even when their memory is absent. Link a hold
 // to the exact manifest so a lost write or delayed cleanup cannot block reuse.
 export const accessVault = (id: string) => "access:" + createHash("sha256").update(id).digest("hex");
-export async function memoryHeld(kv: StateKV, id: string) {
+export async function accessHold(kv: StateKV, id: string) {
   const hold = await kv.get<string>(KV.archiveRows, accessVault(id));
-  if (!hold) return false;
+  if (!hold) return null;
   const [parent, fingerprint] = hold.split(":");
-  return !!fingerprint && (await kv.get<ArchiveManifest>(KV.lifecycle, parent))?.fingerprint === fingerprint;
+  const manifest = fingerprint ? await kv.get<ArchiveManifest>(KV.lifecycle, parent) : null;
+  return manifest?.fingerprint === fingerprint ? manifest : null;
+}
+
+export function blocksAccess(hold: ArchiveManifest | null, live?: Memory | null) {
+  return !!hold && (hold.phase !== "hidden" || !live || (live.project || "global") === hold.project);
+}
+
+export async function memoryHeld(kv: StateKV, id: string, memory?: Memory) {
+  const hold = await accessHold(kv, id);
+  if (!hold) return false;
+  // Keep the gap during a move fenced, but don't hide a different project's
+  // import that reused the same identifier in the live collection.
+  const live = memory ?? await kv.get<Memory>(KV.memories, id);
+  return blocksAccess(hold, live);
 }
 
 export interface AccessLog {

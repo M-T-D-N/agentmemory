@@ -561,6 +561,8 @@ describe("Git snapshot ingestion", () => {
 
       expect(await r.call("mem::snapshot-restore", { commitHash: snapshot.commitHash })).toMatchObject({ success: true });
       expect([await found("first"), await found("second")]).toEqual([["obs-first"], ["obs-second"]]);
+      const { lookupObservationSession } = await import("../src/state/obs-index.js");
+      expect(await lookupObservationSession(r.kv, "obs-first")).toBe("first");
       expect(await r.kv.get(KV.imageRefs, filePath)).toBe(2);
     });
 

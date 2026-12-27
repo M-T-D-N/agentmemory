@@ -184,7 +184,18 @@ const ownerKey = (owner: ImageOwner) => digest([owner.sessionId, owner.observati
 // Keep the live timeline fixed. Even a hidden owner in the original snapshot
 // anchors later captures, but it must not reappear in the visible owner list.
 function snapshotOrder(saved: string[], live: ImageOwner[], candidates: Map<string, ImageOwner>, vector?: StoredEmbedding) {
-  const known = [...new Set([...saved, ...live.map(ownerKey)])];
+  // Confirmation adds a session to an observation-only owner. Move the
+  // original rank to its verified identity, never to an ambiguous alias.
+  const aliases = new Map<string, string | null>();
+  for (const [key, owner] of candidates) {
+    if (!owner.sessionId || !owner.observationId) continue;
+    const alias = ownerKey({ observationId: owner.observationId });
+    aliases.set(alias, aliases.has(alias) ? null : key);
+  }
+  for (const [alias, key] of aliases) if (key) candidates.delete(alias);
+  const canonical = (key: string) => aliases.get(key) ?? key;
+  const lastRanks = (keys: string[]) => [...new Set(keys.map(canonical).reverse())].reverse();
+  const known = [...new Set([...lastRanks(saved), ...lastRanks(live.map(ownerKey))])];
   const ranks = new Map(known.map((key, i) => [key, i]));
   const missing = new Set([...candidates.keys()].filter(key => !ranks.has(key)));
   if (!missing.size) return known;
@@ -192,7 +203,7 @@ function snapshotOrder(saved: string[], live: ImageOwner[], candidates: Map<stri
   const backup = vector ? imageOwners(vector) : [];
   let slot = 0;
   if (Array.isArray(backup)) {
-    for (const key of [...new Set(backup.filter(Boolean).map(ownerKey).reverse())].reverse()) {
+    for (const key of lastRanks(backup.filter(Boolean).map(ownerKey))) {
       const rank = ranks.get(key);
       if (rank !== undefined) slot = Math.max(slot, rank + 1);
       else if (missing.delete(key)) slots[slot].push(key);
@@ -211,11 +222,29 @@ export async function hasImageHolds(kv: StateKV, path: string) {
 async function confirmedOwners(kv: StateKV, path: string, owners: ImageOwner[], holds: ImageHolds | null) {
   const hidden = new Set(holds?.hidden);
   const result = new Map<string, ImageOwner>();
+  const sessions = new Map<string, string>();
+  const missing = new Set<string>();
+  for (const { sessionId, observationId } of owners) {
+    if (sessionId || !observationId || sessions.has(observationId) || missing.has(observationId)) continue;
+    const indexed = await kv.get<string>(KV.obsSessionIndex(shardFor(observationId)), observationId);
+    if (indexed) sessions.set(observationId, indexed);
+    else missing.add(observationId);
+  }
+  // Older snapshots and partially indexed captures can lack both a session
+  // header and an index entry. Scan the buckets once, not once per alias.
+  if (missing.size) {
+    const prefix = KV.observations("");
+    const groups = kv.listGroups ? await kv.listGroups() : (await kv.listKeys(KV.sessions)).map(KV.observations);
+    for (const scope of groups) {
+      if (!scope.startsWith(prefix)) continue;
+      for (const id of await kv.listKeys(scope)) {
+        if (missing.delete(id)) sessions.set(id, scope.slice(prefix.length));
+      }
+      if (!missing.size) break;
+    }
+  }
   for (const { sessionId: recorded, observationId } of owners) {
-    // A legacy observation-only owner can be resolved from its index.
-    // A failed read must abort the write, never discard a possible owner.
-    const sessionId = recorded ?? (observationId &&
-      await kv.get<string>(KV.obsSessionIndex(shardFor(observationId)), observationId));
+    const sessionId = recorded ?? (observationId && sessions.get(observationId));
     if (!sessionId) continue;
     const scope = KV.observations(sessionId);
     for (const id of observationId ? [observationId] : await kv.listKeys(scope)) {

@@ -27,6 +27,7 @@ import { allowsArchive, lifecycle } from "./lifecycle.js";
 import { isManagedImagePath } from "../utils/image-store.js";
 import { recordAudit, safeAudit } from "./audit.js";
 import { conflictsWithRetained, readTurnText, restoreObservation, RETAINED_CONFLICT, validateTurnTextData, validTurnText, TURN_TEXT_LIMIT, type TurnTextLoader } from "./observation-source.js";
+import { indexObservationSession } from "../state/obs-index.js";
 import { createImporter, EXPORT_COLLECTIONS } from "./export-import.js";
 import { persistGraphRecords, validateGraphRecords } from "../state/graph-ingestion.js";
 import { getImageRefCount, imageRefsOf, imageRemovalReporter, restoreImageRef, visibleEmbedding, type StoredEmbedding } from "./image-refs.js";
@@ -661,6 +662,7 @@ export function registerSnapshotFunction(
                   }
                 } else await kv.set(KV.observations(sessionId), observation.id, observation);
                 reconcile();
+                await indexObservationSession(kv, observation.id, sessionId);
               }
             }
           });

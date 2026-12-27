@@ -1502,6 +1502,62 @@ it.each(["before", "after"])("recovers a moving header after interruption %s the
   expect(await kv.get(KV.sessions,"s")).toMatchObject({title:"renamed",firstPrompt:"original",observationCount:2});
 });
 
+it("allows edits, relations and access on a live ID reused in another project without losing the original hold", async () => {
+  const { kv, sdk, call, move } = archiveFixture();
+  registerRelationsFunction(sdk as never, kv as never);
+  await kv.set(KV.memories, "m", { id: "m", project: "p", content: "archived" });
+  const hidden = await move("memory", "m");
+  expect(hidden.success).toBe(true);
+  const now = new Date().toISOString();
+  const other = { project: "q", type: "fact", title: "live", content: "other", relatedIds: [],
+    version: 1, strength: 1, createdAt: now, updatedAt: now, sessionIds: [], files: [], concepts: [] };
+  for (const id of ["m", "base"]) await kv.set(KV.memories, id, { ...other, id });
+  await recordAccess(kv as never, "m", 42);
+  expect.soft(await kv.get(KV.accessLog, "m")).toMatchObject({ count: 1 });
+  expect.soft(await call("relate", {sourceId:"base",targetId:"m",type:"related"})).toMatchObject({success:true});
+  expect.soft((await call("get-related", { memoryId: "base" })).results).toHaveLength(1);
+  const evolved = await call("evolve", { memoryId: "m", newContent: "edited" });
+  expect(evolved.success).toBe(true);
+  for (const [memoryId, target] of [["m",evolved.memory.id],[evolved.memory.id,"m"]]) {
+    expect.soft((await call("get-related",{memoryId})).results).toEqual(
+      expect.arrayContaining([expect.objectContaining({memory:expect.objectContaining({id:target})})]),
+    );
+  }
+  expect((await move("memory", "m", hidden.fingerprint)).success).toBe(false);
+  expect(await kv.get(KV.lifecycle, address("p", "memory", "m"))).toMatchObject({fingerprint:hidden.fingerprint});
+});
+
+it("does not follow stale project links to a reused memory ID", async () => {
+  const {kv, sdk, call, move}=archiveFixture();
+  registerRelationsFunction(sdk as never,kv as never);
+  await kv.set(KV.memories,"base",{id:"base",project:"p",relatedIds:["m"]});
+  await kv.set(KV.memories,"m",{id:"m",project:"p",content:"archived"});
+  await kv.set(KV.relations,"r",{sourceId:"base",targetId:"m",confidence:1,type:"related"});
+  expect((await move("memory","m")).success).toBe(true);
+  await kv.set(KV.memories,"m",{id:"m",project:"q",content:"independent"});
+  for (const memoryId of ["base","m"]) expect.soft((await call("get-related",{memoryId})).results).toEqual([]);
+});
+
+it("keeps access fenced across projects when moving a memory failed between row and log deletion", async () => {
+  const {kv,move}=archiveFixture();
+  await kv.set(KV.memories,"m",{id:"m",project:"p"});
+  const log={memoryId:"m",count:3,recent:[17],lastAt:"2026-01-01T00:00:00Z"};
+  await kv.set(KV.accessLog,"m",log);
+  const del=vi.mocked(kv.delete).getMockImplementation()!;
+  vi.mocked(kv.delete).mockImplementation(async(s,k)=>{
+    if(s===KV.accessLog) throw Error("log locked");
+    return del(s,k);
+  });
+  expect((await move("memory","m")).success).toBe(false);
+  vi.mocked(kv.delete).mockImplementation(del);
+  expect(await kv.get(KV.memories,"m")).toBeNull();
+  const reused={id:"m",project:"q"};
+  expect.soft(await allowsArchive(kv as never,{memories:[reused as never]})).toBe(false);
+  await kv.set(KV.memories,"m",reused);
+  await recordAccess(kv as never,"m",45);
+  expect(await kv.get(KV.accessLog,"m")).toEqual(log);
+});
+
 it.each([KV.memories, KV.accessLog])("fences access through an interrupted %s restore",async failScope=>{
   const {kv,sdk,call,move}=archiveFixture();
   registerRelationsFunction(sdk as never,kv as never);
@@ -1700,6 +1756,72 @@ function visionFixture() {
   const search = async () => (await f.call("vision-search", { queryText: "test" })).results;
   return { ...f, ref, search };
 }
+
+it("keeps unindexed observation-only owners in other sessions when a shared capture is archived", async () => {
+  const { kv, move, ref, call, search } = visionFixture();
+  await kv.set(KV.sessions,"s",session);
+  await kv.set(scope,"a",{id:"a",sessionId:"s",imageRef:ref});
+  await kv.set(KV.observations("other"),"b",{id:"b",sessionId:"other",imageRef:ref});
+  await kv.set(KV.observations("other"),"stale",{id:"stale",sessionId:"other",imageRef:ref+".different"});
+  const listGroups = vi.fn(async () => [scope, KV.observations("other"), KV.memories]);
+  Object.assign(kv, { listGroups });
+  await kv.set(KV.imageRefs,ref,2);
+  for (const observationId of ["a","b","stale"]) await call("vision-embed",{imageRef:ref,observationId});
+  const hidden = await move("observation","a");
+  expect(hidden.success).toBe(true);
+  expect(await search()).toEqual([expect.objectContaining({sessionId:"other",observationId:"b"})]);
+  expect((await move("observation","a",hidden.fingerprint)).success).toBe(true);
+  expect(await search()).toEqual([expect.objectContaining({observationId:"b"})]);
+});
+
+it.each(["ab","ba","mixed","mixed-held"])("preserves backup rank across observation-only snapshot claims in order %s", async order => {
+  const { mkdir, mkdtemp, writeFile, unlink, rmdir } = await import("node:fs/promises");
+  const { restoreImageRef } = await import("../src/functions/image-refs.js");
+  const { indexObservationSession } = await import("../src/state/obs-index.js");
+  const { kv, search } = visionFixture();
+  await mkdir(IMAGES_DIR, { recursive: true });
+  const dir = await mkdtemp(join(IMAGES_DIR, "legacy-claim-"));
+  const ref = join(dir, "image.png");
+  await writeFile(ref, "fixture");
+  try {
+    const vector = { imageRef: ref, vector: [1], owners: [{observationId:"a"},{observationId:"b"}] };
+    const { moveImageOwner } = await import("../src/functions/image-refs.js");
+    const held = { sessionId:"s-c",observationId:"c" };
+    if (order.startsWith("mixed")) await kv.set(KV.imageEmbeddings, ref, { ...vector, owners: [
+      ...(order === "mixed-held" ? [held] : []),
+      {observationId:"b"}, {sessionId:"s-a",observationId:"a"}, {sessionId:"s-b",observationId:"b"},
+    ]});
+    if (order === "mixed-held") {
+      for (const id of ["a","b"]) {
+        const sessionId = "s-" + id;
+        await kv.set(KV.observations(sessionId),id,{id,sessionId,imageRef:ref});
+        await indexObservationSession(kv as never,id,sessionId);
+      }
+      await moveImageOwner(kv as never,ref,"s-c","c","hidden",false);
+    }
+    for (const observationId of order.startsWith("mixed") ? "ab" : order) {
+      const sessionId = "s-" + observationId;
+      await restoreImageRef(kv as never, ref, { count: true, owner: {sessionId, observationId}, vector });
+      await kv.set(KV.observations(sessionId),observationId,{id:observationId,sessionId,imageRef:ref});
+      await indexObservationSession(kv as never,observationId,sessionId);
+    }
+    expect(await search()).toEqual([expect.objectContaining({sessionId:"s-b",observationId:"b"})]);
+    expect(await kv.get(KV.imageEmbeddings,ref)).toMatchObject({owners:[
+      {sessionId:"s-a",observationId:"a"},{sessionId:"s-b",observationId:"b"},
+    ]});
+    if (order === "mixed-held") {
+      await kv.set(KV.observations("s-c"),"c",{id:"c",sessionId:"s-c",imageRef:ref});
+      await moveImageOwner(kv as never,ref,"s-c","c","hidden",true);
+      expect(await search()).toEqual([expect.objectContaining({observationId:"b"})]);
+      expect(await kv.get(KV.imageEmbeddings,ref)).toMatchObject({owners:[held,
+        {sessionId:"s-a",observationId:"a"},{sessionId:"s-b",observationId:"b"},
+      ]});
+    }
+  } finally {
+    await unlink(ref);
+    await rmdir(dir);
+  }
+});
 
 it.each(["alias", "stale explicit", "standalone"])("does not expose the last archived capture through a %s", async mode=>{
   const {kv,move,ref,search,call}=visionFixture();

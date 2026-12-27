@@ -7,6 +7,7 @@ const html = readFileSync("src/viewer/index.html", "utf8");
 const script = html.match(/<script[^>]*>([\s\S]*?)<\/script>/)![1];
 const parsed = ts.createSourceFile("viewer.js", script, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
 const names = [
+  "anyIdChip", "sourceItemHtml", "lessonSources", "lessonDetailHtml", "sessionLessons",
   "esc", "copyBtn", "shortId", "entityHref", "entityLink", "idChip", "idKind", "anyIdLink",
   "apiBase", "shellArg", "curlGet", "tabNeeds", "crystalDetail", "resolveActionLinks",
   "graphEdgeList", "graphPreviewEdges", "graphLocalDegrees", "graphDegree", "graphNodeDrawn", "currentSummary", "sessionTitle", "sessionProject", "sessionSubtitle", "sessionWentQuiet", "sessionRunning", "sessionStatusBadge",
@@ -51,6 +52,8 @@ function viewer() {
   const count = { textContent: "" };
   const clear = { hidden: true };
   const context = {
+    asTags: () => [], curlPost: () => "", cmdBlock: () => "", locateObservations: vi.fn(),
+    obsLocations: { obs_same: "wrong", obs_legacy: "legacy" }, ID_KIND_LABELS: { observation: "observation" },
     document: {
       getElementById: (id: string) => id === "replay-results" ? results : count,
       querySelector: () => clear,
@@ -62,10 +65,57 @@ function viewer() {
     help: () => "", relTime: () => "",
   };
   const ui = runInNewContext(`${functions}\n({${names.join(",")}})`, context);
-  return { ui, state, graphSim, apiGet, setRouteEntity, results, count, clear };
+  return { ui, state, graphSim, apiGet, setRouteEntity, results, count, clear, store: context.store };
 }
 
 describe("viewer evidence navigation", () => {
+  it("keeps legacy links accessible past thirty verified observations", () => {
+    const {ui,state} = viewer();
+    Object.assign(state,{lessons:{}});
+    const observationRefs = Array.from({length:31},(_,i)=>({sessionId:"right",observationId:"obs_"+i}));
+    const body = ui.lessonDetailHtml({id:"lesson_x",content:"lesson",sourceIds:["ses_legacy","obs_legacy"],observationRefs});
+    expect(body).toContain('href="#sessions/right?obs=obs_30"');
+    expect(body).toContain('href="#sessions/ses_legacy"');
+    expect(body).toContain('href="#sessions/legacy?obs=obs_legacy"');
+  });
+
+  it.each(["ses_A", "obs_A"])("keeps session %s alongside a colliding verified ID without inventing a session", id => {
+    const {ui,state,store} = viewer();
+    Object.assign(state,{lessons:{}});
+    if (id === "obs_A") Object.assign(store.entities.session, { [id]: {id} });
+    const lesson={id:"lesson_x",content:"lesson",sourceIds:[id],observationRefs:[{sessionId:"ses_B",observationId:id}]};
+    const derived={...lesson,derivedObservationIds:[id]};
+    const related=runInNewContext(functions + "\nsessionLessons",{
+      state, sortByTimeDesc:(rows:unknown[])=>rows, store,
+      entityList:(kind:string)=>kind==="lesson" ? [lesson,derived] : [],
+    });
+    expect.soft(ui.lessonDetailHtml(lesson)).toContain(`href="#sessions/${id}"`);
+    expect(ui.lessonDetailHtml(derived)).not.toContain(`href="#sessions/${id}"`);
+    expect(ui.lessonDetailHtml(derived)).toContain(`href="#sessions/ses_B?obs=${id}"`);
+    expect(related(id)).toEqual([lesson]);
+    expect(related("ses_B")).toEqual([lesson,derived]);
+  });
+
+  it("opens verified lesson citations in the exact session even with duplicate IDs", () => {
+    const {ui,state,store} = viewer();
+    Object.assign(state,{lessons:{}});
+    const lesson = {id:"lesson_x",content:"lesson",sourceIds:["obs_same","obs_legacy"],
+      observationRefs:[{sessionId:"right/1",observationId:"obs_same"},{sessionId:"right 2",observationId:"obs_same"}]};
+    const body = ui.lessonDetailHtml(lesson);
+    expect(ui.lessonSources(lesson)).toHaveLength(3);
+    const related = runInNewContext(functions + "\nsessionLessons", {
+      state, store, sortByTimeDesc: (rows: unknown[]) => rows,
+      entityList: (kind: string) => kind === "lesson" ? [lesson] : [],
+    });
+    expect(related("right/1")).toEqual([lesson]);
+    expect(related("wrong")).toEqual([]);
+    expect(body).toContain('href="#sessions/right%2F1?obs=obs_same"');
+    expect(body).toContain('href="#sessions/right%202?obs=obs_same"');
+    expect(body).not.toContain("sessions/wrong");
+    expect(body).toContain('href="#sessions/legacy?obs=obs_legacy"');
+    expect(ui.lessonDetailHtml({...lesson,sourceIds:[]})).toContain("sessions/right%2F1");
+  });
+
   it("keeps prose lessons intact and links IDs to their own source", () => {
     const { ui } = viewer();
     const text = "A lesson from a model can be much longer than a record ID. Keep <all> of it.";

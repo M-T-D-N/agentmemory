@@ -1,6 +1,6 @@
 import { pinGraphState } from "../state/graph-generation.js";
 import { allSources } from "../state/graph-provenance.js";
-import { meshGraphDelta, projectScoped as partitionedGraph, requiresGraphSyncV2 } from "../state/graph-project.js";
+import { meshGraphDelta, projectScoped as partitionedGraph, requiresGraphSyncV2, requiresSourceRevisions } from "../state/graph-project.js";
 import { persistGraphRecords, validateGraphImport } from "../state/graph-ingestion.js";
 import type { IIIClient } from "iii-sdk";
 import type { StateKV } from "../state/kv.js";
@@ -280,12 +280,16 @@ export function registerMeshFunction(
             try {
               const needsFull = pushData.graphProvenance === "all";
               const needsV2 = requiresGraphSyncV2(pushData.graphNodes, pushData.graphEdges, sinceTime);
-              if (pushData.graphScope === "project" || needsFull || needsV2) {
+              const needsEdits = requiresSourceRevisions(pushData.graphNodes, pushData.graphEdges);
+              if (pushData.graphScope === "project" || needsFull || needsV2 || needsEdits) {
                 const probe = await fetch(`${peer.url}/agentmemory/mesh/export?capabilities=1&limit=1`, {
                   headers: { Authorization: `Bearer ${meshAuthToken}` },
                   signal: AbortSignal.timeout(30000), redirect: "error",
                 });
-                const capabilities = probe.ok ? await probe.json() as { graphProtocol?: string; provenance?: string; graphSync?: string } : {};
+                const capabilities = probe.ok ? await probe.json() as {
+                  graphProtocol?: string; provenance?: string; graphSync?: string; graphSourceRevisions?: string;
+                } : {};
+                if (needsEdits && capabilities.graphSourceRevisions !== "v1") throw Error("Upgrade the peer to support graph source revisions.");
                 if (needsV2 && capabilities.graphSync !== "v2") throw Error("Upgrade the peer to graphSync v2 before syncing graph revisions.");
                 if (needsFull && capabilities.provenance !== "all") throw Error("Peer cannot retain full graph provenance");
                 if (pushData.graphScope === "project" && capabilities.graphProtocol !== "project-v1") {
@@ -330,7 +334,7 @@ export function registerMeshFunction(
                 const request = requests[0];
                 const pullScopes = peer.syncFilter?.project ? request.scopes.filter(scope => !isGraphCollection(scope)) : request.scopes;
                 const response = await fetch(
-                  `${peer.url}/agentmemory/mesh/export?since=${request.since}${partitionedGraph() ? "&graphProtocol=project-v1" : ""}${allSources() ? "&provenance=all" : ""}&graphSync=v2&limit=${MESH_PULL_PAGE_LIMIT}&collections=${encodeURIComponent(request.scopes.join(","))}${peer.syncFilter?.project ? `&project=${encodeURIComponent(peer.syncFilter.project)}` : ""}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`,
+                  `${peer.url}/agentmemory/mesh/export?since=${request.since}${partitionedGraph() ? "&graphProtocol=project-v1" : ""}${allSources() ? "&provenance=all" : ""}&graphSync=v2&graphSourceRevisions=v1&limit=${MESH_PULL_PAGE_LIMIT}&collections=${encodeURIComponent(request.scopes.join(","))}${peer.syncFilter?.project ? `&project=${encodeURIComponent(peer.syncFilter.project)}` : ""}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`,
                   {
                     headers: {
                       Authorization: `Bearer ${meshAuthToken}`,

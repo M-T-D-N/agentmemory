@@ -203,7 +203,7 @@ Only enable additional features when requested.
 
 ## Tool surface
 
-The personal registry contains 54 tools. A running daemon advertises 48 tools by default because `memory_slot_*` requires `AGENTMEMORY_SLOTS=true`. To limit the list, start the daemon with `--tools core` or set `AGENTMEMORY_TOOLS=core` on the server. The 9 core tools cover save, recall, consolidate, smart search, sessions, diagnose, lesson save, lesson recall, and reflect.
+The personal registry contains 55 tools. A running daemon advertises 49 tools by default because `memory_slot_*` requires `AGENTMEMORY_SLOTS=true`. To limit the list, start the daemon with `--tools core` or set `AGENTMEMORY_TOOLS=core` on the server. The 9 core tools cover save, recall, consolidate, smart search, sessions, diagnose, lesson save, lesson recall, and reflect.
 
 A workspace MCP client lists 14 workspace tools. The server verifies the caller's grants on each operation. This separate list does not indicate a missing personal connection.
 

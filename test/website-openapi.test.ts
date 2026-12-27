@@ -39,10 +39,22 @@ describe("website OpenAPI description", () => {
     expect(readFileSync(join(root, "website/public/openapi.json"), "utf8")).toBe(rendered);
   });
 
+  it.each(["remember","lessons"])("publishes typed observation addresses for %s", endpoint => {
+    const spec = JSON.parse(rendered) as Spec;
+    const schema = spec.paths["/agentmemory/"+endpoint].post.requestBody?.content["application/json"].schema;
+    expect(schema?.properties).toMatchObject({
+      verifySources:{type:"boolean"},
+      observationRefs:{type:"array",minItems:1,maxItems:50,items:{
+        type:"object",required:expect.arrayContaining(["observationId","sessionId"]),
+        properties:{sessionId:{type:"string"},observationId:{type:"string"}},
+      }},
+    });
+  });
+
   it("keeps project optional for mesh capability and delta requests", () => {
     const spec = JSON.parse(rendered) as Spec;
     const mesh = spec.paths["/agentmemory/mesh/export"].get;
-    for (const name of ["capabilities", "graphProtocol", "graphSync", "project"]) {
+    for (const name of ["capabilities", "graphProtocol", "graphSync", "graphSourceRevisions", "project"]) {
       expect(mesh.parameters).toContainEqual(expect.objectContaining({ name, required: false }));
     }
     expect(mesh.responses).toHaveProperty("409");

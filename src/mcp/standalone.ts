@@ -16,7 +16,7 @@ import { buildRecallResponse, MAX_RECALL_LIMIT } from "../functions/recall-respo
 import { buildEvidenceResponse, EVIDENCE_BUDGET_ERROR, invalidEvidenceBudget } from "../functions/recall-evidence.js";
 import { parseSearchExpansionIds, type SearchExpansionId } from "./search-arguments.js";
 import { parseSessionArguments } from "./session-arguments.js";
-import { normalizeRememberFields, normalizeStringList, rememberFieldsError, ttlExpiry } from "./remember-arguments.js";
+import { verificationFields, normalizeRememberFields, normalizeStringList, rememberFieldsError, ttlExpiry } from "./remember-arguments.js";
 import { pageAfterCursor, sortByKeyDesc } from "../state/list-query.js";
 import type { Memory, SearchResult, Session } from "../types.js";
 import { publicSession } from "../types.js";
@@ -111,6 +111,8 @@ interface Validated {
   files?: string[];
   ttlDays?: number;
   sourceObservationIds?: string[];
+  verifySources?: unknown;
+  observationRefs?: unknown;
   project?: string;
   agentId?: string;
   query?: string;
@@ -162,7 +164,7 @@ function validate(toolName: string, args: Record<string, unknown>): Validated {
       v.type = (args["type"] as string) || "fact";
       const fieldError = rememberFieldsError(args);
       if (fieldError) throw new Error(fieldError);
-      Object.assign(v, normalizeRememberFields(args));
+      Object.assign(v, normalizeRememberFields(args), verificationFields(args));
       // The tool schema exposes project (and now agentId); dropping them
       // here silently broke project/agent scoping through the stdio
       // package specifically.
@@ -248,6 +250,18 @@ function validate(toolName: string, args: Record<string, unknown>): Validated {
   }
 }
 
+type VerificationFields = Pick<Validated, "verifySources" | "observationRefs">;
+function needsSourceVerification(v: VerificationFields) {
+  return (v.verifySources !== undefined && v.verifySources !== false) || v.observationRefs !== undefined;
+}
+
+async function checkSourceSupport(handle: ProxyHandle, fields: VerificationFields) {
+  if (!needsSourceVerification(fields)) return;
+  // Older daemons can accept either save while dropping verification fields.
+  const capabilities = await handle.call("/agentmemory/livez") as { verifySources?: boolean } | null;
+  if (capabilities?.verifySources !== true) throw new Error("Upgrade the daemon to verify observation sources");
+}
+
 async function handleProxy(
   v: Validated,
   handle: ProxyHandle,
@@ -255,6 +269,7 @@ async function handleProxy(
   switch (v.tool) {
     case "memory_save": {
       const bridgeAgentId = getAgentId();
+      await checkSourceSupport(handle, v);
       const result = await handle.call("/agentmemory/remember", {
         method: "POST",
         body: JSON.stringify({
@@ -264,6 +279,8 @@ async function handleProxy(
           files: v.files,
           ...(v.ttlDays !== undefined && { ttlDays: v.ttlDays }),
           ...(v.sourceObservationIds !== undefined && { sourceObservationIds: v.sourceObservationIds }),
+          ...(v.verifySources !== undefined && { verifySources: v.verifySources }),
+          ...(v.observationRefs !== undefined && { observationRefs: v.observationRefs }),
           ...(v.project !== undefined && { project: v.project }),
           ...(v.agentId !== undefined && { agentId: v.agentId }),
           ...(bridgeAgentId !== undefined && { callerAgentId: bridgeAgentId }),
@@ -392,6 +409,9 @@ async function handleLocal(
 ): Promise<{ content: Array<{ type: string; text: string }> }> {
   switch (v.tool) {
     case "memory_save": {
+      if (needsSourceVerification(v)) {
+        throw new Error("Source verification requires the AgentMemory daemon");
+      }
       const id = generateId("mem");
       const isoNow = new Date().toISOString();
       await kvInstance.set("mem:memories", id, {
@@ -592,6 +612,7 @@ export async function handleToolCall(
   if (!IMPLEMENTED_TOOLS.has(toolName)) {
     if (handle.mode === "proxy") {
       try {
+        if (toolName === "memory_lesson_save") await checkSourceSupport(handle, args);
         return await handleProxyGeneric(toolName, args, handle);
       } catch (err) {
         process.stderr.write(
@@ -614,6 +635,7 @@ export async function handleToolCall(
       invalidateHandle();
       // A failed daemon query says nothing about matches in the user's store.
       if (
+        (toolName === "memory_save" && needsSourceVerification(validated)) ||
         toolName === "memory_sessions" ||
         toolName === "memory_recall" ||
         toolName === "memory_smart_search" ||

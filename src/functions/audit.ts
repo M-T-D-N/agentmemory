@@ -1,5 +1,6 @@
 import { stat, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { AuditEntry, AuditMigrationState, AuditQueryResult } from "../types.js";
 import { KV, generateId } from "../state/schema.js";
 import type { StateKV } from "../state/kv.js";
@@ -202,6 +203,14 @@ export async function recordAudit(
   userId?: string,
   identity?: Pick<AuditEntry, "id" | "timestamp">,
 ): Promise<AuditEntry> {
+  if (identity) {
+    const month = auditMonthOf(identity.timestamp);
+    const existing = await kv.get<AuditEntry>(KV.auditMonth(month), identity.id);
+    if (existing) {
+      await markAuditMonth(kv, month);
+      return existing;
+    }
+  }
   const entry: AuditEntry = {
     id: identity?.id ?? generateId("aud"),
     timestamp: identity?.timestamp ?? new Date().toISOString(),
@@ -215,7 +224,24 @@ export async function recordAudit(
   Object.freeze(entry);
   const month = auditMonthOf(entry.timestamp);
   await markAuditMonth(kv, month);
-  await kv.set(KV.auditMonth(month), entry.id, entry);
+  try {
+    await kv.set(KV.auditMonth(month), entry.id, entry);
+  } catch (err) {
+    // A retry with a stable identity will skip publication. Recover a lost
+    // acknowledgement here only if the entire JSON entry was committed.
+    if (!identity) throw err;
+    const saved = await kv.get<AuditEntry>(KV.auditMonth(month), entry.id).catch(() => null);
+    if (saved && isDeepStrictEqual(JSON.parse(JSON.stringify(saved)), JSON.parse(JSON.stringify(entry)))) {
+      notifyAuditRecorded(entry);
+    }
+    // Preserve the failure for callers that resume a multi-step operation.
+    throw err;
+  }
+  notifyAuditRecorded(entry);
+  return entry;
+}
+
+function notifyAuditRecorded(entry: AuditEntry): void {
   const listeners = auditRecordedListener ? [auditRecordedListener, ...auditListeners] : [...auditListeners];
   for (const listener of listeners) {
     try {
@@ -224,7 +250,6 @@ export async function recordAudit(
       reportListenerFailure(err);
     }
   }
-  return entry;
 }
 
 export async function safeAudit(

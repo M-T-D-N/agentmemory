@@ -3,7 +3,7 @@ import type { StateKV } from "./kv.js";
 import { KV } from "./schema.js";
 import { pinGraphState, replaceGraphGeneration } from "./graph-generation.js";
 import { isKeyedLockHeld, withKeyedLock } from "./keyed-mutex.js";
-import { allSources, earlierEnd, expandSources, journalLimit, protectedSources, planSources, validateFullSources } from "./graph-provenance.js";
+import { allSources, boundedEvidence, digest, earlierEnd, expandSources, journalLimit, mergeAdditions, protectedSources, planSources, sourceIsActive, validateFullSources } from "./graph-provenance.js";
 import { hasProtectedPartition, projectKey, projectScoped, validateProject, writeGraph } from "./graph-project.js";
 import { withoutGraphRecovery } from "./graph-consistency.js";
 
@@ -15,6 +15,8 @@ export interface GraphIngestionOptions {
   /** Journal these temporal predecessors together with their canonical rows. */
   archiveEdges?: readonly string[];
   edgeScope?: typeof KV.graphEdges | typeof KV.graphEdgeHistory;
+  /** One prevalidated edit and its completion record share the same journal. */
+  edit?: { key: string; input: string };
 }
 
 const TOP_N = 500;
@@ -83,6 +85,17 @@ function emptySnapshot(): GraphSnapshot {
 function valid(row: unknown, edge: boolean): row is GraphNode | GraphEdge {
   if (!row || typeof row !== "object") return false;
   const value = row as Record<string, unknown>;
+  for (const additions of [value.sourceAdditions, value.retiredSourceAdditions]) {
+    if (additions !== undefined && (!additions || typeof additions !== "object" || Array.isArray(additions) ||
+        (additions === value.sourceAdditions && Object.keys(additions).length > 32) || Object.entries(additions).some(([key, at]) =>
+          !/^[a-f0-9]{64}$/.test(key) || !Number.isSafeInteger(at) || at < 0))) return false;
+  }
+  if (value.retiredSourceAdditions && (!value.sourceAdditions ||
+      Object.keys(value.retiredSourceAdditions).some(key => Object.hasOwn(value.sourceAdditions as object, key)))) return false;
+  const revisions = value.sourceRevisions;
+  if (revisions !== undefined && (!revisions || typeof revisions !== "object" || Array.isArray(revisions) ||
+      Object.entries(revisions).some(([key, version]) => !/^[a-f0-9]{64}$/.test(key) ||
+        !Number.isSafeInteger(version) || version < 0))) return false;
   if (edge && value.closedAt !== undefined && !validStamp(value.closedAt)) return false;
   if (edge && value.validityBound !== undefined && !validStamp(value.validityBound)) return false;
   if (edge && value.legacyClosureOrder !== undefined) {
@@ -175,7 +188,7 @@ export async function validateGraphImport(
 function bounded<T extends GraphNode | GraphEdge>(record: T): T {
   const ids = Array.isArray(record.sourceObservationIds) ? record.sourceObservationIds : [];
   if (allSources()) return record;
-  return { ...record, sourceObservationIds: [...new Set(ids)].slice(-32) };
+  return { ...record, sourceObservationIds: boundedEvidence([...new Set(ids)], record.sourceRevisions, 32) };
 }
 
 function changeCount(counts: Record<string, number>, type: string, amount: number): void {
@@ -192,6 +205,8 @@ export async function persistGraphRecords(
 ): Promise<{ nodesWritten: number; edgesWritten: number; nodesSkipped: number; edgesSkipped: number }> {
   const mode = options.mode ?? "merge";
   if (!Array.isArray(nodes) || !Array.isArray(edges)) throw new Error("Graph nodes and edges must be arrays");
+  const atomic = !!options.edit || !!options.archiveEdges?.length;
+  if (atomic && (options.replace || nodes.length + edges.length > BATCH_SIZE)) throw Error("Invalid edit batch");
   if (mode !== "lww") validateGraphRecords(nodes, edges);
   const result = { nodesWritten: 0, edgesWritten: 0, nodesSkipped: 0, edgesSkipped: 0 };
   if (!options.replace && nodes.length === 0 && edges.length === 0) return result;
@@ -279,6 +294,19 @@ export async function persistGraphRecords(
           const oldTs = old?.updatedAt || old?.createdAt;
           const oldParsed = Date.parse(oldTs ?? ""), inParsed = Date.parse(timestamp);
           const full = allSources();
+          // Corrections commute independently of timestamps and metadata. Keep
+          // peer-only evidence, but never union a retracted source back in.
+          const revisions = old?.sourceRevisions || incoming.sourceRevisions ? { ...old?.sourceRevisions } : undefined;
+          const corrected = !!(revisions || old?.sourceAdditions || incoming.sourceAdditions);
+          let changedRevision = false;
+          if (revisions) {
+            for (const [id, version] of Object.entries(incoming.sourceRevisions ?? {})) {
+              if (version <= (revisions[id] ?? -1)) continue;
+              revisions[id] = version;
+              changedRevision = true;
+            }
+          }
+          const keepSource = (id: string) => sourceIsActive(revisions, id);
           const priorClosed = item.edge && (old as GraphEdge | null)?.isLatest === false;
           const incomingClosed = item.edge && (incoming as GraphEdge).isLatest === false;
           const newerClosure = incomingClosed && (!priorClosed || closureWins(incoming as GraphEdge, old as GraphEdge));
@@ -289,7 +317,7 @@ export async function persistGraphRecords(
           const closingLww = mode === "lww" && !!old && (newerClosure || tighterBound);
           // Independently reinforced edges can carry new sources without an evidence clock.
           const evidenceOnly = mode === "lww" && !!old && oldParsed >= inParsed &&
-            ((full && item.edge) || (!!incoming.evidenceUpdatedAt && (full || item.edge)));
+            (corrected || (full && item.edge) || (!!incoming.evidenceUpdatedAt && (full || item.edge)));
           if ((mode === "skip" && old) || (mode === "lww" && old && !evidenceOnly && !closingLww && oldParsed >= inParsed)) {
             result[`${count}Skipped`] += 1;
             continue;
@@ -299,13 +327,15 @@ export async function persistGraphRecords(
           if ((options.preserveHistory || options.graphScope === "project") && !allSources() && needsFullHistory(incoming)) {
             throw Error(protectedError);
           }
-          let row = bounded(incoming);
+          const combine = old && !options.edit && (mode === "merge" || mode === "lww") && (full || item.edge || corrected);
+          let row = bounded(revisions && !combine ? { ...incoming, sourceRevisions: revisions,
+            sourceObservationIds: (incoming.sourceObservationIds ?? []).filter(keepSource) } : incoming);
           if (!old && incomingClosed && bound) {
             row = { ...row };
             applyClosure(row as GraphEdge, incoming as GraphEdge, bound);
           }
           let previousIds: string[] | undefined;
-          if (old && (mode === "merge" || mode === "lww") && (full || item.edge)) {
+          if (old && combine) {
             const priorRow = await expandSources(target, old);
             previousIds = priorRow.sourceObservationIds ?? [];
             const expanded = await expandSources(target, incoming);
@@ -317,17 +347,50 @@ export async function persistGraphRecords(
             const previous = new Set(previousIds);
             const receiverLast = mode === "lww" && oldParsed >= inParsed &&
               (closingLww || priorClosed || (!full && evidenceOnly));
+            const seenAt = (key: string) => old.sourceAdditions?.[key] ?? old.retiredSourceAdditions?.[key] ?? -1;
+            const fresh = (id: string) => {
+              const key = digest(id);
+              return (incoming.sourceAdditions?.[key] ?? -1) > seenAt(key);
+            };
             // Refresh shared slots too, matching boundSources for newer bounded updates.
             const refresh = !full && mode === "lww" && inParsed > oldParsed ? new Set(incomingIds) : undefined;
-            const ids = receiverLast
+            let ids = receiverLast
               ? [...new Set([...incomingIds.filter(id => !previous.has(id)), ...previousIds])]
               : refresh ? [...previousIds.filter(id => !refresh.has(id)), ...refresh]
               : [...new Set([...previousIds, ...incomingIds])];
             const base = keepMetadata ? priorRow : expanded;
-            row = bounded({ ...base, sourceObservationIds: ids });
+            // An ordinary extraction can mention a previously rotated ID.
+            // Only an actual new receipt competes for a bounded receiver slot.
+            if (revisions) ids = ids.filter(keepSource);
+            const receipts = old.sourceAdditions || incoming.sourceAdditions
+              ? mergeAdditions(priorRow, incoming,
+                  !full && receiverLast ? ids.filter(id => previous.has(id) || fresh(id)) : ids, previous)
+              : undefined;
+            const additions = receipts?.sourceAdditions;
+            // Admit a manual addition ahead of ordinary receiver slots once.
+            // Unlike a replacement, it is free to rotate out on extraction.
+            if (receiverLast && !full && additions && incoming.sourceAdditions) {
+              const admit = new Set(incomingIds.filter(id => {
+                const key = digest(id);
+                return !previous.has(id) && additions[key] !== undefined && fresh(id);
+              }));
+              if (admit.size) {
+                const retained = new Set(previousIds.filter(id => additions[digest(id)] !== undefined));
+                ids = [...ids.filter(id => !admit.has(id) && !retained.has(id)), ...retained, ...admit];
+              }
+            }
+            row = bounded({ ...base, ...(revisions && { sourceRevisions: revisions }), ...receipts,
+              sourceObservationIds: ids });
+            if (!receipts?.retiredSourceAdditions) delete row.retiredSourceAdditions;
             // A backup can add evidence after a mesh checkpoint without
             // superseding the receiving peer's newer metadata.
-            const added = full ? ids.length > previous.size : row.sourceObservationIds.some(id => !previous.has(id));
+            // Moving an already known receipt after local extraction is not
+            // a peer update. Only advance the evidence clock on new history.
+            const retiredChanged = Object.entries(receipts?.retiredSourceAdditions ?? {}).some(([key, at]) =>
+              at > seenAt(key) || (incoming.retiredSourceAdditions?.[key] === at && old.sourceAdditions?.[key] === at));
+            const added = changedRevision || retiredChanged || (additions && Object.keys(additions).some(key =>
+              additions[key] > seenAt(key))) || (full && !corrected ? ids.length > previous.size :
+              row.sourceObservationIds.some(id => !previous.has(id)));
             if (evidenceOnly && !closingLww && !added) { result[`${count}Skipped`]++; continue; }
             const updatedAt = mode === "lww" ? base.updatedAt : inParsed > oldParsed ? timestamp
               : oldParsed > inParsed ? oldTs : incoming.updatedAt ?? old.updatedAt;
@@ -397,6 +460,7 @@ export async function persistGraphRecords(
           }
           result[`${count}Written`] += 1;
         }
+        if (options.edit) set(KV.graphMembership, options.edit.key, options.edit.input);
         if (!writes.size) return snapshot;
         const degrees = new Map<string, number>();
         for (const id of candidates.keys()) degrees.set(id, await degree(id));
@@ -427,7 +491,7 @@ export async function persistGraphRecords(
         // Absolute writes make replay idempotent even if the engine committed a
         // write whose response was lost. The final snapshot clears the journal.
         if (Buffer.byteLength(JSON.stringify(pending), "utf8") > journalLimit) {
-          if (size > 1) return null;
+          if (size > 1 && !atomic) return null;
           throw new Error("Graph reconciliation batch exceeds the 8 MiB state payload budget; reduce graph record size");
         }
         for (const publish of publications) await publish();
@@ -441,6 +505,7 @@ export async function persistGraphRecords(
         return next;
       });
       if (committed) { snapshot = committed; return; }
+      if (atomic) throw Error("Cannot split an atomic graph mutation");
       // Planning has not published a header. Retry the two smaller batches
       // against the last acknowledged snapshot and count each input once.
       Object.assign(result, counts);

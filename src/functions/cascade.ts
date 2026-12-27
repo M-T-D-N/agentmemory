@@ -1,9 +1,9 @@
 import { expandSources, protectedSources, querySourcePage } from "../state/graph-provenance.js";
-import { partitionRoot, pinProjectGraph, projectScoped, recoverProjectGraph } from "../state/graph-project.js";
+import { partitionRoot, pinProjectGraph, projectCascadeEpoch, projectScoped, recoverProjectGraph } from "../state/graph-project.js";
 import { createHash } from "node:crypto";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { withReentrantKeyedLock } from "../state/keyed-mutex.js";
-import { cascadeReset, generationMatches, getGraphGeneration, graphReplacementPending, pinGraphState, pinGraphStateGeneration } from "../state/graph-generation.js";
+import { cascadeReset, publishedGeneration, getGraphGeneration, graphReplacementPending, pinGraphState, pinGraphStateGeneration } from "../state/graph-generation.js";
 import type { IIIClient } from "iii-sdk";
 import type { StateKV } from "../state/kv.js";
 import { collectAll } from "../state/kv.js";
@@ -41,7 +41,7 @@ export async function replayDeferredCascades(sdk: IIIClient, state: StateKV): Pr
 
 export function registerCascadeFunction(sdk: IIIClient, state: StateKV): void {
   sdk.registerFunction("mem::cascade-update", 
-    async (data: { supersededMemoryId: string; replay?: boolean; expectedRevision?: string }) => {
+    async (data: { supersededMemoryId: string; replay?: boolean; expectedRevision?: string; expectedProjectEpoch?: string }) => {
       if (!data || !data.supersededMemoryId || typeof data.supersededMemoryId !== "string") {
         return { success: false, error: "supersededMemoryId is required" };
       }
@@ -74,9 +74,13 @@ export function registerCascadeFunction(sdk: IIIClient, state: StateKV): void {
       let progressSaved = true;
       const progressKey = cascadeProgressKey(data.supersededMemoryId);
       let generation = await getGraphGeneration(kv);
+      let projectEpoch = data.expectedProjectEpoch;
       const sourceFingerprint = createHash("sha256").update(JSON.stringify(sourceIds)).digest("hex");
       const matchesCheckpoint = async (cp: GraphCascadeProgress | null) => {
         if (cp?.schema !== 1 || cp.sourceFingerprint !== sourceFingerprint) return false;
+        // A deferred first delivery may have captured its epoch before a purge
+        // but saved its obligation after the switch. Check even on this root.
+        if (partitioned && (cp.projectEpoch ?? "initial") !== projectEpoch) return false;
         if (cp.generation === generation) return cp.expectedRevision === undefined || cp.expectedRevision === revision;
         // Only cross-generation replay needs the reset boundary. A new
         // supersession can always save progress against its own generation,
@@ -84,14 +88,15 @@ export function registerCascadeFunction(sdk: IIIClient, state: StateKV): void {
         if (!data.replay || superseded.isLatest !== false || cp.expectedRevision !== revision ||
             cp.supersededMemoryId !== superseded.id) return false;
         const previous = partitionRoot(cp.generation, superseded.project);
-        if (previous === undefined) return false;
+        if (previous === undefined || (partitioned && (previous === await getGraphGeneration(root) ||
+            !await publishedGeneration(state, cp.generation, previous)))) return false;
         return await cascadeReset(pinGraphStateGeneration(root, previous)) === await cascadeReset(root);
       };
       const expired = {
         success: false, graphDeferred: true, progressSaved: false, retryable: false,
         graphReason: "Deferred cascade expired or belongs to a different graph generation or memory revision.",
       };
-      const isCurrentGeneration = async () => generationMatches(generation, await getGraphGeneration(state));
+      const isCurrentGeneration = async () => publishedGeneration(state, generation, await getGraphGeneration(state));
       const memoryLock = `mem:memory:${data.supersededMemoryId}`;
       const ownsRevision = async () => {
         const current = await kv.get<Memory>(KV.memories, data.supersededMemoryId);
@@ -110,7 +115,7 @@ export function registerCascadeFunction(sdk: IIIClient, state: StateKV): void {
         }
         if (reason === undefined) await kv.delete(KV.graphControl, progressKey);
         else await kv.set<GraphCascadeProgress>(KV.graphControl, progressKey, {
-          schema: 1, generation, sourceFingerprint, expectedRevision: revision, offset, reason,
+          schema: 1, generation, projectEpoch, sourceFingerprint, expectedRevision: revision, offset, reason,
           updatedAt: new Date().toISOString(), supersededMemoryId: data.supersededMemoryId,
         });
         return true;
@@ -119,6 +124,27 @@ export function registerCascadeFunction(sdk: IIIClient, state: StateKV): void {
       const updateProgress = (offset: number, reason?: string) =>
         withReentrantKeyedLock(memoryLock, () =>
           withReentrantKeyedLock("graph:persist", () => mutateProgress(offset, reason)));
+      const readEpoch = () => projectCascadeEpoch(state, superseded.project);
+      try {
+        projectEpoch = await readEpoch().catch(() => withReentrantKeyedLock("graph:persist", readEpoch));
+      } catch {
+        // Automatic callers cannot retry. Keep their captured epoch for replay
+        // without trusting it to mutate graph rows or replace existing progress.
+        const graphReason = "Cannot verify the project epoch. Retry after storage recovery.";
+        progressSaved = false;
+        if (!data.replay && sourceIds.length && data.expectedRevision === revision && projectEpoch &&
+            (projectEpoch === "initial" || /^[a-f0-9]{64}$/.test(projectEpoch))) {
+          progressSaved = await withReentrantKeyedLock(memoryLock, () =>
+            withReentrantKeyedLock("graph:persist", async () => {
+              if (await kv.get(KV.graphControl, progressKey)) return false;
+              return mutateProgress(0, graphReason);
+            })).catch(() => false);
+        }
+        return { success: false, graphDeferred: true, retryable: true, progressSaved, graphReason };
+      }
+      if (data.expectedProjectEpoch !== undefined && data.expectedProjectEpoch !== projectEpoch) {
+        return { success: true, skipped: true, retryable: false, graphReason: "Superseded graph partition changed" };
+      }
       let pending: GraphCascadeProgress | null;
       try {
         pending = await kv.get<GraphCascadeProgress>(KV.graphControl, progressKey);
@@ -160,17 +186,19 @@ export function registerCascadeFunction(sdk: IIIClient, state: StateKV): void {
                   // No graph work has run yet. Re-pin after ordinary publication,
                   // but never carry an old invalidation through an explicit reset.
                   const current = await pinGraphState(state);
-                  if (await cascadeReset(root) !== await cascadeReset(current) || !await ownsRevision()) return false;
+                  if ((partitioned && !await publishedGeneration(state, generation, await getGraphGeneration(root))) ||
+                      await cascadeReset(root) !== await cascadeReset(current) || !await ownsRevision()) return false;
                   root = current;
                   kv = partitioned ? await pinProjectGraph(current, superseded.project) : current;
                   generation = await getGraphGeneration(kv);
+                  if (projectEpoch !== await projectCascadeEpoch(state, superseded.project)) return false;
                   const other = await kv.get<GraphCascadeProgress>(KV.graphControl, progressKey);
                   if (other?.generation === generation) return matchesCheckpoint(other);
                 }
                 return mutateProgress(0, "Graph invalidation started.");
               }));
             if (!admitted) {
-              if (!await ownsRevision()) return expired;
+              if (data.expectedProjectEpoch !== undefined || !await ownsRevision()) return expired;
               return { success: false, graphDeferred: true, retryable: true, progressSaved: false,
                 graphReason: "Graph generation changed before invalidation. Retry on the published graph." };
             }

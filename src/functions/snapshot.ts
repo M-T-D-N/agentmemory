@@ -677,7 +677,12 @@ export function registerSnapshotFunction(
 
       restoring = true;
       try {
-        if (mode === "replace") return await replaceWithSnapshot(data.commitHash, data.force === true);
+        if (mode === "replace") {
+          // Serialize the undo capture as well as publication with manual
+          // project edits. A purge queued here must revalidate its preview.
+          const replace = () => replaceWithSnapshot(data.commitHash, data.force === true);
+          return await (projectScoped() ? withKeyedLock("graph:manual", replace) : replace());
+        }
         const kv = await pinGraphState(state);
         const archive = await readArchive(data.commitHash);
         // Schema-less snapshots predate full provenance and used bounded ingestion.

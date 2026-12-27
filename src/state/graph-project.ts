@@ -3,7 +3,7 @@ import { collectAll } from "./kv.js";
 import type { StateKV } from "./kv.js";
 import { getGraphScope } from "../config.js";
 import { KV } from "./schema.js";
-import { getGraphGeneration, pinGraphState, pinGraphStateGeneration } from "./graph-generation.js";
+import { fenceProjectEpoch, getGraphGeneration, notifyGraphGenerationChange, pinGraphState, pinGraphStateGeneration } from "./graph-generation.js";
 import { getGraphIndexStatus, initializeGraphIndex, recoverGraphIndex } from "./graph-retrieval-index.js";
 import { digest, expandCollectedSources, exportGraphSources, protectedSources } from "./graph-provenance.js";
 
@@ -29,7 +29,7 @@ export function partitionRoot(generation: string | null, project?: string): stri
   }
   const prefix = partitionPrefix(project);
   if (typeof generation !== "string" || !generation.startsWith(prefix)) return undefined;
-  const root = generation.slice(prefix.length);
+  const root = generation.slice(prefix.length).split(".")[0];
   return root === "legacy" ? null : root || undefined;
 }
 
@@ -43,7 +43,71 @@ export async function pinProjectGraph(state: StateKV, project?: string): Promise
     if (!current.startsWith(prefix)) throw Error("Mixed graph projects");
     return state;
   }
-  return pinGraphStateGeneration(state, prefix + (current ?? "legacy"));
+  const base = prefix + (current ?? "legacy");
+  const epoch = await state.get<string>(KV.graphControl, "epoch:" + base);
+  if (epoch != null && !/^[a-f0-9]{64}$/.test(epoch)) throw Error("Invalid project generation");
+  return pinGraphStateGeneration(state, epoch ? base + "." + epoch : base);
+}
+
+const cascadeKey = (project: string) => "cascade-project:" + digest(project);
+
+// The physical root changes on ordinary replacements too. Keep one pointer
+// per project so a delayed cascade need not walk every intervening root.
+export async function projectCascadeEpoch(state: StateKV, project?: string) {
+  if (!projectScoped() || !isGraphProject(project)) return undefined;
+  const marker = await state.get<{base: string; previous: string}>(KV.graphControl, cascadeKey(project));
+  if (marker == null) return "initial";
+  if (!marker.base?.startsWith(partitionPrefix(project))) throw Error("Invalid cascade project marker");
+  const epoch = await state.get<string>(KV.graphControl, "epoch:" + marker.base) ?? marker.previous;
+  if (epoch !== "initial" && !/^[a-f0-9]{64}$/.test(epoch)) throw Error("Invalid cascade project epoch");
+  return epoch;
+}
+
+const PREVIOUS_EPOCH = "edit-previous-epoch";
+
+// Follow only published predecessors of this project in this root. A retry
+// can repair a lost audit acknowledgement, never restore a purged record.
+export async function graphEditReceipt(partition: StateKV, key: string) {
+  const generation = await getGraphGeneration(partition);
+  const base = generation?.split(".")[0];
+  const seen = new Set<string>();
+  let view = partition;
+  while (true) {
+    const receipt = await view.get<string>(KV.graphMembership, key);
+    if (receipt != null || !base?.startsWith("project-")) return receipt;
+    const prior = await view.get<string>(KV.graphMembership, PREVIOUS_EPOCH);
+    if (prior == null) return null;
+    if (typeof prior !== "string" || (prior !== base && !(prior.startsWith(base+".") &&
+        /^[a-f0-9]{64}$/.test(prior.slice(base.length+1)))) || seen.has(prior)) throw Error("Invalid project receipt history");
+    seen.add(prior);
+    view = pinGraphStateGeneration(partition, prior);
+  }
+}
+
+// Publish a fresh, empty partition and its completion receipt in one pointer switch.
+// An interrupted initialization leaves the old project and every sibling reachable.
+export async function purgeProject(state: StateKV, project: string, receipt: {key: string; input: string}) {
+  if (!projectScoped()) throw Error("Project scope required");
+  const current = await projectGraph(state, project);
+  const previous = (await getGraphGeneration(current))!;
+  const base = previous.split(".")[0];
+  const epoch = digest(receipt);
+  const fresh = pinGraphStateGeneration(state, base + "." + epoch);
+  await initializeGraphIndex(fresh, { status: "ready" });
+  await fresh.set(KV.graphMembership, PREVIOUS_EPOCH, previous);
+  await fresh.set(KV.graphMembership, receipt.key, receipt.input);
+  await fenceProjectEpoch(state, base.slice(partitionPrefix(project).length), epoch);
+  // Until the epoch switch commits, even a restarted reader observes the
+  // last successful purge (possibly in a different root).
+  await state.set(KV.graphControl, cascadeKey(project), { base, previous: await projectCascadeEpoch(state, project) });
+  const key = "epoch:" + base;
+  try {
+    await state.set(KV.graphControl, key, epoch);
+  } catch (error) {
+    // A lost acknowledgement bypasses StateKV's post-write notification.
+    if (await state.get(KV.graphControl, key) === epoch) await notifyGraphGenerationChange(state, KV.graphControl, key);
+    throw error;
+  }
 }
 
 export async function recoverProjectGraph(partition: StateKV): Promise<void> {
@@ -79,7 +143,7 @@ export async function writeGraph(state: StateKV, nodes: GraphNode[], edges: Grap
   const kv = await validateProject(state, nodes, edges);
   if (!projectScoped()) return kv;
   const project = (nodes[0]?.project ?? edges[0]?.project)!;
-  const root = (await getGraphGeneration(kv))!.slice(partitionPrefix(project).length);
+  const root = (await getGraphGeneration(kv))!.slice(partitionPrefix(project).length).split(".")[0];
   const key = "partition:" + root + ":" + digest(projectKey(project));
   const registered = await kv.get<string>(KV.graphControl, key);
   if (registered == null) await kv.set(KV.graphControl, key, project);
@@ -99,7 +163,7 @@ export async function isRegisteredPartition(kv: StateKV, project: string): Promi
   const hash = digest(projectKey(project));
   const prefix = partitionPrefix(project);
   if (!generation?.startsWith(prefix)) throw Error("Unexpected project generation");
-  return await kv.get(KV.graphControl, "partition:" + generation.slice(prefix.length) + ":" + hash) != null;
+  return await kv.get(KV.graphControl, directoryPrefix(partitionRoot(generation, project) ?? null) + hash) != null;
 }
 
 async function* partitionsOf(root: StateKV) {
@@ -152,6 +216,14 @@ export async function collectGraphRows<T>(
     selected[i] = await expandCollectedSources(source, row, scope) as T;
   }
   return selected;
+}
+
+// A graphSync v2 peer understands evidence timestamps but may still union
+// sources that were explicitly removed, then acknowledge the checkpoint.
+export function requiresSourceRevisions(nodes: GraphNode[] = [], edges: GraphEdge[] = []): boolean {
+  const edited = (row: GraphNode | GraphEdge) => row.sourceRevisions !== undefined ||
+    row.sourceAdditions !== undefined || row.retiredSourceAdditions !== undefined;
+  return nodes.some(edited) || edges.some(edited);
 }
 
 // Legacy receivers can acknowledge these rows without applying their independent revisions.

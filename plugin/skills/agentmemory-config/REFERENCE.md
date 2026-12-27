@@ -221,7 +221,7 @@ Options:
   --help, -h         Show this help
   --verbose, -v      Show engine stderr, boot log, and diagnostic info
   --reset            Wipe ~/.agentmemory/preferences.json and re-run onboarding
-  --tools all|core   all (default) lists up to 54 tools with AGENTMEMORY_SLOTS=true.
+  --tools all|core   all (default) lists up to 55 tools with AGENTMEMORY_SLOTS=true.
                      core lists 9 essentials.
   --no-engine        Skip auto-starting iii-engine
   --port <N>         Override REST port (default: 3111). Viewer (N+2) and

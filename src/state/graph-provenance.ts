@@ -12,6 +12,66 @@ export const pageLimit = 65536;
 export const journalLimit = 8388608;
 export const allSources = () => getGraphProvenance() === "all";
 export const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+// Bound active priority, not replay history. Each displaced source needs its
+// greatest clock until a newer addition wins, even across delayed batches.
+export function mergeAdditions(prior: Row, incoming: Pick<Row,"sourceAdditions" | "retiredSourceAdditions">,
+  liveIds?: Iterable<string>, previous?: ReadonlySet<string>) {
+  const combine = (field: "sourceAdditions" | "retiredSourceAdditions") => {
+    const ledger = { ...prior[field] };
+    for (const [key, at] of Object.entries(incoming[field] ?? {})) ledger[key] = Math.max(ledger[key] ?? 0, at);
+    return ledger;
+  };
+  const active = combine("sourceAdditions");
+  const retired = combine("retiredSourceAdditions");
+  // A full-provenance relay can carry many pages. Track only receipt keys
+  // and reuse the caller's previous-ID set instead of hashing every ID twice.
+  const live = liveIds && new Set<string>();
+  const priorLive = new Set<string>();
+  const wanted = Object.keys(active).length;
+  if (live && liveIds && wanted) {
+    const priorIds = previous ?? new Set(prior.sourceObservationIds ?? []);
+    for (const id of liveIds) {
+      const key = digest(id);
+      if (active[key] === undefined) continue;
+      live.add(key);
+      if (priorIds.has(id)) priorLive.add(key);
+      if (live.size === wanted) break;
+    }
+  }
+  // Classify before applying the cap. Only a newer manual addition
+  // can supersede a retirement, even when the old ID reappears in a batch.
+  for (const [key, at] of Object.entries(active)) {
+    // Retirement describes the sender's window, not a retraction. Preserve
+    // local manual priority while remembering the greatest observed clock.
+    if (priorLive.has(key) && prior.sourceAdditions?.[key] !== undefined) {
+      active[key] = Math.max(at, retired[key] ?? 0);
+      delete retired[key];
+    } else if ((live && !live.has(key)) || (retired[key] ?? -1) >= at) {
+      retired[key] = Math.max(retired[key] ?? 0, at);
+      delete active[key];
+    } else delete retired[key];
+  }
+  const ranked = (ledger: Record<string, number>) => Object.entries(ledger)
+    .sort(([a,x],[b,y]) => y - x || (a < b ? -1 : a > b ? 1 : 0));
+  const entries = ranked(active);
+  for (const [key, at] of entries.slice(32)) retired[key] = at;
+  return {
+    sourceAdditions: Object.fromEntries(entries.slice(0,32)),
+    retiredSourceAdditions: Object.keys(retired).length ? retired : undefined,
+  };
+}
+export const sourceIsActive = (revisions: Row["sourceRevisions"], id: string) =>
+  !revisions || (revisions[digest(id)] ?? 0) % 2 === 0;
+
+// Input is ordered, unique and already excludes retracted IDs. Prefer
+// explicit corrections over incidental evidence when the window is full.
+export function boundedEvidence(ids: string[], revisions: Row["sourceRevisions"], limit: number): string[] {
+  if (ids.length <= limit) return ids;
+  if (!revisions) return ids.slice(-limit);
+  const ordinary: string[] = [], explicit: string[] = [];
+  for (const id of ids) (revisions[digest(id)] !== undefined ? explicit : ordinary).push(id);
+  return ordinary.concat(explicit).slice(-limit);
+}
 const kind = (row: Row) => "sourceNodeId" in row ? "edge" : "node";
 const address = (row: Row) => digest([row.project ?? "", kind(row), row.id]);
 const keyFor = (ref: GraphSourceRef, index: number) => [ref.address, ref.generation, index].join(":");

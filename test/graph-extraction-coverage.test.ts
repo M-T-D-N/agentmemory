@@ -14,6 +14,7 @@ import {
 import { GRAPH_BUILD_BUDGET_MS, persistGraphDelta, registerGraphFunction, type GraphBuildResult, type GraphExtractResult } from "../src/functions/graph.js";
 import { registerEventTriggers } from "../src/triggers/events.js";
 import { persistGraphRecords } from "../src/state/graph-ingestion.js";
+import { projectGraph } from "../src/state/graph-project.js";
 import { initializeGraphIndex } from "../src/state/graph-retrieval-index.js";
 import { KV } from "../src/state/schema.js";
 import type { CompressedObservation, GraphCoverage, GraphEdge, GraphNode, GraphQueryResult, GraphSnapshot } from "../src/types.js";
@@ -28,7 +29,7 @@ const answer = (name: string) => `<entities><entity type="concept" name="${name}
 const bytes = (text: string) => Buffer.byteLength(text, "utf8");
 
 async function setup() {
-  const { kv, calls } = createGraphIndexState();
+  const { kv, calls, intercept } = createGraphIndexState();
   await initializeGraphIndex(kv, { status: "ready" });
   const handlers = new Map<string, (data?: unknown) => Promise<unknown>>();
   const triggered: Array<{ id: string; payload: unknown }> = [];
@@ -48,7 +49,7 @@ async function setup() {
     for (const row of rows) await kv.set(KV.observations(sessionId), row.id, { ...row, sessionId });
   };
   const prompts = () => compress.mock.calls.map(([, prompt]) => prompt);
-  return { kv, calls, sdk, handlers, triggered, compress, call, add, prompts };
+  return { kv, calls, intercept, sdk, handlers, triggered, compress, call, add, prompts };
 }
 
 beforeEach(() => vi.stubEnv("GRAPH_EXTRACTION_ENABLED", "true"));
@@ -283,6 +284,95 @@ describe("a session that stops after every turn", () => {
 });
 
 describe("mem::graph-build", () => {
+  it.each(["same","other","covered"])("rewinds before an earlier session purged by a later batch (%s)",async phase=>{
+    vi.stubEnv("AGENTMEMORY_GRAPH_SCOPE","project");
+    const {kv,add,call,compress}=await setup();
+    await add("s0",[]);
+    await add("s1",[observation("earlier")]);
+    await add("s2",[observation("later")]);
+    const same=phase==="same";
+    if (!same) await kv.set(KV.sessions,"s2",{id:"s2",project:"q"});
+    if (phase==="covered") await call("mem::graph-extract",{sessionId:"s1"});
+    else compress.mockResolvedValueOnce(answer("earlier"));
+    let dropped=false;
+    compress.mockImplementationOnce(async()=>{
+      const request={operation:"purge-project",project:"p"};
+      const {fingerprint}=await call<{fingerprint:string}>("mem::graph-edit",request);
+      dropped=(await call<{success:boolean}>("mem::graph-edit",{...request,fingerprint,dryRun:false,requestId:"drop"})).success;
+      return answer("later");
+    });
+    const first=await call<GraphBuildResult>("mem::graph-build");
+    expect(dropped).toBe(true);
+    expect(first).toMatchObject({success:false,truncated:true,cursor:"s0",remainingSessions:2,batches:0,nodes:0});
+    const current=await projectGraph(kv,"p");
+    expect(await current.get(KV.graphCoverage,"s1")).toBeNull();
+    expect(await call("mem::graph-build",{cursor:first.cursor})).toMatchObject({success:true,remainingSessions:0,batches:same?2:1});
+    expect(await current.get(KV.graphCoverage,"s1")).toMatchObject({observations:{earlier:{llm:true}}});
+  });
+
+  it("keeps a covered session retryable when the partition check fails",async()=>{
+    vi.stubEnv("AGENTMEMORY_GRAPH_SCOPE","project");
+    const {add,call,intercept}=await setup();
+    await add("s0",[]);
+    await add("s1",[observation("a")]);
+    expect(await call("mem::graph-extract",{sessionId:"s1"})).toMatchObject({success:true});
+    let readCoverage=false;
+    intercept(async(fn,p)=>{
+      if (fn!=="state::get") return;
+      if (p.scope.startsWith(KV.graphCoverage) && p.key==="s1") readCoverage=true;
+      if (readCoverage && p.scope===KV.graphControl && p.key.startsWith("epoch:")) {
+        intercept();
+        throw Error("epoch unavailable");
+      }
+    });
+    expect(await call("mem::graph-build")).toMatchObject({success:false,truncated:true,cursor:"s0",remainingSessions:1});
+    expect(await call("mem::graph-build",{cursor:"s0"})).toMatchObject({success:true,batches:0});
+  });
+
+  it.each(["provider", "empty", "audit", "covered", "sibling"])("checks the live project before advancing a build during purge (%s)", async phase => {
+    vi.stubEnv("AGENTMEMORY_GRAPH_SCOPE", "project");
+    const {kv, add, call, compress, intercept} = await setup();
+    await add("s0", []);
+    await add("s1", [observation("source", {files:[]})]);
+    if (phase === "covered") await call("mem::graph-extract", { sessionId:"s1" });
+    const original = await projectGraph(kv, "p");
+    const request = {operation:"purge-project", project: phase === "sibling" ? "q" : "p"};
+    let dropped = false;
+    const purge = async () => {
+      const {fingerprint} = await call<{fingerprint:string}>("mem::graph-edit", request);
+      const result = await call<{success:boolean}>("mem::graph-edit", {...request, fingerprint, dryRun:false, requestId:"drop"});
+      dropped = result.success;
+    };
+    if (phase === "audit" || phase === "covered") {
+      intercept(async (fn, p) => {
+        if (phase === "audit" ? fn !== "state::set" || p.value?.functionId !== "mem::graph-extract"
+          : fn !== "state::get" || !p.scope.startsWith(KV.graphCoverage) || p.key !== "s1") return;
+        intercept();
+        await purge();
+      });
+    } else {
+      compress.mockImplementationOnce(async () => {
+        await purge();
+        return phase === "empty" ? "<entities></entities>" : answer("before");
+      });
+    }
+    const first = await call<GraphBuildResult>("mem::graph-build");
+    expect(dropped).toBe(true);
+    if (phase === "sibling") {
+      expect(first).toMatchObject({success:true, batches:1, remainingSessions:0});
+      expect(await original.get(KV.graphCoverage,"s1")).toBeTruthy();
+      return;
+    }
+    expect.soft(first).toMatchObject({success:false, batches:0, nodes:0, truncated:true, remainingSessions:1, cursor:"s0"});
+    if (phase === "provider") expect.soft(await original.list(KV.graphNodes)).toEqual([]);
+    if (phase !== "covered") expect.soft(await original.get(KV.graphCoverage,"s1")).toBeNull();
+    const current = await projectGraph(kv, "p");
+    expect(await current.get(KV.graphCoverage,"s1")).toBeNull();
+    expect(await call("mem::graph-build", {cursor:first.cursor})).toMatchObject({success:true, batches:1, remainingSessions:0});
+    expect(await current.get(KV.graphCoverage,"s1")).toMatchObject({observations:{source:{llm:true}}});
+    expect(await call("mem::graph-build")).toMatchObject({success:true,batches:0});
+  });
+
   it("stops at its budget, reports what is left and continues on the next call", async () => {
     const { call, add, compress, prompts } = await setup();
     for (const id of ["s1", "s2", "s3"]) await add(id, [observation(`${id}-a`)]);

@@ -1,3 +1,4 @@
+import { graphEditPayload } from "./graph-edit-arguments.js";
 import type { IIIClient } from "iii-sdk";
 import type { HttpRequest } from "@iii-dev/helpers/http";
 import type { StateKV } from "../state/kv.js";
@@ -11,7 +12,7 @@ import { getAllTools, getVisibleTools } from "./tools-registry.js";
 import { parseSearchExpansionIds } from "./search-arguments.js";
 import { EVIDENCE_BUDGET_ERROR, invalidEvidenceBudget } from "../functions/recall-evidence.js";
 import { parseSessionArguments } from "./session-arguments.js";
-import { normalizeRememberFields, normalizeStringList as parseCsvList, rememberFieldsError } from "./remember-arguments.js";
+import { verificationFields, normalizeRememberFields, normalizeStringList as parseCsvList, rememberFieldsError } from "./remember-arguments.js";
 import { isSearchLayer } from "../state/search-layer.js";
 import { insightHttpResponse } from "../state/insight-response.js";
 import { authorizedWorkspace } from "../functions/workspace.js";
@@ -249,6 +250,7 @@ export function registerMcpEndpoints(
               content: args.content,
               type,
               ...normalizeRememberFields(args),
+              ...verificationFields(args),
               ...(project !== undefined && { project }),
               ...(saveAgentId !== undefined && { agentId: saveAgentId }),
               ...(proxyAgentId !== undefined && { callerAgentId: proxyAgentId }),
@@ -256,6 +258,7 @@ export function registerMcpEndpoints(
             return {
               status_code: 200,
               body: {
+                ...((result as { success?: boolean })?.success === false && { isError: true }),
                 content: [{ type: "text", text: JSON.stringify(result) }],
               },
             };
@@ -544,6 +547,15 @@ export function registerMcpEndpoints(
             }
           }
 
+          case "memory_graph_edit": {
+            const result = await sdk.trigger<{[key:string]: unknown}, {success:boolean}>({
+              function_id: "mem::graph-edit", payload: graphEditPayload(args),
+            });
+            return { status_code: 200, body: {
+              ...(!result.success && { isError: true }),
+              content: [{ type: "text", text: JSON.stringify(result) }],
+            } };
+          }
           case "memory_graph_query": {
             const error = graphInputError(args);
             if (error) return {
@@ -1249,8 +1261,12 @@ export function registerMcpEndpoints(
               tags: lessonTags,
               source: "manual",
               sourceIds: lessonSourceIds,
+              ...verificationFields(args),
             } });
-            return { status_code: 200, body: { content: [{ type: "text", text: JSON.stringify(lessonSaveResult, null, 2) }] } };
+            return { status_code: 200, body: {
+              ...((lessonSaveResult as { success?: boolean })?.success === false && { isError: true }),
+              content: [{ type: "text", text: JSON.stringify(lessonSaveResult, null, 2) }],
+            } };
           }
 
           case "memory_lesson_recall": {

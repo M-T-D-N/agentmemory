@@ -160,7 +160,13 @@ export type ObservationType =
   | "image"
   | "other";
 
+export interface ObservationRef {
+  sessionId: string;
+  observationId: string;
+}
+
 export interface Memory {
+  observationRefs?: ObservationRef[];
   id: string;
   createdAt: string;
   updatedAt: string;
@@ -507,7 +513,16 @@ export type GraphNodeType =
 
 export interface GraphSourcePage { ids: string[]; next: string }
 export interface GraphSourceRef { tree?: true; address: string; generation: string; total: number; pages: number; hash: string }
-export interface GraphNode {
+interface GraphSourceEdits {
+  /** Recent manual additions by source digest. These do not pin extraction slots. */
+  sourceAdditions?: Record<string, number>;
+  /** Replay high-water mark for each displaced manual source digest. */
+  retiredSourceAdditions?: Record<string, number>;
+  /** Presence enables citation merging. Only replacements and retractions get entries.
+   * Zero marks a first replacement. Odd removes a link, positive even explicitly restores it. */
+  sourceRevisions?: Record<string, number>;
+}
+export interface GraphNode extends GraphSourceEdits {
   /** Discovery time for additional evidence, independent of node revisions. */
   evidenceUpdatedAt?: string;
   sourceRef?: GraphSourceRef;
@@ -541,7 +556,7 @@ export type GraphEdgeType =
   | "located_in"
   | "succeeded_by";
 
-export interface GraphEdge {
+export interface GraphEdge extends GraphSourceEdits {
   updatedAt?: string;
   /** Discovery time for additional evidence, never used to order edge revisions. */
   evidenceUpdatedAt?: string;
@@ -633,6 +648,7 @@ export interface GraphRetrievalIndexRecord {
 export interface GraphCascadeProgress {
   schema: 1;
   generation: string | null;
+  projectEpoch?: string;
   sourceFingerprint: string;
   expectedRevision?: string;
   offset: number;
@@ -868,6 +884,7 @@ export interface AuditEntry {
     | "slot_create"
     | "slot_delete"
     | "slot_reflect"
+    | "graph_edit"
     | "graph_compact"
     | "graph_index_migrate"
     | "audit_migrate"
@@ -1090,6 +1107,9 @@ export interface Crystal {
 }
 
 export interface Lesson {
+  observationRefs?: ObservationRef[];
+  /** Labels copied from verified addresses, not independent record links. */
+  derivedObservationIds?: string[];
   id: string;
   content: string;
   context: string;

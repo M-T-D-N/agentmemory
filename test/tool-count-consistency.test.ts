@@ -9,7 +9,7 @@ vi.mock("../src/logger.js", () => ({
 import { getAllTools, ESSENTIAL_TOOLS } from "../src/mcp/tools-registry.js";
 
 const ROOT = join(import.meta.dirname, "..");
-const EXPECTED_TOOL_COUNT = 54;
+const EXPECTED_TOOL_COUNT = 55;
 
 function readText(relativePath: string): string {
   return readFileSync(join(ROOT, relativePath), "utf-8");
@@ -50,6 +50,10 @@ describe("Tool count consistency", () => {
     expect(readText("README.md")).toContain(`${skillCount} skills`);
     expect(readText("AGENTS.md")).toContain(`12 hooks, ${skillCount} skills`);
     expect(readText("plugin/plugin.json")).toContain(`${skillCount} skills`);
+  });
+
+  it("publishes the current tool count in the OpenCode shield URL", () => {
+    expect(readText("plugin/opencode/README.md")).toContain(`/badge/MCP-${EXPECTED_TOOL_COUNT}_tools-`);
   });
 
   it("INSTALL_FOR_AGENTS.md names the real core tool set", () => {

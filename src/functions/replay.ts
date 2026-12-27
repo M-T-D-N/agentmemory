@@ -142,11 +142,15 @@ async function deriveCrystalAndLessons(
         if (existing) {
           const existingSources = existing.sourceIds || [];
           const existingTags = existing.tags || [];
-          const newEvidence = !existingSources.includes(sessionId);
+          const alreadyLinked = existingSources.includes(sessionId);
+          const newEvidence = !alreadyLinked || existing.derivedObservationIds?.includes(sessionId);
           if (newEvidence || !existingTags.includes("auto-import")) {
             const merged: Lesson = {
               ...existing,
-              sourceIds: newEvidence ? [...existingSources, sessionId] : existingSources,
+              sourceIds: alreadyLinked ? existingSources : [...existingSources, sessionId],
+              ...(existing.derivedObservationIds && {
+                derivedObservationIds: existing.derivedObservationIds.filter(id => id !== sessionId),
+              }),
               tags: existingTags.includes("auto-import") ? existingTags : [...existingTags, "auto-import"],
               reinforcements: existing.reinforcements || 0,
               updatedAt: createdAt,

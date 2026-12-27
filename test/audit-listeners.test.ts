@@ -25,6 +25,35 @@ afterEach(() => {
 });
 
 describe("audit listeners", () => {
+  it.each(["committed","missing","mismatch"])("checks the exact audit after a lost acknowledgement (%s)", async outcome => {
+    const kv = memoryKV();
+    const identity = {id:"aud_stable",timestamp:"2026-01-15T00:00:00Z"};
+    const listener = vi.fn();
+    cleanups.push(addAuditListener(listener));
+    const write = kv.set;
+    const set = vi.spyOn(kv,"set").mockImplementation(async (scope,key,value) => {
+      if (key!==identity.id) return write(scope,key,value);
+      if (outcome!=="missing") {
+        const copy = JSON.parse(JSON.stringify(value));
+        if (outcome==="mismatch") copy.details.requestId = "other";
+        await write(scope,key,copy);
+      }
+      throw Error("reply lost");
+    });
+    const save = () => recordAudit(kv as never,"graph_edit","mem::graph-edit",["n"],{requestId:"one"},undefined,undefined,identity);
+    if (outcome!=="committed") {
+      await expect(save()).rejects.toThrow("reply lost");
+      expect(listener).not.toHaveBeenCalled();
+      return;
+    }
+    await expect(save()).rejects.toThrow("reply lost");
+    expect(listener).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(identity));
+    set.mockClear();
+    await expect(save()).resolves.toMatchObject(identity);
+    expect(set).not.toHaveBeenCalled();
+    expect(listener).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(identity));
+  });
+
   it("delivers each entry to the viewer slot and every added listener until it unsubscribes", async () => {
     const viewer: string[] = [];
     const sink: string[] = [];

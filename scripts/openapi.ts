@@ -2,6 +2,7 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import ts from "typescript";
 import { z } from "zod";
+import { GRAPH_EDIT_TOOLS } from "../src/mcp/tools-registry.js";
 import { input as workspaceInput } from "../src/functions/workspace-schema.js";
 
 type Role = "body" | "query" | "either";
@@ -621,6 +622,19 @@ function fieldTypes(field: Field): Set<JsonType> {
 }
 
 function fieldSchema(field: Field, path: string, name: string): Record<string, unknown> {
+  if (path === "/agentmemory/remember" || path === "/agentmemory/lessons") {
+    if (name === "verifySources") return { type: "boolean" };
+    if (name === "observationRefs") return {
+      type: "array", minItems: 1, maxItems: 50,
+      items: {
+        type: "object", additionalProperties: false, required: ["sessionId", "observationId"],
+        properties: {
+          sessionId: { type: "string", minLength: 1 },
+          observationId: { type: "string", minLength: 1 },
+        },
+      },
+    };
+  }
   if (path === "/agentmemory/cascade-update" && name === "expectedRevision") {
     return {
       type: "string", pattern: "^[0-9a-f]{64}$",
@@ -863,6 +877,11 @@ export function buildOpenApi({ srcDir, readme, version }: OpenApiSource): Record
     }));
     if (isMcp) {
       if (route.method === "POST") operation.requestBody = mcpRequestBody(index);
+    } else if (route.functionId === "api::graph-edit") {
+      operation.requestBody = {
+        required: true,
+        content: { "application/json": { schema: GRAPH_EDIT_TOOLS[0].inputSchema } },
+      };
     } else if (route.functionId === "api::workspace") {
       operation.requestBody = {
         required: true,

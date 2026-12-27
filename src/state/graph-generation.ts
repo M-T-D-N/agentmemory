@@ -51,7 +51,7 @@ export function setGraphGenerationListener(listener: typeof onGraphChange): void
 // The engine's legacy scope subscriptions cannot follow a rotated namespace.
 export async function notifyGraphGenerationChange(kv: StateKV, scope: string, key: string): Promise<void> {
   if (!onGraphChange) return;
-  const kind: GraphChange | undefined = scope === CONTROL_SCOPE && key === CONTROL_KEY ? "reset"
+  const kind: GraphChange | undefined = scope === CONTROL_SCOPE && (key === CONTROL_KEY || key.startsWith("epoch:project-")) ? "reset"
     : scope.startsWith(`${KV.graphSnapshot}:generation:`) ? "snapshot"
     : scope.startsWith(`${KV.graphNodes}:generation:`) ? "nodes"
     : scope.startsWith(`${KV.graphEdges}:generation:`) ? "edges" : undefined;
@@ -61,8 +61,12 @@ export async function notifyGraphGenerationChange(kv: StateKV, scope: string, ke
     () => notifyGraphGenerationChange(kv, scope, key), scope)) return;
   if (afterKeyedLock("graph:viewer-events", () => notifyGraphGenerationChange(kv, scope, key), scope)) return;
   try {
-    const current = await generation(kv);
-    if (kind !== "reset" && !generationMatches(scope.slice(scope.lastIndexOf(":generation:") + 12), current)) return;
+    const raw = await kv.get<unknown>(CONTROL_SCOPE, CONTROL_KEY);
+    const current = decodeGraphRoot(raw);
+    // The compatibility fence precedes the commit. Only the subsequent
+    // epoch switch should invalidate viewers, including on a failed purge.
+    if (scope === CONTROL_SCOPE && key === CONTROL_KEY && typeof raw === "string" && raw.startsWith("epoch-v1:")) return;
+    if (kind !== "reset" && !await publishedGeneration(kv, scope.slice(scope.lastIndexOf(":generation:") + 12), current)) return;
     await pinned.exit(() => onGraphChange!(kind));
   } catch {
     // Viewer delivery must not turn a committed state write into a failed mutation.
@@ -84,17 +88,42 @@ export function generationMatches(pinned: string | null, root: string | null): b
   return pinned?.startsWith("project-") ? pinned.endsWith("-" + (root ?? "legacy")) : pinned === root;
 }
 
+// A project purge switches only its epoch. Comparing the root alone would
+// reject the new partition while still accepting readers of the retired one.
+export async function publishedGeneration(kv: StateKV, pinned: string | null, root: string | null): Promise<boolean> {
+  if (!pinned?.startsWith("project-")) return pinned === root;
+  const base = pinned.split(".")[0];
+  if (!generationMatches(base, root)) return false;
+  const epoch = await kv.get<string>(KV.graphControl, "epoch:" + base);
+  return pinned === (epoch == null ? base : base + "." + epoch);
+}
+
 export function pinGraphStateGeneration(kv: StateKV, id: string | null): StateKV {
   return graphView(views.get(kv)?.target ?? kv, id);
 }
 
-async function generation(kv: StateKV): Promise<string | null> {
-  const value = await kv.get<unknown>(CONTROL_SCOPE, CONTROL_KEY);
+// Earlier readers validate the root as a bare UUID and ignore epoch keys.
+// Once a partition rotates, make those readers fail closed on restart.
+export function decodeGraphRoot(value: unknown): string | null {
   if (value === null || value === undefined) return null;
+  const fence = typeof value === "string" && /^epoch-v1:([^:]+):[a-f0-9]{64}$/.exec(value);
+  if (fence) {
+    if (fence[1] === "legacy") return null;
+    value = fence[1];
+  }
   if (typeof value !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)) {
     throw new Error("Invalid graph generation");
   }
   return value;
+}
+
+export async function generation(kv: StateKV): Promise<string | null> {
+  return decodeGraphRoot(await kv.get<unknown>(CONTROL_SCOPE, CONTROL_KEY));
+}
+
+export async function fenceProjectEpoch(kv: StateKV, root: string, epoch: string) {
+  if (((await generation(kv)) ?? "legacy") !== root) throw Error("Project generation changed before purge");
+  await kv.set(CONTROL_SCOPE, CONTROL_KEY, "epoch-v1:" + root + ":" + epoch);
 }
 
 function physicalScope(scope: string, id: string | null): string {
@@ -169,6 +198,7 @@ export async function resetGraphGeneration(kv: StateKV, snapshot: unknown): Prom
 export async function prepareGraphGeneration<T>(kv: StateKV, initialize: (fresh: StateKV) => Promise<T>) {
   const pinnedState = await pinGraphState(kv);
   const { target, id: previous } = views.get(pinnedState)!;
+  const previousPointer = await target.get<unknown>(CONTROL_SCOPE, CONTROL_KEY) ?? null;
   const id = randomUUID();
   const fresh = graphView(target, id);
   const stage = { target, root: id, scopes: new Set<string>(), controlKeys: new Set<string>() };
@@ -207,7 +237,9 @@ export async function prepareGraphGeneration<T>(kv: StateKV, initialize: (fresh:
       throw error;
     }
   });
-  const current = async () => await generation(target) === previous;
+  // A project purge revises the control pointer without changing the UUID.
+  const current = async () => decodeGraphRoot(previousPointer) === previous &&
+    (await target.get<unknown>(CONTROL_SCOPE, CONTROL_KEY) ?? null) === previousPointer;
   return {
     result, current, discard,
     async publish() {

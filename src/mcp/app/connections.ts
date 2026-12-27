@@ -66,4 +66,12 @@ function relations(data: Fields) {
   return page("Related memories", entries, { noun: "memory" });
 }
 
-export const connections = { memory_graph_query: graph, memory_relations: relations } satisfies Record<string, Presenter>;
+function graphEdit(data: Fields, input: Fields): Page {
+  const status = data.success !== true ? "Rejected" : data.dryRun ? "Preview" : "Applied";
+  const message = data.success !== true ? text(data.error, "Edit failed") : text(data.fingerprint);
+  return page("Graph edit", [entry(text(data.operation, input.operation), status, {
+    body: message, group: text(input.project),
+  })], { noun: "operation", notice: data.physicalStorageRetained ? "Previous graph storage is retained." : "" });
+}
+
+export const connections = { memory_graph_edit: graphEdit, memory_graph_query: graph, memory_relations: relations } satisfies Record<string, Presenter>;

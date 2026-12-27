@@ -1,3 +1,4 @@
+import { verifiedWrite, type SourceOptions } from "./verify.js";
 import type { IIIClient } from "iii-sdk";
 import type { StateKV } from "../state/kv.js";
 import { KV, fingerprintId } from "../state/schema.js";
@@ -157,8 +158,8 @@ function decayLesson(lesson: Lesson, now: number, timestamp: string): DecayEvent
 }
 
 export function registerLessonsFunctions(sdk: IIIClient, kv: StateKV): void {
-  sdk.registerFunction("mem::lesson-save", 
-    async (data: {
+  sdk.registerFunction("mem::lesson-save",
+    verifiedWrite(kv, async (data: SourceOptions & {
       content: string;
       context?: string;
       confidence?: number;
@@ -171,28 +172,56 @@ export function registerLessonsFunctions(sdk: IIIClient, kv: StateKV): void {
         return { success: false, error: "content is required" };
       }
 
-      const sourceIds = normalizeLessonSourceIds(data.sourceIds);
-      if (!sourceIds) return { success: false, error: "invalid lesson sourceIds" };
+      const labels = normalizeLessonSourceIds(data.sourceIds);
+      if (!labels) return { success: false, error: "invalid lesson sourceIds" };
+      // Preserve explicit opaque labels. For an observation-only write the
+      // verified addresses supply the links shown in the lesson viewer.
+      const sourceIds = labels.length ? labels : data.observationRefs?.map(ref => ref.observationId) ?? [];
       const project = data.project || undefined;
       const context = typeof data.context === "string" ? data.context.trim() : "";
       const result = await withProjectLesson(kv, "direct", project, data.content, async (id, existing) => {
+        const refs = existing?.observationRefs ?? [];
+        const addedRefs = data.observationRefs?.filter(ref => !refs.some(old =>
+          old.sessionId === ref.sessionId && old.observationId === ref.observationId)) ?? [];
+        // A verified address survives eviction from the bounded source ID list.
+        // Free-form labels still count as new unless explicitly recorded.
+        const verifiedRetry = (id: string) => data.observationRefs?.some(ref =>
+          ref.observationId === id && refs.some(old => old.observationId === id && old.sessionId === ref.sessionId));
+        // Verifying an already credited observation ID adds its address,
+        // but an unrelated known label cannot account for a new observation.
         const repeated = sourceIds.length > 0 &&
-          sourceIds.every((id) => existing?.sourceIds?.includes(id));
+          sourceIds.every(id => existing?.sourceIds?.includes(id) || verifiedRetry(id)) &&
+          addedRefs.every(ref => existing?.sourceIds?.includes(ref.observationId) &&
+            !refs.some(old => old.observationId === ref.observationId));
         if (existing?.deleted && repeated) {
           return { success: true, action: "unchanged", deleted: true };
         }
 
         if (existing && !existing.deleted) {
           const indexedTextChanged = !!context && !existing.context;
-          if (repeated && !indexedTextChanged) {
+          // Lesson details link by label. A known observation may still
+          // need its first visible link or one that aged out of the list.
+          const missingLabel = sourceIds.some(id => !existing.sourceIds?.includes(id));
+          const derived = new Set(existing.derivedObservationIds);
+          const explicitLink = labels.some(id => derived.has(id));
+          if (addedRefs.length) existing.observationRefs = [...refs, ...addedRefs];
+          if (repeated && !indexedTextChanged && !addedRefs.length && !missingLabel && !explicitLink) {
             return { success: true, action: "unchanged", lesson: existing };
           }
           if (indexedTextChanged) existing.context = context;
+          if (missingLabel || explicitLink) {
+            if (!labels.length) {
+              for (const id of sourceIds) if (!existing.sourceIds?.includes(id)) derived.add(id);
+            } else for (const id of labels) derived.delete(id);
+            if (missingLabel) existing.sourceIds = mergeSourceIds(existing.sourceIds, sourceIds);
+            const retained = existing.sourceIds.filter(id => derived.has(id));
+            if (retained.length) existing.derivedObservationIds = retained;
+            else delete existing.derivedObservationIds;
+          }
           if (repeated) {
             existing.updatedAt = new Date().toISOString();
           } else {
             reinforceLesson(existing);
-            if (sourceIds.length) existing.sourceIds = mergeSourceIds(existing.sourceIds, sourceIds);
           }
           await kv.set(KV.lessons, existing.id, existing);
           lessonRecords.set(existing.id, existing);
@@ -231,6 +260,8 @@ export function registerLessonsFunctions(sdk: IIIClient, kv: StateKV): void {
           reinforcements: 0,
           source: data.source || "manual",
           sourceIds,
+          ...(!labels.length && sourceIds.length && { derivedObservationIds: sourceIds }),
+          ...(data.observationRefs && { observationRefs: data.observationRefs }),
           project,
           tags: data.tags || [],
           createdAt: now,
@@ -250,7 +281,7 @@ export function registerLessonsFunctions(sdk: IIIClient, kv: StateKV): void {
         return { success: true, action: "created", lesson };
       });
       return result ?? { success: false, error: "lesson ID belongs to a different project" };
-    },
+    }),
   );
 
   sdk.registerFunction("mem::lesson-recall", 

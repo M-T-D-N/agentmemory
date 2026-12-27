@@ -6341,12 +6341,12 @@
 
     var ID_KIND_LABELS = { memory: 'memory', lesson: 'lesson', action: 'action', crystal: 'crystal', observation: 'observation', node: 'graph node', session: 'session' };
 
-    function anyIdLink(id, label) {
+    function anyIdLink(id, label, sessionId) {
       var s = String(id || '');
-      var kind = idKind(s);
+      var kind = sessionId ? 'observation' : idKind(s);
       var text = esc(label || shortId(s));
       if (kind === 'observation') {
-        var sid = obsLocations[s];
+        var sid = sessionId || obsLocations[s];
         if (sid) return '<a class="entity-link" href="#sessions/' + encodeURIComponent(sid) + '?obs=' + encodeURIComponent(s) + '" title="Open observation ' + esc(s) + ' in session ' + esc(sid) + '">' + text + '</a>';
         return '<span class="entity-link" title="' + esc(s) + (sid === '' ? ' (no longer stored)' : ' (looking up its session)') + '" style="border-bottom-style:dashed;color:var(--ink-muted);">' + text + '</span>';
       }
@@ -7570,7 +7570,9 @@
       entityList('crystal').forEach(function(c) { if (c.sessionId === id) crystalIds[c.id] = true; });
       return sortByTimeDesc(entityList('lesson').filter(function(l) {
         if (l.deleted) return false;
-        return (l.sourceIds || []).some(function(src) { return src === id || crystalIds[src] || memIds[src]; });
+        return lessonSources(l).some(function(src) {
+          return typeof src === 'string' ? src === id || crystalIds[src] || memIds[src] : src.sessionId === id;
+        });
       }), ['updatedAt', 'createdAt']);
     }
 
@@ -8027,6 +8029,29 @@
       return '<li><span class="kind-tag">' + esc(ID_KIND_LABELS[kind] || 'record') + '</span>' + anyIdChip(id) + (text ? '<span class="src-text" title="' + esc(text) + '">' + esc(text) + '</span>' : '') + '</li>';
     }
 
+    // A verified observation belongs to a session. Its ID alone can also
+    // exist in another imported session, so avoid the global lookup.
+    function lessonSources(lesson) {
+      var refs = Array.isArray(lesson.observationRefs) ? lesson.observationRefs.filter(function(r) {
+        return r && typeof r.sessionId === 'string' && r.sessionId && typeof r.observationId === 'string' && r.observationId;
+      }) : [];
+      var linked = new Set(refs.map(function(r) { return r.observationId; }));
+      var labels = Array.isArray(lesson.sourceIds) ? lesson.sourceIds : [];
+      var derived = new Set(Array.isArray(lesson.derivedObservationIds) ? lesson.derivedObservationIds : []);
+      var sources = refs.slice();
+      labels.forEach(function(id) {
+        if (typeof id !== 'string') return;
+        if (!linked.has(id)) { sources.push(id); return; }
+        if (derived.has(id)) return;
+        var kind = idKind(id);
+        // Imported session IDs can have an observation prefix. Keep an
+        // explicit session source separate from its namesake observation.
+        if (kind === 'observation' && Object.hasOwn(store.entities.session, id)) sources.push({sessionId: id});
+        else if (kind && kind !== 'observation') sources.push(id);
+      });
+      return sources;
+    }
+
     function lessonRows() {
       var l = state.lessons;
       var search = String(l.search || '').trim().toLowerCase();
@@ -8057,7 +8082,8 @@
       var selected = state.lessons.selectedId === x.id;
       var html = '<tr class="lesson-row' + (selected ? ' row-select' : '') + (isFresh(x.id) ? ' fresh' : '') + '" data-action="select-lesson" data-lesson-id="' + esc(x.id) + '" role="button" tabindex="0" aria-expanded="' + (selected ? 'true' : 'false') + '" style="cursor:pointer;">';
       html += '<td style="max-width:0;width:100%;"><div class="mem-head clamp-2">' + esc(x.content) + '</div>' + (x.context ? '<div class="mem-excerpt">' + esc(x.context) + '</div>' : '');
-      html += '<div class="mem-chips">' + (x.project ? '<span class="mem-chip" style="cursor:default;">' + esc(x.project) + '</span>' : '') + '<span class="badge badge-' + (x.source === 'crystal' ? 'purple' : x.source === 'consolidation' ? 'yellow' : 'blue') + '">' + esc(x.source || 'manual') + '</span>' + ((x.sourceIds || []).length ? '<span>' + x.sourceIds.length + ' source' + (x.sourceIds.length === 1 ? '' : 's') + '</span>' : '') + '<span class="mob-only">' + pct + '% · ' + (x.reinforcements || 0) + ' uses</span></div></td>';
+      var sourceCount = lessonSources(x).length;
+      html += '<div class="mem-chips">' + (x.project ? '<span class="mem-chip" style="cursor:default;">' + esc(x.project) + '</span>' : '') + '<span class="badge badge-' + (x.source === 'crystal' ? 'purple' : x.source === 'consolidation' ? 'yellow' : 'blue') + '">' + esc(x.source || 'manual') + '</span>' + (sourceCount ? '<span>' + sourceCount + ' source' + (sourceCount === 1 ? '' : 's') + '</span>' : '') + '<span class="mob-only">' + pct + '% · ' + (x.reinforcements || 0) + ' uses</span></div></td>';
       html += '<td class="col-opt" style="white-space:nowrap;" title="Confidence ' + pct + '%"><div class="strength-bar"><div class="fill" style="width:' + pct + '%;background:' + confColor(pct) + '"></div></div> <span class="strength-num">' + pct + '%</span></td>';
       html += '<td class="col-opt" style="text-align:center;font-family:var(--font-mono);font-size:12px;">' + (x.reinforcements || 0) + '</td>';
       html += '<td class="col-opt">' + relTime(x.updatedAt || x.createdAt) + '</td>';
@@ -8094,14 +8120,25 @@
       html += '<dt>Id</dt><dd>' + idChip('lesson', x.id) + '</dd>';
       html += '<dt>Updated</dt><dd>' + relTime(x.updatedAt || x.createdAt) + '</dd>';
       html += '</dl></div>';
-      var src = x.sourceIds || [];
+      var src = lessonSources(x);
       html += '<div class="mem-section"><div class="mem-section-title">Sources ' + help('lessonSources') + '</div>';
       if (!src.length) {
         html += '<div class="empty-step-label">No sources recorded. This lesson was saved by hand without <code>sourceIds</code>. Link it to the session or memory it came from by saving it again with them; the lesson is strengthened and the sources are added:</div>' + cmdBlock(curlPost('lessons', { content: x.content, sourceIds: ['ses_...', 'mem_...'] }));
       } else {
-        var obs = src.filter(function(id) { return idKind(id) === 'observation'; });
+        var obs = src.filter(function(id) { return typeof id === 'string' && idKind(id) === 'observation'; });
         if (obs.length) locateObservations(obs);
-        html += '<ul class="src-list">' + src.slice(0, 30).map(sourceItemHtml).join('') + '</ul>' + (src.length > 30 ? '<div class="ses-foot">+' + (src.length - 30) + ' more</div>' : '');
+        var sourceList = function(items) {
+          return '<ul class="src-list">' + items.map(function(item) {
+            if (typeof item === 'string') return sourceItemHtml(item);
+            if (!item.observationId) return '<li><span class="kind-tag">session</span>' + idChip('session', item.sessionId) + '</li>';
+            return '<li><span class="kind-tag">observation</span><span class="id-chip">' +
+              anyIdLink(item.observationId, null, item.sessionId) + copyBtn(item.observationId, 'observation id') +
+              '</span><span class="src-text">' + esc(item.sessionId) + '</span></li>';
+          }).join('') + '</ul>';
+        };
+        html += sourceList(src.slice(0, 30));
+        if (src.length > 30) html += '<details><summary>Show ' + (src.length - 30) + ' more sources</summary>' +
+          sourceList(src.slice(30)) + '</details>';
       }
       html += '</div>';
       html += '<details style="margin-top:12px;"><summary style="cursor:pointer;font-size:11px;color:var(--ink-faint);font-family:var(--font-mono);">raw record</summary><pre class="gd-raw">' + esc(JSON.stringify(x, null, 2)) + '</pre></details>';

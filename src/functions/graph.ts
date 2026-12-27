@@ -1,8 +1,10 @@
+import { editGraph, type GraphEdit } from "./graph-edit.js";
+import { persistGraphRecords, type GraphIngestionOptions } from "../state/graph-ingestion.js";
 import { getGraphIndexStatus } from "../state/graph-retrieval-index.js";
 import { projectGraph, projectKey, projectScoped, writeGraph } from "../state/graph-project.js";
-import { allSources, expandSources, protectedSources, storeSources, planSources } from "../state/graph-provenance.js";
+import { allSources, boundedEvidence, expandSources, protectedSources, storeSources, planSources, sourceIsActive } from "../state/graph-provenance.js";
 import { backfillPromotedEdges, queryGraphIndex, type IndexedGraphQuery } from "./graph-index-query.js";
-import { isLegacyGraphState, pinGraphState, resetGraphGeneration } from "../state/graph-generation.js";
+import { generation, getGraphGeneration, isLegacyGraphState, pinGraphState, publishedGeneration, resetGraphGeneration } from "../state/graph-generation.js";
 import type { IIIClient } from "iii-sdk";
 import type {
   GraphNode,
@@ -257,7 +259,13 @@ async function applyDegreeDelta(
 
 export const MAX_GRAPH_SOURCE_OBSERVATIONS = 32;
 
-export function boundSources(existing: string[], incoming: string[]): string[] {
+export function boundSources(existing: string[], incoming: string[], revisions?: GraphNode["sourceRevisions"]): string[] {
+  // Extraction can replay corrected observations. Only an explicit edit
+  // can reinstate them, and they must not consume a bounded slot.
+  if (revisions) {
+    existing = existing.filter(id => sourceIsActive(revisions, id));
+    incoming = incoming.filter(id => sourceIsActive(revisions, id));
+  }
   const merged = new Set(existing);
   // Full history is append-only. Reordering old IDs shifts every sealed page.
   if (allSources()) {
@@ -268,7 +276,7 @@ export function boundSources(existing: string[], incoming: string[]): string[] {
     merged.delete(id);
     merged.add(id);
   }
-  return [...merged].slice(-MAX_GRAPH_SOURCE_OBSERVATIONS);
+  return boundedEvidence([...merged], revisions, MAX_GRAPH_SOURCE_OBSERVATIONS);
 }
 
 export function boundRecordSources<R extends object>(record: R): R {
@@ -287,6 +295,7 @@ function mergeNode(
     sourceObservationIds: boundSources(
       existing.sourceObservationIds ?? [],
       incoming.sourceObservationIds ?? [],
+      existing.sourceRevisions,
     ),
     properties: { ...existing.properties, ...incoming.properties },
     updatedAt: capturedAt,
@@ -300,6 +309,7 @@ function mergeEdge(existing: GraphEdge, incoming: GraphEdge): GraphEdge {
     sourceObservationIds: boundSources(
       existing.sourceObservationIds ?? [],
       incoming.sourceObservationIds ?? [],
+      existing.sourceRevisions,
     ),
   };
 }
@@ -318,11 +328,11 @@ function parseAttrs(raw: string): Record<string, string> {
 // mention that changes nothing, not even the order that trimming relies on, is
 // left alone.
 function addsNothing(
-  existing: { sourceObservationIds?: string[]; properties?: Record<string, unknown> },
+  existing: { sourceObservationIds?: string[]; properties?: Record<string, unknown>; sourceRevisions?: GraphNode["sourceRevisions"] },
   incoming: { sourceObservationIds?: string[]; properties?: Record<string, unknown> },
 ): boolean {
   const sources = existing.sourceObservationIds ?? [];
-  const merged = boundSources(sources, incoming.sourceObservationIds ?? []);
+  const merged = boundSources(sources, incoming.sourceObservationIds ?? [], existing.sourceRevisions);
   return merged.length === sources.length && merged.every((id, index) => id === sources[index]) &&
     Object.entries(incoming.properties ?? {}).every(([key, value]) => existing.properties?.[key] === value);
 }
@@ -484,17 +494,37 @@ export function extractGraphHeuristics(
   return { nodes, edges };
 }
 
+const PARTITION_CHANGED = "Graph partition changed during extraction. Retry the session on the published graph.";
+
+// A pinned view keeps resolving to its old generation after a purge. Compare
+// with the published control pointer while graph:persist excludes a switch.
+async function currentPartition(kv: StateKV) {
+  return publishedGeneration(kv, await getGraphGeneration(kv), await generation(kv));
+}
+
 export async function persistGraphDelta(
   kv: StateKV,
   rawNodes: GraphNode[],
   rawEdges: GraphEdge[],
+  options?: Pick<GraphIngestionOptions, "edit"> | readonly string[],
 ): Promise<{ newNodeCount: number; newEdgeCount: number }> {
   kv = await pinGraphState(kv);
   if (!rawNodes.length && !rawEdges.length) return { newNodeCount: 0, newEdgeCount: 0 };
   const nodes = rawNodes.map((node) => scrubRecord(node));
   const edges = rawEdges.map((edge) => scrubRecord(edge));
+  // Older callers may still pass a batch of observation IDs in position four.
+  if (options && "edit" in options && options.edit) {
+    const edit = options.edit;
+    // Manual changes already contain merged, verified rows. Use the recoverable
+    // ingestion path so index, snapshot and request receipt advance together.
+    const saved = await persistGraphRecords(kv, nodes, edges, { edit });
+    return { newNodeCount: saved.nodesWritten, newEdgeCount: saved.edgesWritten };
+  }
   return withKeyedLock("graph:persist", async () => {
-    if (projectScoped()) kv = await writeGraph(kv, nodes, edges);
+    if (projectScoped()) {
+      if (!await currentPartition(kv)) throw Error(PARTITION_CHANGED);
+      kv = await writeGraph(kv, nodes, edges);
+    }
     const snap = (await readSnapshotStrict(kv)) ?? emptySnapshot();
     const legacyResetAt = await isLegacyGraphState(kv) ? snap.resetAt : undefined;
     const capturedAt = new Date().toISOString();
@@ -782,6 +812,7 @@ export async function compactGraphProvenance(
 
 interface GraphExtractOptions {
   batchSize?: number;
+  onPartition?: (pin: string) => void;
   // After this time only the first batch starts, and not even that one when the
   // caller has made progress elsewhere (`mayStopFirst`).
   deadline?: number;
@@ -839,6 +870,7 @@ export function registerGraphFunction(
   provider: MemoryProvider,
 ): void {
   const kv = state;
+  sdk.registerFunction("mem::graph-edit", (data: GraphEdit) => editGraph(state, data, persistGraphDelta));
   const llmPassEnabled = () =>
     isGraphExtractionEnabled() && !provider.name.includes("noop");
 
@@ -939,13 +971,13 @@ export function registerGraphFunction(
       if ((done > 0 || mayStopFirst) && deadline !== undefined && Date.now() >= deadline) break;
       try {
         const result = await extractBatch(kv, batch.observations, batch.prompt, hardDeadline);
+        await onStored?.(batch.observations, result.outcome);
         for (const key of ["nodes", "edges", "newNodes", "newEdges"] as const) total[key] += result[key];
         if (result.llmError) {
           failedBatches++;
           llmFailed ??= result.llmError;
         }
         refused ||= result.outcome === "unavailable";
-        await onStored?.(batch.observations, result.outcome);
       } catch (err) {
         error = err instanceof Error ? err.message : String(err);
         logger.error("Graph extraction failed", { error });
@@ -980,12 +1012,25 @@ export function registerGraphFunction(
           ? await projectGraph(state, (await state.get<Session>(KV.sessions, sessionId))?.project)
           : await pinGraphState(state);
         const { known, pending, fresh } = await graphWork(kv, sessionId, llmPassEnabled());
+        if (known.size && options.onPartition && projectScoped()) {
+          const pin = await getGraphGeneration(kv);
+          if (pin) options.onPartition(pin);
+        }
         if (pending.length === 0) {
+          if (projectScoped() && !await withKeyedLock("graph:persist", () => currentPartition(kv)).catch(() => false)) {
+            return { success: false, error: PARTITION_CHANGED, nodesAdded: 0, edgesAdded: 0, llm: false,
+              batches: 0, failedBatches: 0, remaining: known.size };
+          }
           return { success: true, nodesAdded: 0, edgesAdded: 0, llm: llmPassEnabled(), batches: 0, failedBatches: 0, remaining: 0 };
         }
-        return await extractAll(kv, pending, { ...options, fresh }, (batch, outcome) =>
-          markGraphCoverage(kv, sessionId, known, batch, outcome),
-        );
+        return await extractAll(kv, pending, { ...options, fresh }, (batch, outcome) => {
+          const mark = () => markGraphCoverage(kv, sessionId, known, batch, outcome);
+          if (!projectScoped()) return mark();
+          return withKeyedLock("graph:persist", async () => {
+            if (!await currentPartition(kv)) throw Error(PARTITION_CHANGED);
+            await mark();
+          });
+        });
       } finally {
         extracting.delete(sessionId);
       }
@@ -1023,6 +1068,9 @@ export function registerGraphFunction(
         const first = after === undefined ? 0 : sessions.filter((id) => id <= after).length;
         let next = first;
         const total = { batches: 0, nodes: 0, edges: 0, failedBatches: 0, busySessions: 0 };
+        // A later provider call may outlive a purge of any earlier partition.
+        // Keep one resume point per non-empty generation, including covered rows.
+        const partitions = new Map<string,{ index:number; before:typeof total; llmFailed?:string }>();
         let llmFailed: string | undefined;
         let error: string | undefined;
         for (; next < sessions.length; next++) {
@@ -1034,6 +1082,9 @@ export function registerGraphFunction(
           }
           const result = await extractSession(sessionId, {
             batchSize: data?.batchSize, deadline, mayStopFirst: next > first,
+            onPartition(pin) {
+              if (!partitions.has(pin)) partitions.set(pin, {index:next,before:{...total},llmFailed});
+            },
           });
           total.batches += result.batches;
           total.nodes += result.nodesAdded;
@@ -1043,6 +1094,19 @@ export function registerGraphFunction(
           // Anything but a provider failure means that the store is in trouble.
           if (!result.success && result.error !== result.llmFailed) error = result.error;
           if (error !== undefined || result.remaining > 0) break;
+        }
+        if (partitions.size) {
+          await withKeyedLock("graph:persist",async () => {
+            const root = await generation(state).catch(() => undefined);
+            for (const [pin,resume] of partitions) {
+              if (root !== undefined && await publishedGeneration(state,pin,root).catch(() => false)) continue;
+              next = resume.index;
+              Object.assign(total,resume.before);
+              llmFailed = resume.llmFailed;
+              error = PARTITION_CHANGED;
+              break;
+            }
+          });
         }
         const truncated = next < sessions.length;
         const summary = {

@@ -38,6 +38,7 @@ const FINAL_EVIDENCE_READS = 64;
 // Leave one preliminary owner/visibility check per ranked start, separate
 // from the reads needed to reauthorize results at the end of the query.
 const PARTIAL_SOURCE_READS = 8;
+const PARTIAL_DISCOVERY_READS = 64;
 
 function compareText(a: string, b: string): number { return a === b ? 0 : a < b ? -1 : 1; }
 function nodeNames(node: GraphNode): string[] {
@@ -218,9 +219,8 @@ export class GraphQuery {
       const exact = new Set<string>();
       const candidates = new Map<string, GraphNode>();
       const discoveryReads = () => reader.remainingReads - FINAL_EVIDENCE_READS -
-        Math.max(1, Math.min(MAX_START_NODES, candidates.size)) * PARTIAL_SOURCE_READS;
+        Math.max(1, Math.min(MAX_START_NODES, candidates.size - exact.size)) * PARTIAL_SOURCE_READS;
       // An exact name is a ranking preference, not proof of project ownership.
-      // Collect both kinds of matches before spending any reads on their sources.
       for (const name of names) {
         const linkedBudget = discoveryReads() - 2;
         if (linkedBudget <= 0) { this.truncated(); break; }
@@ -236,6 +236,38 @@ export class GraphQuery {
           }
         }
       }
+      // Validate exact hits before character postings can spend their reads.
+      // Keep a separate budget for partial discovery and validation.
+      const backed = new Set<string>();
+      const offsets = new Map<string, number>();
+      const probe = async (pool: GraphNode[], floor: number, firstRoundOnly = false) => {
+        let retry = true;
+        while (retry) {
+          retry = false;
+          let found = 0;
+          for (const node of pool) {
+            if (found >= MAX_START_NODES) { this.truncated(); return; }
+            if (backed.has(node.id)) { found++; continue; }
+            const sources = node.sourceObservationIds ?? [];
+            const offset = offsets.get(node.id) ?? 0;
+            if ("indexIncomplete" in node && node.indexIncomplete) this.truncated();
+            if (offset >= sources.length) continue;
+            if (reader.remainingReads <= floor || reader.exhausted) {
+              if (floor === FINAL_EVIDENCE_READS || reader.exhausted) this.truncated();
+              return;
+            }
+            offsets.set(node.id, offset + 1);
+            if (await this.source(reader, sources[offset])) {
+              backed.add(node.id);
+              found++;
+            } else if (sources.length > offset + 1) retry = true;
+          }
+          if (firstRoundOnly) return;
+        }
+      };
+      const rank = (a: GraphNode, b: GraphNode) =>
+        compareText(normalizeGraphIndexText(a.name), normalizeGraphIndexText(b.name)) || compareText(a.id, b.id);
+      await probe([...candidates.values()].sort(rank), FINAL_EVIDENCE_READS + PARTIAL_DISCOVERY_READS);
       const examined = new Set<string>();
       discovery: for (const name of names) {
         if (reader.exhausted || discoveryReads() <= 0) { this.truncated(); break; }
@@ -259,38 +291,11 @@ export class GraphQuery {
         }
       }
       const rankedNodes = [...candidates.values()].sort((a, b) =>
-        Number(exact.has(b.id)) - Number(exact.has(a.id)) ||
-        compareText(normalizeGraphIndexText(a.name), normalizeGraphIndexText(b.name)) || compareText(a.id, b.id));
-      // Give exact names a head start, reserving half the available reads for
-      // partial matches. Resume unfinished candidates one citation per round.
-      const backed = new Set<string>();
-      const offsets = new Map<string, number>();
-      const probe = async (pool: GraphNode[], floor: number) => {
-        let retry = true;
-        while (retry) {
-          retry = false;
-          let found = 0;
-          for (const node of pool) {
-            if (found >= MAX_START_NODES) { this.truncated(); return; }
-            if (backed.has(node.id)) { found++; continue; }
-            const sources = node.sourceObservationIds ?? [];
-            const offset = offsets.get(node.id) ?? 0;
-            if ("indexIncomplete" in node && node.indexIncomplete) this.truncated();
-            if (offset >= sources.length) continue;
-            if (reader.remainingReads <= floor || reader.exhausted) {
-              if (floor === FINAL_EVIDENCE_READS || reader.exhausted) this.truncated();
-              return;
-            }
-            offsets.set(node.id, offset + 1);
-            if (await this.source(reader, sources[offset])) {
-              backed.add(node.id);
-              found++;
-            } else if (sources.length > offset + 1) retry = true;
-          }
-        }
-      };
-      if (exact.size && exact.size < rankedNodes.length) {
-        await probe(rankedNodes.slice(0, exact.size), Math.ceil((reader.remainingReads + FINAL_EVIDENCE_READS) / 2));
+        Number(exact.has(b.id)) - Number(exact.has(a.id)) || rank(a, b));
+      // Spend the reserved reads on partial candidates before retrying
+      // rejected exact sources. Final ranking still favors exact hits.
+      if (exact.size && backed.size < MAX_START_NODES) {
+        await probe(rankedNodes.slice(exact.size), FINAL_EVIDENCE_READS, true);
       }
       await probe(rankedNodes, FINAL_EVIDENCE_READS);
       const nodes = rankedNodes.filter(node => backed.has(node.id)).slice(0, MAX_START_NODES);

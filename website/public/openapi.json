@@ -9882,6 +9882,9 @@
               "schema": {
                 "type": "object",
                 "properties": {
+                  "ackPrompt": {
+                    "type": "string"
+                  },
                   "agentId": {
                     "type": "string"
                   },
@@ -9939,6 +9942,9 @@
                   "query": {
                     "type": "string"
                   },
+                  "recallCapabilities": {
+                    "type": "boolean"
+                  },
                   "sourceKind": {
                     "type": "string",
                     "enum": [
@@ -9956,6 +9962,30 @@
                     "default": true
                   }
                 },
+                "anyOf": [
+                  {
+                    "required": [
+                      "query"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "recallCapabilities"
+                    ],
+                    "maxProperties": 1,
+                    "properties": {
+                      "recallCapabilities": {
+                        "const": true
+                      }
+                    }
+                  },
+                  {
+                    "required": [
+                      "ackPrompt"
+                    ],
+                    "maxProperties": 1
+                  }
+                ],
                 "if": {
                   "required": [
                     "promptRecall"
@@ -9976,9 +10006,6 @@
                     }
                   }
                 },
-                "required": [
-                  "query"
-                ],
                 "additionalProperties": true
               }
             }

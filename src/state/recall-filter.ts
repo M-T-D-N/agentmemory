@@ -27,6 +27,11 @@ export function recallOptions(value: unknown): RecallOptions {
 export function restricted(o?: RecallOptions) {
   return !!((o?.sourceKind && o.sourceKind !== "all") || (o?.author && o.author !== "any"));
 }
+export function needsRecallContract(tool: unknown, args: unknown) {
+  if (tool !== "memory_recall" && tool !== "memory_smart_search" && tool !== "memory_timeline") return false;
+  const options = recallOptions(args ?? {});
+  return options.trackAccess === false || restricted(options);
+}
 type SourceKind = "question" | "answer" | "derived";
 export type Origin = SourceKind | "narration";
 export function indexedOrigin(row: CompressedObservation | Memory): Origin {

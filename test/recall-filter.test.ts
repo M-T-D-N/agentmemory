@@ -355,6 +355,129 @@ it("hides interrupted archives by default across ordinary recall", async () => {
   expect.soft((await call("smart-search", { ...args, expandIds: [r.id] })).results).toEqual([]);
   expect.soft((await call("timeline", args)).entries).toEqual([]);
 });
+it("reserves final checks on a node with many lifecycle-visible sources", async () => {
+  const {kv} = createGraphIndexState();
+  await initializeGraphIndex(kv,{status:"ready"});
+  await kv.set(KV.lifecycle,"active",true);
+  await kv.set(KV.sessions,"s",{id:"s",project:"p"});
+  const ids=Array.from({length:100},(_,i)=>"obs_"+i);
+  for(const id of ids) await kv.set(KV.observations("s"),id,row(id,"user"));
+  await kv.set(KV.graphNodes,"n",{id:"n",name:"fixture",type:"concept",createdAt:stamp,properties:{},sourceObservationIds:ids});
+  const q=new GraphRetrieval(kv,()=>"observation",()=>"s").createQuery();
+  expect(await q.searchByEntities(["fixture"],1,5)).toHaveLength(5);
+  expect(q.diagnostics().truncated).toBe(true);
+});
+
+it("widens smart search when lifecycle hides the first hundred candidates",async()=>{
+  const {kv,call}=setup();
+  await kv.set(KV.lifecycle,"active",true);
+  await kv.set(KV.sessions,"s",{id:"s",project:"p"});
+  for(let i=0;i<=100;i++) {
+    const hit=row("obs_"+i,i===100?"user":"assistant");
+    idx.add(hit);
+    await kv.set(KV.observations("s"),hit.id,hit);
+    if (i<100) await kv.set(KV.lifecycle,address("p","observation",hit.id,"s"),{phase:"moving"});
+  }
+  const result=await call("smart-search",{query,limit:1,trackAccess:false,includeLessons:false});
+  expect(result.results[0]?.obsId).toBe("obs_100");
+});
+
+it.each([false,true])("rechecks visible vector-only hits during wider retry (failure=%s)",async fail=>{
+  const {kv,sdk,call}=setup();
+  await kv.set(KV.lifecycle,"active",true);
+  await kv.set(KV.sessions,"s",{id:"s",project:"p"});
+  const hits=["obs_a","obs_b"].map(id=>({observation:row(id),sessionId:"s",score:1}));
+  for(const h of hits) await kv.set(KV.observations("s"),h.observation.id,h.observation);
+  registerSmartSearchFunction(sdk as never,kv as never,async(_q,limit,_target,_auth,req)=>{
+    if(req) req.candidateCount=101;
+    if(limit===100) return hits.slice(0,1) as never;
+    await kv.set(KV.lifecycle,address("p","observation","obs_a","s"),{phase:"moving"});
+    if(fail) throw Error("retry unavailable");
+    return hits as never;
+  });
+  const result=await call("smart-search",{query,limit:2,trackAccess:false,includeLessons:false});
+  expect(result.results.map((r:{obsId:string})=>r.obsId)).toEqual(fail?[]:["obs_b"]);
+});
+
+it("keeps healthy timeline matches if retained pages have disappeared",async()=>{
+  const {kv,call}=setup(), ok=row("obs_ok","user"),broken=row("obs_broken","user");
+  await kv.set(KV.sessions,"s",{id:"s",project:"p"});
+  await writeTurnText(kv as never,broken,"private");
+  await kv.set(KV.observations("s"),broken.id,{...broken,title:"x",narrative:"short",turnText:{...broken.turnText,gen:"gone"}});
+  await kv.set(KV.observations("s"),ok.id,ok);
+  const timeline=await call("timeline",{anchor:query,before:0,after:0,...user});
+  expect(timeline.entries[timeline.anchorIndex].observation.id).toBe(ok.id);
+});
+
+it("isolates a missing vector owner unless reads must be strict",async()=>{
+  const {kv}=setup(),v=new VectorIndex(),ok=row("obs_ok","user");
+  await kv.set(KV.observations("s"),ok.id,ok);
+  idx.add(ok);
+  v.add("obs_lost","s",new Float32Array([1,0]));
+  const get=kv.get.bind(kv);
+  const faulty={...kv,get:(scope:string,id:string)=>id==="obs_lost"?Promise.reject(Error("owner down")):get(scope,id)};
+  const h=new HybridSearch(idx,v,{embed:async()=>new Float32Array([1,0])} as never,faulty as never,1,1,0);
+  const search=(strictReads:boolean)=>h.search(query,1,"all",undefined,{author:"user",strictReads});
+  expect((await search(false))[0]?.observation.id).toBe(ok.id);
+  await expect(search(true)).rejects.toThrow("owner down");
+});
+
+it("rechecks earlier snippets after a later candidate retires them",async()=>{
+  const {promptContext}=await import("../src/functions/prompt-context.js");
+  const {kv}=setup();
+  const hits=["gone","live"].map(id=>({observation:{...row(id),narrative:id},sessionId:"s",layer:"observation"}));
+  await kv.set(KV.sessions,"s",{id:"s",project:"p"});
+  for(const h of hits) await kv.set(KV.observations("s"),h.observation.id,h.observation);
+  const guarded={...kv,get:async(scope:string,id:string)=>{
+    if (id==="live") {
+      await kv.set(KV.lifecycle,"active",true);
+      await kv.set(KV.lifecycle,address("p","observation","gone","s"),{phase:"moving"});
+    }
+    return kv.get(scope,id);
+  }};
+  expect((await promptContext(guarded as never,hits as never,"p",{sessionId:"s",turnId:"t"}))?.context).toBe("live");
+});
+
+it("keeps disjoint acknowledgments and deduplicates overlapping turns",async()=>{
+  const {promptContext,acknowledgePrompt}=await import("../src/functions/prompt-context.js");
+  const {kv}=setup();
+  await kv.set(KV.sessions,"s",{id:"s",project:"p"});
+  const ask=async(id:string,turnId:string)=>{
+    const observation={...row(id),narrative:id};
+    await kv.set(KV.observations("s"),id,observation);
+    const hit={observation,sessionId:"s",layer:"observation"};
+    return promptContext(kv as never,[hit] as never,"p",{sessionId:"s",turnId},undefined,false,true);
+  };
+  const [a,b]=await Promise.all([ask("one","a"),ask("two","b")]);
+  const next=ask("one","c");
+  await new Promise(resolve=>setTimeout(resolve,20));
+  for(const result of [b,a]) {
+    if(!result || !("deliveryId" in result)) throw Error("missing receipt");
+    expect(acknowledgePrompt(kv as never,String(result.deliveryId))).toBe(true);
+  }
+  expect((await next)?.context).toBe("");
+});
+
+it("credits only acknowledged prompt responses and skips rereading delivered pages",async()=>{
+  const {kv,sdk}=setup(),r=row("obs_long","user");
+  await kv.set(KV.sessions,"s",{id:"s",project:"p"});
+  await writeTurnText(kv as never,r,"long retained answer");
+  await kv.set(KV.observations("s"),r.id,r);
+  idx.add(r);
+  registerApiTriggers(sdk as never,kv as never);
+  const post=async(body:object)=>(await sdk.trigger("api::search",{body,headers:{}}) as {body:Record<string,unknown>}).body;
+  const ask=(turnId:string)=>post({query,trackAccess:false,project:"p",promptRecall:{sessionId:"s",turnId}});
+  expect(await post({recallCapabilities:true})).toMatchObject({recallContract:1});
+  expect((await ask("lost")).context).toBe("long retained answer");
+  const delivered=await ask("received");
+  expect(delivered.context).toBe("long retained answer");
+  expect(delivered.deliveryId).toBeTypeOf("string");
+  expect(await post({ackPrompt:delivered.deliveryId})).toMatchObject({acknowledged:true});
+  const spy=vi.spyOn(kv,"get");
+  expect((await ask("later")).context).toBe("");
+  expect(spy.mock.calls.filter(([scope])=>scope===KV.turnText("s",r.id))).toHaveLength(0);
+});
+
 it("keeps looking when final graph authorization changes", async () => {
   const { kv } = createGraphIndexState();
   await initializeGraphIndex(kv, {status:"ready"});

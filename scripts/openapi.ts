@@ -899,12 +899,17 @@ export function buildOpenApi({ srcDir, readme, version }: OpenApiSource): Record
               type: "object",
               properties,
               ...(promptRecall && {
+                anyOf: [
+                  { required },
+                  { required: ["recallCapabilities"], maxProperties: 1, properties: { recallCapabilities: { const: true } } },
+                  { required: ["ackPrompt"], maxProperties: 1 },
+                ],
                 if: { required: ["promptRecall"] },
                 then: { required: ["project", "trackAccess"], properties: {
                   trackAccess: { const: false }, project: { type: "string", pattern: "\\S" },
                 } },
               }),
-              ...(required.length > 0 ? { required } : {}),
+              ...(!promptRecall && required.length > 0 ? { required } : {}),
               ...choiceSchema(choices),
               additionalProperties: true,
             },

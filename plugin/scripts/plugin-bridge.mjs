@@ -5,6 +5,45 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 //#region src/version.ts
 const VERSION = "0.9.40";
 //#endregion
+//#region src/state/recall-filter.ts
+const sourceKinds = [
+	"all",
+	"question",
+	"answer",
+	"derived"
+];
+const authors = [
+	"any",
+	"user",
+	"assistant",
+	"unknown"
+];
+function recallError(value) {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return "Recall arguments must be an object";
+	const { trackAccess, sourceKind, author } = value ?? {};
+	if (trackAccess !== void 0 && typeof trackAccess !== "boolean") return "trackAccess must be boolean";
+	if (sourceKind !== void 0 && !sourceKinds.includes(sourceKind)) return "Invalid sourceKind";
+	if (author !== void 0 && !authors.includes(author)) return "Invalid author";
+}
+function recallOptions(value) {
+	const error = recallError(value);
+	if (error) throw new Error(error);
+	const { trackAccess, sourceKind, author } = value ?? {};
+	return {
+		...trackAccess !== void 0 ? { trackAccess } : {},
+		...sourceKind !== void 0 ? { sourceKind } : {},
+		...author !== void 0 ? { author } : {}
+	};
+}
+function restricted(o) {
+	return !!(o?.sourceKind && o.sourceKind !== "all" || o?.author && o.author !== "any");
+}
+function needsRecallContract(tool, args) {
+	if (tool !== "memory_recall" && tool !== "memory_smart_search" && tool !== "memory_timeline") return false;
+	const options = recallOptions(args ?? {});
+	return options.trackAccess === false || restricted(options);
+}
+//#endregion
 //#region src/cli-data-dir.ts
 function argValue(args, name) {
 	const equals = `${name}=`;
@@ -543,12 +582,15 @@ const PROTOCOLS = [
 const SETUP = "Start Agent Memory, check `agentmemory status`, and verify AGENTMEMORY_URL and AGENTMEMORY_SECRET in the MCP host environment.";
 function createPluginBridge() {
 	resolveMcpEndpoint().resolveSecret();
-	async function call(path, body) {
-		const { url, resolveSecret } = resolveMcpEndpoint();
+	async function call(path, body, endpoint = resolveMcpEndpoint()) {
+		const { url, resolveSecret } = endpoint;
 		const secret = resolveSecret();
+		if (path === "call" && needsRecallContract(body?.name, body?.arguments)) {
+			if ((await call("search", { recallCapabilities: true }, endpoint))?.recallContract !== 1) throw Error("Cannot verify recall filters. Check or upgrade the agentmemory daemon.");
+		}
 		let response;
 		try {
-			response = await fetch(`${url}/agentmemory/mcp/${path}`, {
+			response = await fetch(`${url}/agentmemory/${path === "search" ? "search" : "mcp/" + path}`, {
 				method: body === void 0 ? "GET" : "POST",
 				headers: {
 					"content-type": "application/json",

@@ -89,7 +89,13 @@ describe("website OpenAPI description", () => {
       sourceObservationIds: { type: "array" },
       ttlDays: { type: ["number", "string"] },
     });
-    expect(spec.paths["/agentmemory/search"].post.requestBody?.content["application/json"].schema.required).toEqual(["query"]);
+    const search = spec.paths["/agentmemory/search"].post.requestBody?.content["application/json"].schema;
+    expect(search?.required).toBeUndefined();
+    expect(search).toMatchObject({ anyOf: [
+      { required: ["query"] },
+      { required: ["recallCapabilities"], maxProperties: 1, properties: { recallCapabilities: { const: true } } },
+      { required: ["ackPrompt"], maxProperties: 1 },
+    ] });
     expect(spec.paths["/agentmemory/routines"].post.requestBody).toMatchObject({
       required: true,
       content: { "application/json": { schema: {

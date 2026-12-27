@@ -80,7 +80,10 @@ export class HybridSearch {
               ?? await this.kv.get<Memory>(KV.memories, id);
             if (!row || row.id !== id || !matchesRecall(row, request) ||
                 ("content" in row ? row.isLatest === false : row.sessionId !== entry.sessionId)) missing.add(id);
-          })());
+          })().catch(error => {
+            if (request.strictReads) throw error;
+            missing.add(id);
+          }));
           if (batch.length === 16) { await Promise.all(batch); batch = []; }
         }
         await Promise.all(batch);

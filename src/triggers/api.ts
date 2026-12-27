@@ -1,6 +1,6 @@
 import { blocked } from "../functions/lifecycle.js";
 import { recallError, recallOptions } from "../state/recall-filter.js";
-import { validPromptIdentity } from "../functions/prompt-context.js";
+import { acknowledgePrompt, validPromptIdentity } from "../functions/prompt-context.js";
 import { InvocationError, TriggerAction, type IIIClient } from "iii-sdk";
 import { workspaceRequest } from "../functions/workspace.js";
 import type { CreateRoutineInput } from "../functions/routines.js";
@@ -1037,6 +1037,12 @@ export function registerApiTriggers(
       }>,
     ): Promise<Response> => {
       const body = (req.body ?? {}) as Record<string, unknown>;
+      if (Object.keys(body).length === 1 && body.recallCapabilities === true) {
+        return { status_code: 200, body: { recallContract: 1 } };
+      }
+      if (Object.keys(body).length === 1 && typeof body.ackPrompt === "string") {
+        return { status_code: 200, body: { acknowledged: acknowledgePrompt(kv, body.ackPrompt) } };
+      }
       const optionError = recallError(body);
       if (optionError) return { status_code: 400, body: { error: optionError } };
       if (body.promptRecall !== undefined && (!validPromptIdentity(body.promptRecall) ||
@@ -1106,7 +1112,7 @@ export function registerApiTriggers(
         agentId: bodyAgentId ?? queryAgentId,
         callerAgentId: typeof body.callerAgentId === "string" ? body.callerAgentId : undefined,
         ...recallOptions(body),
-        ...(body.promptRecall !== undefined ? { promptRecall: body.promptRecall } : {}),
+        ...(body.promptRecall !== undefined ? { promptRecall: body.promptRecall, deferPromptDelivery: true } : {}),
         targetLayer: body.targetLayer ?? "all",
       };
       const result = await sdk.trigger({ function_id: "mem::search", payload: payload });

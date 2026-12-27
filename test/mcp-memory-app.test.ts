@@ -157,6 +157,8 @@ describe("adaptive views", () => {
       arguments: { expandIds: [{ obsId: "obs-a", sessionId: "s1" }], targetLayer: "observation", agentId: "agent", project: "cedar" },
     });
     expect(expansion(entry, { cwd: "/scope" })).toBeUndefined();
+    const filters = { trackAccess: false, author: "user", sourceKind: "question" };
+    expect(expansion(entry, filters)?.arguments).toMatchObject(filters);
     expect(expansion(entry, { targetLayer: "memory" })).toBeUndefined();
     expect(expandedEntry(entry, { mode: "expanded", results: [full] })).toMatchObject({ body: "<b>literal</b>", expandable: false });
     for (const changed of [{ sessionId: "s2" }, { obsId: "other" }, { layer: "memory" }, { observation: { id: "wrong" } }]) {

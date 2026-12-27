@@ -103,7 +103,7 @@ function isConfigurationError(error: unknown): boolean {
     (error instanceof ProxyCallError && (error.status === 401 || error.status === 403));
 }
 
-import { acceptsOrigin, recallOptions, type RecallOptions } from "../state/recall-filter.js";
+import { acceptsOrigin, recallOptions, needsRecallContract, type RecallOptions } from "../state/recall-filter.js";
 interface Validated extends RecallOptions {
   tool: string;
   content?: string;
@@ -592,6 +592,14 @@ export async function handleToolCall(
   if (workspaceMode) return callWorkspace(toolName, args);
   const handle = await resolveHandle();
   announceMode(handle);
+
+  if (handle.mode === "proxy" && needsRecallContract(toolName, args)) {
+    // A legacy daemon rejects a queryless probe before any access tracking.
+    const support = await handle.call("/agentmemory/search", {
+      method: "POST", body: JSON.stringify({ recallCapabilities: true }),
+    }).catch(() => null) as { recallContract?: number } | null;
+    if (support?.recallContract !== 1) throw Error("Cannot verify recall filters. Check or upgrade the agentmemory daemon.");
+  }
 
   if (!IMPLEMENTED_TOOLS.has(toolName)) {
     if (handle.mode === "proxy") {

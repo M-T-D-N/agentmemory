@@ -136,6 +136,9 @@ export class GraphQuery {
   private async source(reader: GraphIndexReader, id: string): Promise<Evidence | null> {
     let pending = this.evidence.get(id);
     if (pending) return pending;
+    // A lifecycle check may read the owner, session, event and observation
+    // decisions. Leave room to reauthorize already collected candidates.
+    if (reader.remainingReads <= FINAL_EVIDENCE_READS) { this.truncated(); return null; }
     if (++this.examinedEvidence > MAX_EVIDENCE) { this.truncated(); return null; }
     pending = (async () => {
       const read = reader.read.bind(reader) as GraphIndexReader["read"];
@@ -211,10 +214,11 @@ export class GraphQuery {
       const selected = new Map<string, GraphNode>();
       const exactNames = new Set(names);
       for (const name of names) {
-        const page = await reader.posting("name", name, { limit: MAX_START_NODES });
+        if (reader.remainingReads <= FINAL_EVIDENCE_READS + 1) { this.truncated(); break; }
+        const page = await reader.posting("name", name, { limit: MAX_START_NODES, maxLinkedEntries: reader.remainingReads - FINAL_EVIDENCE_READS - 1 });
         if (page.cursor) this.truncated();
         for (const id of page.ids) {
-          if (selected.size >= MAX_START_NODES) { this.truncated(); break; }
+          if (selected.size >= MAX_START_NODES || reader.remainingReads <= FINAL_EVIDENCE_READS) { this.truncated(); break; }
           const node = await reader.getNode(id);
           if (node && !node.stale && nodeNames(node).some((value) => exactNames.has(value)) && await this.backed(reader, node)) selected.set(id, node);
         }
@@ -226,8 +230,8 @@ export class GraphQuery {
         const characters = [...new Set([...name].filter((value) => value.trim()))];
         if (characters.length > 16) this.truncated();
         for (const [position, character] of characters.slice(0, 16).entries()) {
-          if (reader.remainingReads <= FINAL_EVIDENCE_READS || selected.size >= MAX_START_NODES) { this.truncated(); break; }
-          const page = await reader.posting("character", character, { limit: position === 0 ? MAX_CANDIDATES : 16 });
+          if (reader.remainingReads <= FINAL_EVIDENCE_READS + 1 || selected.size >= MAX_START_NODES) { this.truncated(); break; }
+          const page = await reader.posting("character", character, { limit: position === 0 ? MAX_CANDIDATES : 16, maxLinkedEntries: reader.remainingReads - FINAL_EVIDENCE_READS - 1 });
           if (page.cursor) this.truncated();
           for (const id of page.ids) {
             if (selected.has(id) || examined.has(id)) continue;
@@ -269,10 +273,12 @@ export class GraphQuery {
       if (!reader) return [];
       const nodes = new Map<string, GraphNode>();
       for (const id of ids) {
+        if (reader.remainingReads <= FINAL_EVIDENCE_READS + 1) { this.truncated(); break; }
         if (!await this.source(reader, id)) continue;
-        const page = await reader.posting("observation", id, { limit: MAX_START_NODES });
+        const page = await reader.posting("observation", id, { limit: MAX_START_NODES, maxLinkedEntries: reader.remainingReads - FINAL_EVIDENCE_READS - 1 });
         if (page.cursor) this.truncated();
         for (const nodeId of page.ids) {
+          if (reader.remainingReads <= FINAL_EVIDENCE_READS) { this.truncated(); break; }
           const node = await reader.getNode(nodeId);
           if (node && !node.stale && await this.backed(reader, node)) nodes.set(nodeId, node);
           if (nodes.size >= MAX_START_NODES) { this.truncated(); break; }
@@ -340,12 +346,12 @@ export class GraphQuery {
     const heap = new MinHeap<{ id: string; depth: number; cost: number }>((a, b) => a.cost - b.cost || a.depth - b.depth || compareText(a.id, b.id));
     heap.push({ id: start.id, depth: 0, cost: 0 });
     this.states++;
-    while (heap.size() && this.edges < MAX_EDGES && !reader.exhausted && reader.remainingReads > FINAL_EVIDENCE_READS) {
+    while (heap.size() && this.edges < MAX_EDGES && !reader.exhausted && reader.remainingReads > FINAL_EVIDENCE_READS + 1) {
       this.controller.signal.throwIfAborted();
       const current = heap.pop()!;
       const key = stateKey(current.id, current.depth);
       if (current.cost > (distance.get(key) ?? Infinity) || current.depth >= depthLimit) continue;
-      const page = await reader.posting("adjacency", current.id, { limit: MAX_CANDIDATES });
+      const page = await reader.posting("adjacency", current.id, { limit: MAX_CANDIDATES, maxLinkedEntries: reader.remainingReads - FINAL_EVIDENCE_READS - 1 });
       if (page.cursor) this.truncated();
       const adjacent: GraphEdge[] = [];
       for (const id of page.ids) {

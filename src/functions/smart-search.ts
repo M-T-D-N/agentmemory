@@ -249,25 +249,24 @@ export function registerSmartSearchFunction(
       };
 
       let filteredHybrid = await scopeResults(hybridResults);
-      if ((filterAgentId || project) && filteredHybrid.length < limit && getSearchIndex().size > overFetchLimit) {
+      const scoped = filterAgentId || project || visible || restricted(options);
+      const canWiden = Math.max(getSearchIndex().size, hybridRequest.candidateCount ?? 0) > overFetchLimit;
+      if (scoped && filteredHybrid.length < limit && canWiden) {
+        let wider: HybridSearchResult[] = [];
         try {
-          const deeper = await scopeResults(
-            await searchFn(data.query, SCOPED_RETRY_CANDIDATES, targetLayer, authorizeGraph, hybridRequest),
-          );
-          const seen = new Set(deeper.map((result) => result.observation.id));
-          filteredHybrid = [
-            ...deeper,
-            ...filteredHybrid.filter((result) => !seen.has(result.observation.id)),
-          ].slice(0, limit);
+          wider = await searchFn(data.query, SCOPED_RETRY_CANDIDATES, targetLayer, authorizeGraph, hybridRequest);
         } catch (err) {
           logger.warn("Smart search deeper scoped ranking failed; keeping first-pass results", {
             error: err instanceof Error ? err.message : String(err),
           });
         }
+        // Revalidate first-pass hits too. Their visibility can change during the retry.
+        const seen = new Set(wider.map(result => result.observation.id));
+        filteredHybrid = await scopeResults([...wider, ...filteredHybrid.filter(r => !seen.has(r.observation.id))]);
       }
 
-      if ((filterAgentId || project) && !filteredHybrid.length && getSearchIndex().canSearchLiteralFallback(data.query)) {
-        const retryLimit = getSearchIndex().size > overFetchLimit ? SCOPED_RETRY_CANDIDATES : overFetchLimit;
+      if (scoped && !filteredHybrid.length && getSearchIndex().canSearchLiteralFallback(data.query)) {
+        const retryLimit = canWiden ? SCOPED_RETRY_CANDIDATES : overFetchLimit;
         hybridRequest.literalFallback = true;
         hybridRequest.candidateCount = undefined;
         filteredHybrid = await scopeResults(await searchFn(data.query, retryLimit, targetLayer, authorizeGraph, hybridRequest));

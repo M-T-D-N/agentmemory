@@ -1091,6 +1091,7 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
     async (data: RecallOptions & {
       query: string
       promptRecall?: PromptIdentity
+      deferPromptDelivery?: boolean
       limit?: number
       project?: string
       cwd?: string
@@ -1346,7 +1347,7 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
           continue
         }
         if (data.promptRecall && projectFilter && data.trackAccess === false && enriched.length >= 5) {
-          const page = await promptContext(kv, enriched, projectFilter, data.promptRecall, filterAgentId, true)
+          const page = await promptContext(kv, enriched, projectFilter, data.promptRecall, filterAgentId, true, data.deferPromptDelivery)
           if (page) return page
         }
         fetchLimit = Math.min(fetchLimit * 2, MAX_CANDIDATES)
@@ -1355,7 +1356,7 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
 
       if (data.promptRecall) {
         if (!projectFilter || data.trackAccess !== false) throw new Error("Scoped read-only recall required")
-        return promptContext(kv, enriched, projectFilter, data.promptRecall, filterAgentId)
+        return promptContext(kv, enriched, projectFilter, data.promptRecall, filterAgentId, false, data.deferPromptDelivery)
       }
       if (question) enriched = rankLinkedMemories(question, enriched).slice(0, effectiveLimit)
       if (format === "evidence") {

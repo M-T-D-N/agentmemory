@@ -12,14 +12,26 @@ it("requires both flags and never retries an empty or failed lookup globally", a
   let payload: object = {turn_id:"t"}, followed = 0;
   let status = 503,
     context = "";
+  let contract = false;
+  const receipts:string[]=[];
   const server = createServer(async (req, res) => {
     let data = "";
     for await (const chunk of req) data += chunk;
     if (req.url === "/agentmemory/search") {
+      const body=JSON.parse(data);
+      if (body.recallCapabilities) {
+        res.end(JSON.stringify(contract ? {recallContract:1} : {}));
+        return;
+      }
+      if (body.ackPrompt) {
+        receipts.push(body.ackPrompt);
+        res.end(JSON.stringify({acknowledged:true}));
+        return;
+      }
       requests.push(JSON.parse(data));
       if (status===307) { res.writeHead(307,{Location:"/redirect"}); res.end(); return; }
       res.writeHead(status, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ context }));
+      res.end(JSON.stringify({ context, deliveryId: "receipt" }));
       return;
     }
     if(req.url==="/redirect") followed++;
@@ -68,6 +80,9 @@ it("requires both flags and never retries an empty or failed lookup globally", a
     ])
       expect((await run(a, b)).out).toBe("");
     expect(requests).toHaveLength(0);
+    expect((await run(true,true)).err).toContain("recall unavailable");
+    expect(requests).toHaveLength(0);
+    contract=true;
     expect((await run(true, true)).err).toContain("recall unavailable");
     status = 200;
     const empty = await run(true, true);
@@ -75,6 +90,7 @@ it("requires both flags and never retries an empty or failed lookup globally", a
     expect(empty.err).not.toContain("unavailable");
     context = "latest original";
     expect(JSON.parse((await run(true, true)).out).hookSpecificOutput.additionalContext).toContain(context);
+    expect(receipts).toEqual(["receipt"]);
     expect(requests).toHaveLength(3);
     for (const r of requests)
       expect(r).toMatchObject({

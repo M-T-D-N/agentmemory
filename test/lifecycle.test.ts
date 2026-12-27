@@ -1031,6 +1031,48 @@ it("accepts a legacy summary label alongside its archived session but checks bot
   expect(await check("s","legacy","p")).toBe(false);
 });
 
+it.each(["observation","memory","session"])("blocks a facet-only backup page while its %s is archived", async kind => {
+  const {kv,move} = archiveFixture();
+  await kv.set(KV.sessions,"s",session);
+  await kv.set(kind === "memory" ? KV.memories : scope,"a",{id:"a",sessionId:"s",project:"p",title:"held",
+    content:"held",narrative:"held",facts:[],concepts:[],files:[]});
+  const facet = {id:"f",targetId:"a",targetType:kind === "memory" ? kind : "observation"};
+  await kv.set(KV.facets,"f",facet);
+  const target = kind === "session" ? "s" : "a";
+  const hidden = await move(kind,target);
+  expect(hidden.success).toBe(true);
+  const page = (id:string,targetId:string) => createImporter(kv as never)({
+    strategy:"skip",exportData:{version:VERSION,sessions:[{...session,id:"other"}],summaries:[],
+      observations:{},memories:[],facets:[{...facet,id,targetId}]} as never,
+  });
+  expect(await page("f","a")).toMatchObject({success:false,error:"replay_blocked"});
+  expect(await page("f","other")).toMatchObject({success:false,error:"replay_blocked"});
+  expect(await page("new","a")).toMatchObject({success:false,error:"replay_blocked"});
+  expect(await kv.get(KV.sessions,"other")).toBeNull();
+  expect(await page("new","other")).toMatchObject({success:true});
+  expect(await move(kind,target,hidden.fingerprint)).toMatchObject({success:true});
+  expect(await kv.get(KV.facets,"f")).toEqual(facet);
+});
+
+it("rechecks a reserved skip header after waiting for the session lock", async () => {
+  const {kv,move} = archiveFixture();
+  const {withKeyedLock} = await import("../src/state/keyed-mutex.js");
+  await kv.set(KV.sessions,"s",session);
+  await kv.set(scope,"a",{id:"a",sessionId:"s",title:"held"});
+  expect(await move("observation","a")).toMatchObject({success:true});
+  let pending!: ReturnType<ReturnType<typeof createImporter>>;
+  await withKeyedLock("obs:s", async () => {
+    pending = createImporter(kv as never)({strategy:"skip",exportData:{version:VERSION,
+      sessions:[session,{...session,id:"other"}],summaries:[],memories:[],
+      observations:{s:[{id:"fresh",sessionId:"s",title:"fresh"}]}} as never});
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await kv.delete(KV.sessions,"s");
+  });
+  expect(await pending).toMatchObject({success:false,error:"replay_blocked"});
+  expect(await kv.get(scope,"fresh")).toBeNull();
+  expect(await kv.get(KV.sessions,"other")).toBeNull();
+});
+
 it("skips a reserved live header without blocking unrelated imports or filling missing slots", async () => {
   const {kv,move} = archiveFixture();
   await kv.set(KV.sessions,"s",{...session,title:"original"});

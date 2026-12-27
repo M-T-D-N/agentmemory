@@ -375,6 +375,43 @@ it.each(["a","z","exact","active"])("finds an in-project partial match despite r
   expect((await q.searchByEntities(["dense"],1,5)).map(hit=>hit.obsId)).toEqual(["obs_ok"]);
 });
 
+it.each(["exact","partial","late exact"])("preserves %s hits across a full candidate group",async match=>{
+  const {kv,calls} = createGraphIndexState();
+  await initializeGraphIndex(kv,{status:"ready"});
+  await kv.set(KV.lifecycle,"active",true);
+  await kv.set(KV.sessions,"s",{id:"s",project:"p"});
+  for(const id of ["obs_ok","obs_shared"]) await kv.set(KV.observations("s"),id,row(id,"user"));
+  const add = (id:string,name:string,ids:string[])=>kv.set(KV.graphNodes,id,{
+    id,name,type:"concept",createdAt:stamp,properties:{},sourceObservationIds:ids,
+  });
+  const held = async(id:string,count:number)=>{
+    const ids=Array.from({length:count},(_,i)=>"obs_"+id+"_"+i);
+    for(const obs of ids) {
+      await kv.set(KV.observations("s"),obs,row(obs,"user"));
+      await kv.set(KV.lifecycle,address("p","observation",obs,"s"),{op:"archive"});
+    }
+    return ids;
+  };
+  if(match==="late exact"){
+    await add("good","dense",[...await held("h",31),"obs_ok"]);
+    for(let i=0;i<100;i++) await add("noise"+i,"edens-"+i,["obs_shared"]);
+  } else if(match==="exact"){
+    for(let i=0;i<23;i++) await add("a"+i,"dense",["obs_shared"]);
+    await add("b","dense",await held("b",20));
+    await add("c","dense",[...await held("c",19),"obs_ok"]);
+    for(let i=0;i<3;i++) await add("p"+i,"dense-"+i,["obs_shared"]);
+  } else {
+    await add("good","dense-hit",["obs_ok"]);
+    for(let i=0;i<80;i++) await add("unrelated"+i,"edens-"+i,["obs_shared"]);
+    for(let i=0;i<2;i++) await add("exact"+i,"dense",await held(String(i),32));
+  }
+  const query = new GraphRetrieval(kv,()=>"observation",()=>"s")
+    .createQuery(async (_row,sid,read) => (await read<{project:string}>(KV.sessions,sid))?.project==="p");
+  const before = calls.length;
+  expect((await query.searchByEntities(["dense"],1,5)).map(hit=>hit.obsId)).toContain("obs_ok");
+  expect(calls.length-before).toBeLessThanOrEqual(514);
+});
+
 it.each(["exact","partial","held"])("does not starve %s citations behind rejected graph results",async match=>{
   const {kv,calls} = createGraphIndexState();
   await initializeGraphIndex(kv,{status:"ready"});

@@ -220,7 +220,8 @@ export class GraphQuery {
       const exactNames = new Set(names);
       const exact = new Set<string>();
       const candidates = new Map<string, GraphNode>();
-      const discoveryReads = () => reader.remainingReads - FINAL_EVIDENCE_READS -
+      let pendingExactReads = 0;
+      const discoveryReads = () => reader.remainingReads - FINAL_EVIDENCE_READS - pendingExactReads -
         Math.max(1, Math.min(MAX_START_NODES, candidates.size - exact.size)) * PARTIAL_SOURCE_READS;
       // An exact name is a ranking preference, not proof of project ownership.
       for (const name of names) {
@@ -241,15 +242,22 @@ export class GraphQuery {
       // Validate exact hits before character postings can spend their reads.
       // Keep a separate budget for partial discovery and validation.
       const backed = new Set<string>();
+      let backedExact = 0;
       const offsets = new Map<string, number>();
       const probe = async (floor: number, ...queues: GraphNode[][]) => {
         // Rotate after each citation, not after a whole group. A dense group
         // must not consume every read before the other group's next source.
         while (queues.some(queue => queue.length)) {
           for (const queue of queues) {
-            if (backed.size >= MAX_START_NODES) { this.truncated(); return; }
+            if (backedExact >= MAX_START_NODES) { this.truncated(); return; }
             const node = queue.shift();
             if (!node || backed.has(node.id)) continue;
+            // Only an exact hit can displace a partial in a full start set.
+            if (backed.size >= MAX_START_NODES && !exact.has(node.id)) {
+              this.truncated();
+              queue.length = 0;
+              continue;
+            }
             const sources = node.sourceObservationIds ?? [];
             const offset = offsets.get(node.id) ?? 0;
             if ("indexIncomplete" in node && node.indexIncomplete) this.truncated();
@@ -262,6 +270,7 @@ export class GraphQuery {
             offsets.set(node.id, offset + 1);
             if (await this.source(reader, sources[offset])) {
               backed.add(node.id);
+              if (exact.has(node.id)) backedExact++;
             } else if (sources.length > offset + 1) queue.push(node);
           }
         }
@@ -269,7 +278,14 @@ export class GraphQuery {
       const rank = (a: GraphNode, b: GraphNode) =>
         compareText(normalizeGraphIndexText(a.name), normalizeGraphIndexText(b.name)) || compareText(a.id, b.id);
       const exactQueue = [...candidates.values()].sort(rank);
-      await probe(FINAL_EVIDENCE_READS + PARTIAL_DISCOVERY_READS, exactQueue);
+      // Size the first discovery pass from the posting itself. Each linked
+      // candidate may require both a posting read and a node read. The reader
+      // caches the root and first entry for the actual scan below.
+      const first = [...names[0]][0];
+      const count = exactQueue.length && first
+        ? (await reader.posting("character", first, { limit: 1 })).total : 0;
+      const reserve = Math.max(PARTIAL_DISCOVERY_READS, 2 * Math.min(count, MAX_CANDIDATES) + PARTIAL_SOURCE_READS + 1);
+      await probe(FINAL_EVIDENCE_READS + reserve, exactQueue);
       const examined = new Set<string>();
       discovery: for (const name of names) {
         if (reader.exhausted || discoveryReads() <= 0) { this.truncated(); break; }
@@ -290,6 +306,13 @@ export class GraphQuery {
               value.includes(term) || term.includes(value)))) {
               candidates.set(id, node);
             }
+          }
+          // Later characters often repeat the same posting. Protect the
+          // exact citations still waiting when the primary scan ends.
+          if (!position && exactQueue.length) {
+            const remaining = exactQueue.reduce((total, node) => total +
+              (node.sourceObservationIds?.length ?? 0) - (offsets.get(node.id) ?? 0), 0);
+            pendingExactReads = remaining * PARTIAL_SOURCE_READS;
           }
         }
       }

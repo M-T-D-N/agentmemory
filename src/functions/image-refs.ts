@@ -146,15 +146,22 @@ export async function restoreImageRef(
     const visible = (o: ImageOwner) => !!o.sessionId && !!o.observationId && !hidden.has(ownerKey(o));
     const prior = imageOwners(row);
     const source = holds && !live ? prior.filter(visible) : prior;
-    const owners = source.reduce(withImageOwner, holds && !visible(owner) ? [] : withImageOwner([], owner));
+    const candidates = new Map<string, ImageOwner>();
+    if ((!holds || visible(owner)) && (owner.sessionId || owner.observationId)) candidates.set(ownerKey(owner), owner);
+    for (const capture of source) {
+      if (!capture.sessionId && !capture.observationId) continue;
+      const key = ownerKey(capture);
+      candidates.delete(key);
+      candidates.set(key, capture);
+    }
+    const order = snapshotOrder(holds?.order ?? [], live ? prior : [], candidates, vector as StoredEmbedding | undefined);
+    const owners = order.flatMap(key => candidates.has(key) ? [candidates.get(key)!] : []).slice(-MAX_IMAGE_OWNERS);
     if (holds) {
-      // Snapshot owners precede the live set, including held captures.
-      // Persist their ranks before publishing the vector. Replaying an
-      // already visible owner must not move it past a subsequent capture.
-      const known = new Set(live ? [...holds.order, ...prior.map(ownerKey)] : holds.order);
-      const added = owners.map(ownerKey).filter(key => !known.has(key));
-      if (added.length) {
-        await kv.set(KV.archiveRows, holdKey(filePath), { ...holds, order: [...added, ...holds.order] });
+      // Publish the ranks first so a subsequent archive sees the same order.
+      const retained = new Set([...holds.hidden, ...owners.map(ownerKey)]);
+      const next = order.filter(key => retained.has(key));
+      if (next.length !== holds.order.length || next.some((key, i) => key !== holds.order[i])) {
+        await kv.set(KV.archiveRows, holdKey(filePath), { ...holds, order: next });
       }
     }
     if (holds && !live) {
@@ -171,6 +178,27 @@ export async function restoreImageRef(
 type ImageHolds = { hidden: string[]; order: string[] };
 const holdKey = (path: string) => "image-holds:" + digest(path);
 const ownerKey = (owner: ImageOwner) => digest([owner.sessionId, owner.observationId]);
+
+// Keep the live timeline fixed. Even a hidden owner in the original snapshot
+// anchors later captures, but it must not reappear in the visible owner list.
+function snapshotOrder(saved: string[], live: ImageOwner[], candidates: Map<string, ImageOwner>, vector?: StoredEmbedding) {
+  const known = [...new Set([...saved, ...live.map(ownerKey)])];
+  const ranks = new Map(known.map((key, i) => [key, i]));
+  const missing = new Set([...candidates.keys()].filter(key => !ranks.has(key)));
+  if (!missing.size) return known;
+  const slots = Array.from({ length: known.length + 1 }, () => [] as string[]);
+  const backup = vector ? imageOwners(vector) : [];
+  let slot = 0;
+  if (Array.isArray(backup)) {
+    for (const key of [...new Set(backup.filter(Boolean).map(ownerKey).reverse())].reverse()) {
+      const rank = ranks.get(key);
+      if (rank !== undefined) slot = Math.max(slot, rank + 1);
+      else if (missing.delete(key)) slots[slot].push(key);
+    }
+  }
+  // With no shared neighbour, a snapshot claim predates live captures.
+  return [...missing, ...slots.flatMap((group, i) => i < known.length ? [...group, known[i]] : group)];
+}
 
 export async function hasImageHolds(kv: StateKV, path: string) {
   return !!await kv.get(KV.archiveRows, holdKey(path));

@@ -1270,6 +1270,42 @@ it.each([
   }
 });
 
+it.each([
+  { live: true, restoreFirst: true }, { live: true, restoreFirst: false },
+  { live: false, restoreFirst: true }, { live: false, restoreFirst: false },
+])("uses hidden snapshot neighbours as rank anchors (live $live, restore first $restoreFirst)", async ({ live, restoreFirst }) => {
+  const { mkdir, mkdtemp, writeFile, unlink, rmdir } = await import("node:fs/promises");
+  const { moveImageOwner, restoreImageRef } = await import("../src/functions/image-refs.js");
+  const { kv, search } = visionFixture();
+  await mkdir(IMAGES_DIR, { recursive: true });
+  const dir = await mkdtemp(join(IMAGES_DIR, "snapshot-rank-"));
+  const ref = join(dir, "image.png");
+  const held = { sessionId: "first", observationId: "a" };
+  const later = { sessionId: "second", observationId: "b" };
+  const older = { sessionId: "previous", observationId: "z" };
+  const vector = { imageRef: ref, vector: [1], owners: [older, held, later] };
+  const move = (owner: typeof held, restore: boolean) =>
+    moveImageOwner(kv as never, ref, owner.sessionId, owner.observationId, owner.observationId, restore);
+  await writeFile(ref, "fixture");
+  try {
+    if (live) await kv.set(KV.imageEmbeddings, ref, { ...vector, owners: [older, held] });
+    await move(held, false);
+    await restoreImageRef(kv as never, ref, { count: true, owner: later, vector });
+    expect(await kv.get(KV.imageEmbeddings, ref)).toMatchObject({ owners: [older, later] });
+    await restoreImageRef(kv as never, ref, { count: false, owner: older, vector });
+    expect(await search()).toEqual([expect.objectContaining(later)]);
+    await move(later, false);
+    expect(await search()).toEqual([expect.objectContaining(older)]);
+    await move(restoreFirst ? held : later, true);
+    await move(restoreFirst ? later : held, true);
+    expect(await search()).toEqual([expect.objectContaining(later)]);
+    expect(await kv.get(KV.imageEmbeddings, ref)).toMatchObject({ owners: [older, held, later] });
+  } finally {
+    await unlink(ref);
+    await rmdir(dir);
+  }
+});
+
 it.each([true, false])("keeps fresh explicit owners after legacy expansion (restore legacy first: %s)", async first => {
   const { moveImageOwner, withImageOwner } = await import("../src/functions/image-refs.js");
   const { kv, ref, search } = visionFixture();

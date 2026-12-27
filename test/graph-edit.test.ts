@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createGraphIndexState } from "./helpers/graph-index-state.js";
-import { persistGraphDelta, registerGraphFunction } from "../src/functions/graph.js";
+import { boundSources, persistGraphDelta, registerGraphFunction } from "../src/functions/graph.js";
 import { registerRememberFunction } from "../src/functions/remember.js";
 import { meshGraphDelta, projectGraph } from "../src/state/graph-project.js";
 import { expandSources } from "../src/state/graph-provenance.js";
@@ -72,6 +72,35 @@ it.each(["bounded", "all"])("includes existing graph rows in mesh after manual e
   } finally {
     vi.useRealTimers();
   }
+});
+
+it.each(["equal", "newer"])("retains the replacement citation on a full bounded %s receiver", async age => {
+  const a = await fixture("project","bounded");
+  const b = await fixture("project","bounded");
+  await a.apply(put(),"seed");
+  const stale = await meshGraphDelta(a.kv,0,true,true);
+  await a.apply(fix,"correct-node");
+  await a.apply({...fix,targetKind:"edge",targetId:"e"},"correct-edge");
+  const delta = await meshGraphDelta(a.kv,0,true,true);
+  for (const row of [...stale.graphNodes, ...stale.graphEdges]) {
+    const peer = [...delta.graphNodes,...delta.graphEdges].find(other => other.id === row.id)!;
+    row.updatedAt = age === "newer" ? "2099-01-01" : peer.updatedAt ?? peer.createdAt;
+    row.sourceObservationIds = ["2",...Array.from({length:31},(_,i) => "peer-" + i)];
+  }
+  const sync = (batch: typeof stale) => persistGraphRecords(b.kv,batch.graphNodes,batch.graphEdges,
+    {mode:"lww",graphScope:"project"});
+  await sync(stale);
+  await sync(delta);
+  const {node,edge} = await b.read();
+  for (const row of [node,edge]) {
+    expect(row?.sourceObservationIds).toHaveLength(32);
+    expect(row?.sourceObservationIds).not.toContain("2");
+    expect(row?.sourceObservationIds).toEqual(expect.arrayContaining(["4","peer-0","peer-30"]));
+    const next = boundSources(row!.sourceObservationIds,Array.from({length:32},(_,i) => "fresh-"+i),row!.sourceRevisions);
+    expect(next).toContain("4");
+    expect(next).toHaveLength(32);
+  }
+  expect(await sync(delta)).toMatchObject({nodesWritten:0, edgesWritten:0});
 });
 
 it.each(["all", "bounded"])("keeps corrected sources across stale peers and explicit reversals in %s", async mode => {

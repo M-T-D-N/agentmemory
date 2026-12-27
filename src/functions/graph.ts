@@ -2,7 +2,7 @@ import { editGraph, type GraphEdit } from "./graph-edit.js";
 import { persistGraphRecords, type GraphIngestionOptions } from "../state/graph-ingestion.js";
 import { getGraphIndexStatus } from "../state/graph-retrieval-index.js";
 import { projectGraph, projectKey, projectScoped, writeGraph } from "../state/graph-project.js";
-import { allSources, expandSources, protectedSources, storeSources, planSources, sourceIsActive } from "../state/graph-provenance.js";
+import { allSources, boundedEvidence, expandSources, protectedSources, storeSources, planSources, sourceIsActive } from "../state/graph-provenance.js";
 import { backfillPromotedEdges, queryGraphIndex, type IndexedGraphQuery } from "./graph-index-query.js";
 import { isLegacyGraphState, pinGraphState, resetGraphGeneration } from "../state/graph-generation.js";
 import type { IIIClient } from "iii-sdk";
@@ -276,7 +276,7 @@ export function boundSources(existing: string[], incoming: string[], revisions?:
     merged.delete(id);
     merged.add(id);
   }
-  return [...merged].slice(-MAX_GRAPH_SOURCE_OBSERVATIONS);
+  return boundedEvidence([...merged], revisions, MAX_GRAPH_SOURCE_OBSERVATIONS);
 }
 
 export function boundRecordSources<R extends object>(record: R): R {

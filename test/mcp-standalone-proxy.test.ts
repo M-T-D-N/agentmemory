@@ -34,6 +34,28 @@ describe("@agentmemory/mcp standalone — server proxy", () => {
     delete process.env["AGENTMEMORY_URL"];
   });
 
+  it.each([false,true])("requires verification support before a verified save (supported=%s)", async supported => {
+    const posts: unknown[] = [];
+    installFetch((url, init) => {
+      if (url.endsWith("/agentmemory/livez")) return Response.json({status:"ok", ...(supported && { verifySources:true })});
+      if (url.endsWith("/agentmemory/remember")) {
+        posts.push(JSON.parse(String(init?.body)));
+        return Response.json({success:true});
+      }
+      return new Response("not found", {status:404});
+    });
+    const args = { content:"verified", project:"p", verifySources:true,
+      observationRefs:[{sessionId:"s",observationId:"o"}] };
+    const save = handleToolCall("memory_save",args,new InMemoryKV());
+    if (supported) {
+      await save;
+      expect(posts).toEqual([expect.objectContaining(args)]);
+    } else {
+      await expect(save).rejects.toThrow(/daemon/);
+      expect(posts).toHaveLength(0);
+    }
+  });
+
   it("proxies memory_sessions to GET /agentmemory/sessions when server is up", async () => {
     const calls: Array<{ url: string; method: string }> = [];
     installFetch((url, init) => {

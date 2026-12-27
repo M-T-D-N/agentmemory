@@ -3,7 +3,7 @@ import type { StateKV } from "./kv.js";
 import { KV } from "./schema.js";
 import { pinGraphState, replaceGraphGeneration } from "./graph-generation.js";
 import { isKeyedLockHeld, withKeyedLock } from "./keyed-mutex.js";
-import { allSources, earlierEnd, expandSources, journalLimit, protectedSources, planSources, sourceIsActive, validateFullSources } from "./graph-provenance.js";
+import { allSources, boundedEvidence, earlierEnd, expandSources, journalLimit, protectedSources, planSources, sourceIsActive, validateFullSources } from "./graph-provenance.js";
 import { hasProtectedPartition, projectKey, projectScoped, validateProject, writeGraph } from "./graph-project.js";
 import { withoutGraphRecovery } from "./graph-consistency.js";
 
@@ -181,7 +181,7 @@ export async function validateGraphImport(
 function bounded<T extends GraphNode | GraphEdge>(record: T): T {
   const ids = Array.isArray(record.sourceObservationIds) ? record.sourceObservationIds : [];
   if (allSources()) return record;
-  return { ...record, sourceObservationIds: [...new Set(ids)].slice(-32) };
+  return { ...record, sourceObservationIds: boundedEvidence([...new Set(ids)], record.sourceRevisions, 32) };
 }
 
 function changeCount(counts: Record<string, number>, type: string, amount: number): void {

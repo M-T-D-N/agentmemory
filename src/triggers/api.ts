@@ -703,7 +703,7 @@ export function registerApiTriggers(
   sdk.registerFunction("api::liveness",
     async (): Promise<Response> => ({
       status_code: 200,
-      body: { status: "ok", ...instanceInfo() },
+      body: { status: "ok", ...instanceInfo(), verifySources: true },
     }),
   );
   sdk.registerTrigger({

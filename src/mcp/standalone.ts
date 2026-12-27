@@ -250,6 +250,10 @@ function validate(toolName: string, args: Record<string, unknown>): Validated {
   }
 }
 
+function needsSourceVerification(v: Validated) {
+  return (v.verifySources !== undefined && v.verifySources !== false) || v.observationRefs !== undefined;
+}
+
 async function handleProxy(
   v: Validated,
   handle: ProxyHandle,
@@ -257,6 +261,11 @@ async function handleProxy(
   switch (v.tool) {
     case "memory_save": {
       const bridgeAgentId = getAgentId();
+      if (needsSourceVerification(v)) {
+        // Reachable older daemons silently ignore verification fields.
+        const capabilities = await handle.call("/agentmemory/livez") as { verifySources?: boolean } | null;
+        if (capabilities?.verifySources !== true) throw new Error("Upgrade the daemon to verify observation sources");
+      }
       const result = await handle.call("/agentmemory/remember", {
         method: "POST",
         body: JSON.stringify({
@@ -396,7 +405,7 @@ async function handleLocal(
 ): Promise<{ content: Array<{ type: string; text: string }> }> {
   switch (v.tool) {
     case "memory_save": {
-      if ((v.verifySources !== undefined && v.verifySources !== false) || v.observationRefs !== undefined) {
+      if (needsSourceVerification(v)) {
         throw new Error("Source verification requires the AgentMemory daemon");
       }
       const id = generateId("mem");
@@ -621,6 +630,7 @@ export async function handleToolCall(
       invalidateHandle();
       // A failed daemon query says nothing about matches in the user's store.
       if (
+        (toolName === "memory_save" && needsSourceVerification(validated)) ||
         toolName === "memory_sessions" ||
         toolName === "memory_recall" ||
         toolName === "memory_smart_search" ||

@@ -14,6 +14,16 @@ export const allSources = () => getGraphProvenance() === "all";
 export const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 export const sourceIsActive = (revisions: Row["sourceRevisions"], id: string) =>
   !revisions || (revisions[digest(id)] ?? 0) % 2 === 0;
+
+// Input is ordered, unique and already excludes retracted IDs. Prefer
+// explicit corrections over incidental evidence when the window is full.
+export function boundedEvidence(ids: string[], revisions: Row["sourceRevisions"], limit: number): string[] {
+  if (ids.length <= limit) return ids;
+  if (!revisions) return ids.slice(-limit);
+  const ordinary: string[] = [], explicit: string[] = [];
+  for (const id of ids) (revisions[digest(id)] ? explicit : ordinary).push(id);
+  return ordinary.concat(explicit).slice(-limit);
+}
 const kind = (row: Row) => "sourceNodeId" in row ? "edge" : "node";
 const address = (row: Row) => digest([row.project ?? "", kind(row), row.id]);
 const keyFor = (ref: GraphSourceRef, index: number) => [ref.address, ref.generation, index].join(":");

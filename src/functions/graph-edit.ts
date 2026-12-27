@@ -91,10 +91,16 @@ async function plan(kv: StateKV, data: GraphEdit, refs: ObservationRef[]) {
     if ("name" in row && !allSources()) row.updatedAt = createdAt;
     row.evidenceUpdatedAt = createdAt;
   }
-  function setRemoved(row: Row, id: string, removed: boolean) {
+  function reviseSource(row: Row, id: string, action: "remove" | "replace" | "restore") {
     const key = digest(id);
     const revision = row.sourceRevisions?.[key] ?? 0;
-    if ((revision % 2 === 1) === removed) return;
+    // Even on a first correction the receiving peer must be able to
+    // distinguish the replacement from incidental extraction evidence.
+    if (action === "replace" && revision === 0) {
+      row.sourceRevisions = { ...row.sourceRevisions, [key]: 2 };
+      return;
+    }
+    if ((revision % 2 === 1) === (action === "remove")) return;
     if (!Number.isSafeInteger(revision + 1)) throw Error("Source revision limit reached");
     row.sourceRevisions = { ...row.sourceRevisions, [key]: revision + 1 };
   }
@@ -106,8 +112,8 @@ async function plan(kv: StateKV, data: GraphEdit, refs: ObservationRef[]) {
     const ids = row.sourceObservationIds;
     if (!ids.includes(refs[0].observationId) || ids.includes(refs[1].observationId)) return null;
     row.sourceObservationIds = ids.map(v=>v===refs[0].observationId ? refs[1].observationId : v);
-    setRemoved(row, refs[0].observationId, true);
-    setRemoved(row, refs[1].observationId, false);
+    reviseSource(row, refs[0].observationId, "remove");
+    reviseSource(row, refs[1].observationId, "replace");
     markEvidenceChange(row);
     if ("name" in row) nodes.push(row);
     else edges.push(row);
@@ -140,7 +146,7 @@ async function plan(kv: StateKV, data: GraphEdit, refs: ObservationRef[]) {
           ("isLatest" in old && old.isLatest===false))) return null;
       const next = old ? await expandSources(kv,old) : row;
       if (old && ids.some(id => !next.sourceObservationIds.includes(id))) markEvidenceChange(next);
-      if (next.sourceRevisions) for (const id of ids) setRemoved(next, id, false);
+      if (next.sourceRevisions) for (const id of ids) reviseSource(next, id, "restore");
       next.sourceObservationIds = [...new Set([...next.sourceObservationIds,...ids])];
       // A manual addition must never silently evict another source.
       if (!allSources() && next.sourceObservationIds.length > 32) return null;

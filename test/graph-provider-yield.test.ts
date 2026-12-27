@@ -694,6 +694,25 @@ it("keeps owner-checked heuristic extraction available on a keyless stop", async
   expect(primary.compress).not.toHaveBeenCalled();
 });
 
+it("sweeps an existing graph owner after yield is disabled even with a current summary", async () => {
+  const { registerSessionSweepFunction } = await import("../src/functions/session-sweep.js");
+  vi.stubEnv("AGENTMEMORY_GRAPH_YIELD","false");
+  const f = await setup(provider());
+  await f.kv.set(KV.sessions,"s",{id:"s",project:"p",status:"active",observationCount:1,
+    startedAt:"2020-01-01T00:00:00Z",graphInstanceId:"prior-owner"});
+  await f.add("s","first");
+  registerSessionSweepFunction(f.sdk as never,f.kv);
+  registerEventTriggers(f.sdk as never,f.kv);
+  f.handlers.set("mem::summarize",async () => ({success:true,unchanged:true}));
+  const stopped = vi.fn(f.handlers.get("event::session::stopped")!);
+  f.handlers.set("event::session::stopped",stopped);
+  expect(await f.handlers.get("mem::session-sweep")!({})).toMatchObject({abandoned:1});
+  await stopped.mock.results[0]?.value;
+  expect(stopped).toHaveBeenCalledWith(expect.objectContaining({graphInstanceId:"prior-owner"}));
+  await vi.advanceTimersByTimeAsync(100);
+  expect((await f.coverage("s"))?.observations.first?.llm).toBe(true);
+});
+
 it("retains an unadmitted model recovery across a keyless restart with yielding off", async () => {
   const f = await recoveryFixture();
   f.handlers.set("mem::graph-extract", async () => { throw Error("admission unavailable"); });

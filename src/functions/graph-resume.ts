@@ -43,8 +43,9 @@ export async function ensureGraphOwner(kv: StateKV, session: Session) {
 export function graphStopIdentity(session: Session, hasWork = true) {
   // Publish the owner together with the terminal status. A separate identity
   // write must never become a prerequisite for finalization or summarization.
-  const graphInstanceId = hasWork && isGraphExtractionEnabled() && isGraphYieldEnabled()
-    ? session.graphInstanceId || generateId("grant") : undefined;
+  // Turning off yield stops allocation, not ownership of existing work.
+  const graphInstanceId = session.graphInstanceId ||
+    (hasWork && isGraphExtractionEnabled() && isGraphYieldEnabled() ? generateId("grant") : undefined);
   return {
     identity: graphInstanceId ? { graphInstanceId } : {},
     updates: graphInstanceId && !session.graphInstanceId

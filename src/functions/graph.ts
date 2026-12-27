@@ -4,6 +4,7 @@ import { backfillPromotedEdges, queryGraphIndex, type IndexedGraphQuery } from "
 import { isLegacyGraphState, pinGraphState, resetGraphGeneration } from "../state/graph-generation.js";
 import type { IIIClient } from "iii-sdk";
 import type {
+  GraphCoverage,
   GraphNode,
   GraphEdge,
   GraphQueryResult,
@@ -12,12 +13,13 @@ import type {
   MemoryProvider,
   Session,
 } from "../types.js";
+import { lookupObservationSession } from "../state/obs-index.js";
 import { KV, generateId } from "../state/schema.js";
 import type { StateKV } from "../state/kv.js";
 import { collectAll } from "../state/kv.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { GRAPH_EXTRACTION_SYSTEM } from "../prompts/graph-extraction.js";
-import { answerBlocks, answerText, blankComments, decodeXmlText } from "../prompts/xml.js";
+import { answerBlocks, answerText, blankComments, decodeXmlText, escapeXml } from "../prompts/xml.js";
 import { withinDeadline, withLlmDeadline } from "../providers/_fetch.js";
 import {
   batchForGraphPrompt,
@@ -25,6 +27,7 @@ import {
   batchWithoutPrompt,
   graphWork,
   markGraphCoverage,
+  textFingerprint,
   withCleanFields,
   type GraphPassOutcome,
 } from "./graph-extraction.js";
@@ -358,6 +361,7 @@ function parseGraphXml(
   edges: GraphEdge[];
   malformed: boolean;
   legacyNames: LegacySpellings;
+  hasDeclaration: boolean;
 } {
   const xml = answerText(response, "entities", "relationships");
   const nodes: GraphNode[] = [];
@@ -383,6 +387,7 @@ function parseGraphXml(
 
   const observed = [...heuristicNodes, ...aliases];
   const legacyNames: LegacySpellings = new Map();
+  const declarations: GraphNode[] = [];
   const uncitedTypes = new Map<string, Set<string>>();
   const invalidCitations = new Set<string>();
   const addEntity = (rawAttrs: string, propsBlock = ""): void => {
@@ -434,14 +439,9 @@ function parseGraphXml(
       const key = parseAttrs(match[1])?.key;
       if (key) properties[key] = decodeXmlText(match[2]);
     }
-    nodes.push({
-      id: generateId("gn"),
-      type,
-      name,
-      properties,
-      sourceObservationIds,
-      createdAt: now,
-    });
+    const declaration = { id: generateId("gn"), type, name, properties, sourceObservationIds, createdAt: now };
+    declarations.push(declaration);
+    nodes.push(declaration);
   };
 
   // Stop at the next tag even if the current one has no closing bracket.
@@ -520,7 +520,7 @@ function parseGraphXml(
     const weight = Number.isFinite(parsedWeight) ? parsedWeight : 0.5;
 
     const endpoints = (name: string): Candidate[] => {
-      const declared = nodes.filter(node => node.name === name);
+      const declared = declarations.filter(node => node.name === name);
       const cited = declared.filter(node => node.sourceObservationIds.some(id => sourceObservationIds.includes(id)));
       const hints = uncitedTypes.get(name);
       const types = cited.length
@@ -573,7 +573,7 @@ function parseGraphXml(
     const candidate = legacyNames.get(key);
     if (candidate && candidate.spelling === scrubRecord(entry.name)) legacyNames.delete(key);
   }
-  return { nodes: resolved, edges, malformed, legacyNames };
+  return { nodes: resolved, edges, malformed, legacyNames, hasDeclaration: declarations.length > 0 };
 }
 
 const HEURISTIC_EDGE_WEIGHT = 0.4;
@@ -674,12 +674,53 @@ export function extractGraphHeuristics(
   return { nodes, edges, conceptAliases };
 }
 
+// Older model replies stored XML entities verbatim. Do not reinterpret literal
+// paths, Graphify symbols, or spellings that no longer have verifiable evidence.
+async function confirmsModelSpelling(kv: StateKV, prior: GraphNode, name: string) {
+  let confirmed = false;
+  const sources = prior.sourceObservationIds;
+  if (!Array.isArray(sources) || sources.length > MAX_GRAPH_SOURCE_OBSERVATIONS) return false;
+  for (const id of sources) {
+    const session = await lookupObservationSession(kv, id);
+    if (!session) return false;
+    const row = await kv.get<CompressedObservation>(KV.observations(session), id);
+    if (!row || row.id !== id || row.sessionId !== session) return false;
+    const clean = withCleanFields(row);
+    const text = [clean.title, clean.narrative, ...clean.concepts, ...clean.files];
+    if (text.some(value => value.includes(prior.name))) return false;
+    if (!text.some(value => value.includes(name))) continue;
+    const entry = (await kv.get<GraphCoverage>(KV.graphCoverage, session))?.observations?.[id];
+    if (!entry?.llm || entry.text !== textFingerprint(clean)) return false;
+    confirmed = true;
+  }
+  return confirmed;
+}
+
+async function reconcileModelSpellings(kv: StateKV, nodes: GraphNode[], resetAt?: string) {
+  const functions = new Set(nodes.filter(n => n.type === "function").map(n => n.name));
+  const renamed: GraphNode[] = [];
+  for (const name of functions) {
+    const encoded = escapeXml(name);
+    if (encoded === name || functions.has(encoded)) continue;
+    if (await kv.get(KV.graphNameIndex, nameIndexKey("function", name))) continue;
+    const id = await kv.get<string>(KV.graphNameIndex, nameIndexKey("function", encoded));
+    if (!id) continue;
+    const prior = await kv.get<GraphNode>(KV.graphNodes, id);
+    if (!prior || prior.id !== id || prior.type !== "function" || prior.name !== encoded || prior.stale ||
+        prior.literalName || prior.properties?.source || (resetAt && prior.createdAt < resetAt)) continue;
+    if (await confirmsModelSpelling(kv, prior, name)) renamed.push({ ...prior, name });
+  }
+  if (renamed.length) await persistGraphRecords(kv, renamed, []);
+  return renamed.length;
+}
+
 export async function persistGraphDelta(
   kv: StateKV,
   rawNodes: GraphNode[],
   rawEdges: GraphEdge[],
+  options: { fromModel?: boolean } = {},
 ): Promise<{ newNodeCount: number; newEdgeCount: number }> {
-  return persistExtractedGraph(kv, rawNodes, rawEdges);
+  return persistExtractedGraph(kv, rawNodes, rawEdges, undefined, [], options);
 }
 
 async function persistExtractedGraph(
@@ -688,6 +729,7 @@ async function persistExtractedGraph(
   rawEdges: GraphEdge[],
   legacyNames?: LegacySpellings,
   observations: readonly CompressedObservation[] = [],
+  options: { fromModel?: boolean } = {},
 ): Promise<{ newNodeCount: number; newEdgeCount: number }> {
   kv = await pinGraphState(kv);
   const nodes = rawNodes.map((node) => scrubRecord(node));
@@ -695,6 +737,9 @@ async function persistExtractedGraph(
   return withKeyedLock("graph:persist", async () => {
     let snap = (await readSnapshotStrict(kv)) ?? emptySnapshot();
     const legacyResetAt = await isLegacyGraphState(kv) ? snap.resetAt : undefined;
+    if (options.fromModel && await reconcileModelSpellings(kv, nodes, legacyResetAt)) {
+      snap = (await readSnapshotStrict(kv)) ?? emptySnapshot();
+    }
     const capturedAt = new Date().toISOString();
     let newNodeCount = 0;
     let newEdgeCount = 0;
@@ -1077,13 +1122,13 @@ export function registerGraphFunction(
       ? await call()
       : await withinDeadline(withLlmDeadline(hardDeadline, call), hardDeadline));
     // An empty block is an answer. A refusal, or a block cut off before its first
-    // whole entity, is not, and must not mark the batch as done.
+    // whole entity, is not. A valid declaration can reuse an observed alias.
     const parsed = parseGraphXml(response, obsIds, heuristicNodes, aliases);
     const blocks = answerBlocks(response, "entities", "relationships");
     const last = blocks.filter(({ name }) => name === "entities").at(-1);
     const answered = last
-      ? last.complete || parseGraphXml(last.content, obsIds).nodes.length > 0
-      : blocks.length === 0 && parsed.nodes.length > 0;
+      ? last.complete || parseGraphXml(last.content, obsIds).hasDeclaration
+      : blocks.length === 0 && parsed.hasDeclaration;
     if (!answered) throw new Error("The response has no <entities> block");
     return parsed;
   }
@@ -1139,7 +1184,7 @@ export function registerGraphFunction(
     // These names are already decoded or came directly from observations.
     // Remember the distinction only where another decode could change one.
     for (const node of nodes) if (decodeXmlText(node.name) !== node.name) node.literalName = true;
-    const { newNodeCount, newEdgeCount } = await persistExtractedGraph(kv, nodes, edges, legacyNames, observations);
+    const { newNodeCount, newEdgeCount } = await persistExtractedGraph(kv, nodes, edges, legacyNames, observations, { fromModel: prompt !== undefined });
     await recordAudit(kv, "observe", "mem::graph-extract", obsIds, {
       nodesExtracted: counts.nodes,
       edgesExtracted: counts.edges,

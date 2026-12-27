@@ -122,7 +122,7 @@ export function graphInputText(observation: CompressedObservation): string {
   ]);
 }
 
-function textFingerprint(observation: CompressedObservation): string {
+export function textFingerprint(observation: CompressedObservation): string {
   return createHash("sha256")
     .update(graphInputText(observation))
     .digest("hex")

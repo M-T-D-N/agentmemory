@@ -241,7 +241,9 @@ it.each([true, false])("admits another stop durably while a grant is running (re
   await Promise.all([active, stop]);
   expect(early).toBe(true);
   expect(during).toEqual([waiting("a"), waiting("b")]);
-  expect(await kv.get(KV.graphControl, queueKey)).toEqual(retry ? [waiting("b"), waiting("a")] : [waiting("b")]);
+  expect(await kv.get(KV.graphControl, queueKey)).toEqual(retry
+    ? [waiting("b"), { ...waiting("a"), autoRetryAt: Date.now() + 5000 }]
+    : [waiting("b")]);
   expect(run).toHaveBeenCalledOnce();
 });
 
@@ -1027,6 +1029,52 @@ it("does not initialize or call a dedicated provider with extraction off", async
   await f.run("s");
   expect(make).not.toHaveBeenCalled();
   expect(base.compress).not.toHaveBeenCalled();
+});
+
+it.each(["reuse", "reset"])("keeps the replacement grant awake across %s during provider work", async change => {
+  const entered = gate(), finish = gate();
+  const fn = vi.fn().mockImplementationOnce(async () => {
+    entered.release();
+    await finish.ready;
+    return answer;
+  }).mockResolvedValue(answer);
+  const f = await setup(provider(fn));
+  await f.add("s", "prior");
+  const running = f.run("s");
+  await entered.ready;
+  try {
+    if (change === "reset") await f.handlers.get("mem::graph-reset")!({});
+    else await f.kv.delete(KV.sessions, "s");
+    await f.kv.delete(KV.observations("s"), "prior");
+    await f.add("s", "replacement");
+    await f.handlers.get("mem::graph-extract")!({ sessionId: "s", enqueue: true });
+    // Reuse fires the new timer while the retired owner is running.
+    // Reset lets the old completion run first, before the timer fires.
+    if (change === "reuse") await vi.advanceTimersByTimeAsync(0);
+  } finally {
+    finish.release();
+  }
+  await running;
+  await vi.advanceTimersByTimeAsync(20);
+  expect((await f.coverage("s"))?.observations.replacement?.llm).toBe(true);
+  expect(fn).toHaveBeenCalledTimes(2);
+});
+
+it("paces automatic retries separately for two foreground deferrals", async () => {
+  const { kv } = createGraphIndexState();
+  const calls: string[] = [];
+  const run = vi.fn(async (_state, entry) => {
+    calls.push(entry.sessionId);
+    return { ...completed, batches: 0, remaining: 1, deferred: true };
+  });
+  const q = graphResumeQueue(kv, true, run);
+  stops.push(q.stop);
+  await kv.set(KV.graphControl, queueKey, [waiting("a"), waiting("b")]);
+  await q.dispatch();
+  await vi.advanceTimersByTimeAsync(4999);
+  expect(calls).toEqual(["a", "b"]);
+  await vi.advanceTimersByTimeAsync(11);
+  expect(calls).toEqual(["a", "b", "a", "b"]);
 });
 
 it("a different session stopping wakes the oldest waiter within 10ms", async () => {

@@ -7,7 +7,15 @@ import { logger } from "../logger.js";
 import { isGraphExtractionEnabled, isGraphYieldEnabled } from "../config.js";
 import type { GraphExtractResult } from "./graph.js";
 
-type Entry = { sessionId: string; batchSize: number; owner?: string; notBefore?: number; cooling?: true };
+type Entry = {
+  sessionId: string;
+  batchSize: number;
+  owner?: string;
+  notBefore?: number;
+  cooling?: true;
+  // A new stop or explicit resume can wake a deferred provider early.
+  autoRetryAt?: number;
+};
 type Slice = (kv: StateKV, entry: Entry, single: boolean, deadline?: number) => Promise<GraphExtractResult>;
 type Flight = {
   key: string;
@@ -60,13 +68,18 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
   let stopped = false;
   const flights = new Set<Flight>();
 
-  function schedule(ms: number) {
-    if (!enabled || stopped || (timer && wakeAt <= Date.now() + ms)) return;
+  let stopRequested = false;
+  function schedule(ms: number, fromStop = false) {
+    if (!enabled || stopped) return;
+    stopRequested ||= fromStop;
+    if (timer && wakeAt <= Date.now() + ms) return;
     clearTimeout(timer);
     wakeAt = Date.now() + ms;
     timer = setTimeout(() => {
       timer = undefined;
-      void dispatch().catch(() => {
+      const automatic = !stopRequested;
+      stopRequested = false;
+      void dispatch(undefined, undefined, { automatic }).catch(() => {
         logger.warn("Graph resume unavailable. Retrying the stored queue.");
         schedule(RETRY_MS);
       });
@@ -114,7 +127,7 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
 
   async function dispatch(
     request?: Entry, initial?: (kv: StateKV, entry: Entry) => Promise<GraphExtractResult>,
-    { deadline, enqueue }: { deadline?: number; enqueue?: boolean } = {},
+    { deadline, enqueue, automatic }: { deadline?: number; enqueue?: boolean; automatic?: boolean } = {},
   ): Promise<GraphExtractResult> {
     const expired = () => deadline !== undefined && Date.now() >= deadline;
     const timedOut = () => ({ ...empty(), queued: true });
@@ -181,7 +194,8 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
         waiting = { sessionId: waiting.sessionId, owner: waiting.owner, batchSize: waiting.batchSize };
         queue[queue.findIndex(item => item.sessionId === id)] = waiting;
       }
-      const index = queue.findIndex(item => !blocked?.has(item.sessionId) && (item.notBefore ?? 0) <= now);
+      const index = queue.findIndex(item => !blocked?.has(item.sessionId) && (item.notBefore ?? 0) <= now &&
+        (!automatic || (item.autoRetryAt ?? 0) <= now));
       const head = queue[index];
       if (request && (!waiting || refresh)) {
         const admission = waiting ? queue : [...queue, request];
@@ -189,7 +203,7 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
         catch { await checkpoint(kv, key, admission); }
       }
       if (request && (enqueue || (head && head.sessionId !== id))) {
-        schedule(enqueue && (!head || head.sessionId === id) ? 0 : 10);
+        schedule(enqueue && (!head || head.sessionId === id) ? 0 : 10, !!enqueue);
         return { ...empty(), queued: true };
       }
       if (!head && (!request || waiting)) {
@@ -264,7 +278,11 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
           });
           const queue = (durable ?? []).slice();
           const index = queue.findIndex(item => item.sessionId === entry.sessionId && item.owner === entry.owner);
-          if (index < 0) return result;
+          if (index < 0) {
+            // A timer for a replacement owner may have joined the old flight.
+            if (queue.length) schedule(nextDelay(queue));
+            return result;
+          }
           queue.splice(index, 1);
           const failed = !result.success || result.failedBatches > 0;
           const stalled = result.batches === 0 && result.remaining > 0;
@@ -273,6 +291,7 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
             const next: Entry = { sessionId: entry.sessionId, batchSize: entry.batchSize,
               ...(entry.owner && { owner: entry.owner }) };
             if (failed || (stalled && !result.deferred)) next.notBefore = Date.now() + RETRY_MS;
+            else if (result.deferred) next.autoRetryAt = Date.now() + RETRY_MS;
             else if (!flight.recheck && !result.remaining && result.retryAt) {
               next.notBefore = result.retryAt;
               next.cooling = true;
@@ -281,11 +300,8 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
             queue.push(next);
           }
           await checkpoint(kv, key, queue, failed ? entry.sessionId : undefined);
-          if (queue.length) schedule(result.deferred && queue.length === 1 ? RETRY_MS : nextDelay(queue));
-          else {
-            clearTimeout(timer);
-            timer = undefined;
-          }
+          // A drained generation must not cancel a newer generation's wake.
+          if (queue.length) schedule(nextDelay(queue));
           return flight.recheck ? { ...result, queued: true, recheck: true } : result;
         });
       })).finally(() => flights.delete(flight)),
@@ -295,7 +311,8 @@ export function graphResumeQueue(state: StateKV, enabled: boolean, run: Slice,
   }
 
   function nextDelay(queue: Entry[], blocked?: Set<string>) {
-    const earliest = queue.reduce((min, row) => blocked?.has(row.sessionId) ? min : Math.min(min, row.notBefore ?? 0), Infinity);
+    const earliest = queue.reduce((min, row) => blocked?.has(row.sessionId) ? min
+      : Math.min(min, Math.max(row.notBefore ?? 0, row.autoRetryAt ?? 0)), Infinity);
     return earliest === Infinity ? RETRY_MS : Math.max(10, earliest - Date.now());
   }
 

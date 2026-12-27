@@ -606,20 +606,22 @@ it("keeps probing selected nodes after the final character posting", async () =>
   expect(calls.length-before).toBeLessThanOrEqual(514);
 });
 
-it.each(["outside", "archived", "session", "split"])("checks every exact citation position before dense partial postings can exhaust discovery (%s)", async kind => {
+it.each(["outside", "archived", "session", "split", "extra", "larger"])("checks every exact citation position before dense partial postings can exhaust discovery (%s)", async kind => {
   const { kv, calls } = createGraphIndexState();
   await initializeGraphIndex(kv,{status:"ready"});
   await kv.set(KV.lifecycle,"active",true);
-  const ids = Array.from({length:32}, (_,i) => "obs_exact_" + i);
+  const size = kind==="extra" ? 33 : kind==="larger" ? 40 : 32;
+  const ids = Array.from({length:size}, (_,i) => "obs_exact_" + i);
+  const bySession = kind!=="outside" && kind!=="archived";
   const node = { type:"concept", createdAt:stamp, properties:{} };
   for (const id of ids) {
     await kv.set(KV.sessions,id,{id,project:kind!=="outside"?"p":id});
-    if (kind==="session" || kind==="split") await kv.set(KV.lifecycle,address("p","session",id),{op:"archive"});
+    if (bySession) await kv.set(KV.lifecycle,address("p","session",id),{op:"archive"});
     await kv.set(KV.observations(id),id,row(id,"user",id));
     if (kind==="archived") await kv.set(KV.lifecycle,address("p","observation",id,id),{op:"archive"});
   }
   await kv.set(KV.sessions,"s",{id:"s",project:"outside"});
-  if (kind==="split") {
+  if (kind==="split" || size>32) {
     await kv.set(KV.graphNodes,"a",{...node,id:"a",name:"dense",sourceObservationIds:ids.slice(0,16)});
     await kv.set(KV.graphNodes,"b",{...node,id:"b",name:"dense",sourceObservationIds:ids.slice(16)});
   } else await kv.set(KV.graphNodes,"exact",{...node,id:"exact",name:"dense",sourceObservationIds:ids});
@@ -632,7 +634,7 @@ it.each(["outside", "archived", "session", "split"])("checks every exact citatio
   }
   const graph = new GraphRetrieval(kv,()=>"observation",id=>ids.includes(id)?id:"s");
   for (const allowed of ids) {
-    const hold = kind==="session" || kind==="split" ? address("p","session",allowed) : address("p","observation",allowed,allowed);
+    const hold = bySession ? address("p","session",allowed) : address("p","observation",allowed,allowed);
     if (kind!=="outside") await kv.delete(KV.lifecycle,hold);
     const query = graph.createQuery(async (_candidate,sid,read) =>
       (await read<{project:string}>(KV.sessions,sid))?.project === (kind!=="outside"?"p":allowed));
@@ -643,6 +645,35 @@ it.each(["outside", "archived", "session", "split"])("checks every exact citatio
     if (kind!=="outside") await kv.set(KV.lifecycle,hold,{op:"archive"});
   }
 }, 20000);
+
+it.each([0, 16, 32, 60, 96, 108])("keeps partial recall independent of insertion order (position %i)", async position => {
+  const {kv,calls}=createGraphIndexState();
+  await initializeGraphIndex(kv,{status:"ready"});
+  await kv.set(KV.lifecycle,"active",true);
+  await kv.set(KV.sessions,"s",{id:"s",project:"p"});
+  await kv.set(KV.observations("s"),"obs_ok",row("obs_ok","user"));
+  const add=(id:string,name:string,sourceObservationIds:string[])=>
+    kv.set(KV.graphNodes,id,{id,name,type:"concept",createdAt:stamp,properties:{},sourceObservationIds});
+  const held=async(id:string,count:number)=>{
+    const ids=Array.from({length:count},(_,i)=>"obs_"+id+"_"+i);
+    for(const obs of ids) {
+      await kv.set(KV.observations("s"),obs,row(obs,"user"));
+      await kv.set(KV.lifecycle,address("p","observation",obs,"s"),{op:"archive"});
+    }
+    return ids;
+  };
+  for(let i=0;i<109;i++){
+    if(i===position) await add("good","dense-hit",["obs_ok"]);
+    else await add("noise"+i,"edens-"+i,["obs_shared"]);
+  }
+  for(let i=0;i<16;i++) await add("h"+i,"dense-z"+i,await held("h"+i,1));
+  for(const id of ["a","b","c"]) await add(id,"dense",await held(id,32));
+  const query=new GraphRetrieval(kv,()=>"observation",()=>"s")
+    .createQuery(async(_row,sid,read)=>(await read<{project:string}>(KV.sessions,sid))?.project==="p");
+  const before=calls.length;
+  expect((await query.searchByEntities(["dense"],1,5)).map(hit=>hit.obsId)).toContain("obs_ok");
+  expect(calls.length-before).toBeLessThanOrEqual(514);
+});
 
 it("authorizes partial hits before dense character postings exhaust discovery", async () => {
   const {kv, calls} = createGraphIndexState();
@@ -812,6 +843,27 @@ it("credits only acknowledged prompt responses and skips rereading delivered pag
   const spy=vi.spyOn(kv,"get");
   expect((await ask("later")).context).toBe("");
   expect(spy.mock.calls.filter(([scope])=>scope===KV.turnText("s",r.id))).toHaveLength(0);
+});
+
+it("sees a session archive published at the start of final graph authorization", async () => {
+  const {kv} = createGraphIndexState();
+  await initializeGraphIndex(kv,{status:"ready"});
+  await kv.set(KV.lifecycle,"active",true);
+  await kv.set(KV.sessions,"s",{id:"s",project:"p"});
+  await kv.set(KV.observations("s"),"obs_one",row("obs_one","user"));
+  await kv.set(KV.graphNodes,"n",{id:"n",name:"fixture",type:"concept",createdAt:stamp,properties:{},sourceObservationIds:["obs_one"]});
+  let checks=0;
+  const get=kv.get.bind(kv);
+  const spy=vi.spyOn(kv,"get").mockImplementation(async (scope,key) => {
+    if(scope===KV.lifecycle && key==="active" && ++checks===2)
+      await kv.set(KV.lifecycle,address("p","session","s"),{op:"archive"});
+    return get(scope,key);
+  });
+  try {
+    const query = new GraphRetrieval(kv,()=>"observation",()=>"s").createQuery();
+    expect(await query.searchByEntities(["fixture"],1,1)).toEqual([]);
+    expect(checks).toBe(2);
+  } finally { spy.mockRestore(); }
 });
 
 it("keeps looking when final graph authorization changes", async () => {

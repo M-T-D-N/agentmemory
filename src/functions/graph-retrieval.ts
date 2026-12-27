@@ -24,6 +24,8 @@ export type GraphObservationAuthorization = (
   read: GraphIndexReader["read"],
 ) => boolean | Promise<boolean>;
 
+type EvidenceCheck = (...args: [...Parameters<GraphObservationAuthorization>, final?: true]) => boolean | Promise<boolean>;
+
 export type GraphQueryDiagnostic = { status: string; truncated: boolean; reason?: string };
 
 type Evidence = { observation: CompressedObservation; layer: SearchResultLayer };
@@ -51,7 +53,8 @@ export class GraphRetrieval {
   ) {}
 
   createQuery(authorize?: GraphObservationAuthorization, options?: RecallOptions): GraphQuery {
-    const allowed: GraphObservationAuthorization = async (row, sid, read) => {
+    let checkHolds = false;
+    const allowed: EvidenceCheck = async (row, sid, read, final) => {
       if (!matchesRecall(row, options)) return false;
       // Reject out-of-scope citations before spending the lifecycle reads.
       // Both gates run again on freshly loaded results in finish().
@@ -65,15 +68,16 @@ export class GraphRetrieval {
         return reads.get(address)! as Promise<T | null>;
       };
       if (authorize && !await authorize(row, sid, once)) return false;
+      // Once lifecycle is active, a fresh hold can reject a candidate
+      // immediately. Never cache a negative hold or an authorization.
+      if (!final && checkHolds && !("content" in row)) {
+        const owner = await once<{project:string}>(KV.sessions, sid);
+        if (owner && (await once(KV.lifecycle, address(owner.project, "observation", row.id, sid)) ||
+            await once(KV.lifecycle, address(owner.project, "session", sid)))) return false;
+      }
       const visible = await recallVisibility({ get: once });
       if (!visible) return true;
-      // A direct observation hold is enough to reject this candidate.
-      // The general check still handles the session and every event;
-      // once() shares the two reads only within this decision.
-      if (!("content" in row)) {
-        const owner = await once<{project:string}>(KV.sessions, sid);
-        if (!owner || await once(KV.lifecycle, address(owner.project, "observation", row.id, sid))) return false;
-      }
+      checkHolds = true;
       return visible(row, sid);
     };
     return new GraphQuery(this.kv, this.resolveLayer, this.sessionOf, allowed);
@@ -104,7 +108,7 @@ export class GraphQuery {
     private kv: StateKV,
     private resolveLayer?: SearchLayerResolver,
     private sessionOf?: (id: string) => string | undefined,
-    private authorize?: GraphObservationAuthorization,
+    private authorize?: EvidenceCheck,
   ) {}
 
   cancel(): void { this.controller.abort(); this.diagnostic = { ...this.diagnostic, status: "cancelled", truncated: true }; }
@@ -142,7 +146,7 @@ export class GraphQuery {
         : await read<CompressedObservation>(KV.observations(result.sessionId), result.obsId);
       if (!record || record.id !== result.obsId || ("isLatest" in record && record.isLatest === false)) continue;
       if (!("content" in record) && record.sessionId !== result.sessionId) continue;
-      if (this.authorize && !await this.authorize(record, result.sessionId, read)) continue;
+      if (this.authorize && !await this.authorize(record, result.sessionId, read, true)) continue;
       if (reader.exhausted) break;
       current.push({ ...result, graphContext: `[graph evidence] ${record.title.slice(0, 512)}` });
     }
@@ -330,17 +334,16 @@ export class GraphQuery {
       // in addition to authorization. Give each class a turn, lending any
       // unused reads when a queue finishes.
       const initialReads = discoveryReads();
-      // One result page of distinct citations can use half the budget
-      // even when a name is split across multiple nodes. Larger batches
-      // share with both the posting scan and partial-candidate checks.
+      // Scale from one competing result page to two continuously, so
+      // appending a citation never halves the share of its predecessors.
       const unchecked = new Set<string>();
       count: for (const node of exactQueue) {
         for (const id of node.sourceObservationIds ?? []) {
           if (!this.evidence.has(id)) unchecked.add(id);
-          if (unchecked.size > MAX_RESULTS) break count;
+          if (unchecked.size >= 2 * MAX_RESULTS) break count;
         }
       }
-      const partialWeight = unchecked.size <= MAX_RESULTS ? 1 : 2;
+      const partialWeight = Math.max(1, unchecked.size / MAX_RESULTS);
       let exactReads = 0;
       while (discoveryReads() > 0 && !reader.exhausted) {
         if (nodes.length === MAX_START_NODES && exact.has(nodes[nodes.length - 1].id) && !exactQueue.some(competitive)) {

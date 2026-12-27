@@ -103,7 +103,8 @@ describe("keyless graph extraction wiring", () => {
 
   it("graph functions register unconditionally so the trigger always resolves", () => {
     const index = readFileSync("src/index.ts", "utf-8");
-    const reg = index.indexOf("registerGraphFunction(sdk, kv, provider)");
+    expect(index).toContain("const graphProvider = createGraphProvider(provider);");
+    const reg = index.indexOf("registerGraphFunction(sdk, kv, graphProvider)");
     expect(reg).toBeGreaterThan(-1);
     const before = index.slice(Math.max(0, reg - 200), reg);
     expect(before).not.toContain("isGraphExtractionEnabled()");

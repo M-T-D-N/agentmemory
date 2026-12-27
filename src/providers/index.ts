@@ -11,7 +11,7 @@ import { OpenAIProvider } from "./openai.js";
 import { OpenRouterProvider } from "./openrouter.js";
 import { ResilientProvider } from "./resilient.js";
 import { FallbackChainProvider } from "./fallback-chain.js";
-import { getEnvVar, getProviderKey } from "../config.js";
+import { getEnvVar, getProviderKey, graphProviderConfig } from "../config.js";
 
 export { createEmbeddingProvider, createImageEmbeddingProvider } from "./embedding/index.js";
 
@@ -70,6 +70,15 @@ export function extractionProviderIdentity(config: ProviderConfig, fallbacks: Fa
 
 export function createProvider(config: ProviderConfig): ResilientProvider {
   return new ResilientProvider(createBaseProvider(config));
+}
+
+// An explicit graph route must never join the general fallback chain.
+export function createGraphProvider(
+  primary: MemoryProvider,
+  create: (config: ProviderConfig) => MemoryProvider = createProvider,
+): MemoryProvider {
+  const graph = graphProviderConfig();
+  return graph ? create(graph) : primary;
 }
 
 export function createFallbackProvider(

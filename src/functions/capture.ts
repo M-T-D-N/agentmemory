@@ -325,9 +325,13 @@ export function registerCaptureFunctions(
       counters.duplicates++;
       return { status: "duplicate", state: "completed", eventId: rec.eventId, deduplicated: true };
     }
-    const permanent = !failure;
+    // A pending graph grant keeps the capture durable without spending a
+    // failure attempt. Admission resumes once the grant releases its inputs.
+    const held = result?.code === "graph_pending";
+    if (held) rec.attempts--;
+    const permanent = !failure && !held;
     const message = failure ?? (result && typeof result.error === "string" ? result.error : "mem::observe returned no observation");
-    if (permanent || rec.attempts >= policy.maxAttempts) {
+    if (permanent || (!held && rec.attempts >= policy.maxAttempts)) {
       const dead: InboxRecord = { ...rec, status: "dead", updatedAt: now.toISOString(), deadAt: now.toISOString(), lastError: message };
       delete dead.nextAttemptAt;
       await kv.set(KV.captureInbox, rec.key, dead);

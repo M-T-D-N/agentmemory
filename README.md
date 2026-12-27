@@ -18,7 +18,7 @@
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/tags/light/stat-tools.svg"><img src="assets/tags/stat-tools.svg" alt="54 MCP tools" height="38" /></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/tags/light/stat-hooks.svg"><img src="assets/tags/stat-hooks.svg" alt="12 auto hooks" height="38" /></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/tags/light/stat-deps.svg"><img src="assets/tags/stat-deps.svg" alt="0 external DBs" height="38" /></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/tags/light/stat-tests.svg"><img src="assets/tags/stat-tests.svg" alt="7,800+ tests passing" height="38" /></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/tags/light/stat-tests.svg"><img src="assets/tags/stat-tests.svg" alt="7,900+ tests passing" height="38" /></picture>
 </p>
 
 <p align="center">
@@ -1047,6 +1047,10 @@ Memories decay over time (Ebbinghaus curve). Frequently accessed memories streng
 
 AgentMemory derives entities and relationships from observations using local rules. To add model-based extraction, choose an [LLM provider](#llm-providers), set `GRAPH_EXTRACTION_ENABLED=true` and restart the daemon. The **Graph** tab lets you inspect an entity and follow its links back to source observations.
 
+Set `AGENTMEMORY_GRAPH_PROVIDER` to a configured LLM provider name to route graph extraction separately. It uses that provider's normal model and credentials. When graph extraction is enabled, an invalid route stops initialization. Disabled extraction leaves the dedicated provider uninitialized. An explicit route never falls back to another provider. Without this option, extraction shares the general provider.
+
+With `AGENTMEMORY_GRAPH_YIELD=true`, a provider can return a structured `foreground_deferred` code to pause extraction. The worker checks for waiting sessions at startup and after five seconds of inactivity. A session stop wakes the oldest eligible waiter. A failed grant waits at least five seconds before retrying. Three model failures still trigger the one-hour cooldown. It gives each waiting session one batch per turn, in arrival order, using `GRAPH_EXTRACTION_BATCH_SIZE` (default 10, maximum 25 observations and 24 KiB). Progress survives a restart. A direct request containing an array of observations has no durable session queue. Retry its unprocessed suffix when the response says `deferred`.
+
 If an older graph is missing from search, check `agentmemory graph-index status`. Review the [migration guide](docs/reliability/graph-index-migration.md) before starting a scan. See [graph search limits](docs/graph-search.md) for partial results and freshness.
 
 ### What Gets Captured
@@ -1610,7 +1614,7 @@ npm run skills:gen        # Refresh skill references
 npm run docs:sync         # Update derived documentation
 npm run skills:check      # Validate skills and generated content
 npm run docs:check        # Check documentation for drift
-npm test                  # 7,800+ tests
+npm test                  # 7,900+ tests
 npm run test:integration  # API tests (requires running services)
 npm run eval:workers      # Live handoff (requires uv, Go, Rust and the pinned iii binary)
 ```

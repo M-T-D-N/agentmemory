@@ -11,6 +11,8 @@ import {
   getConsolidationCooldownMs,
   isAgentScopeIsolated,
   isConsolidationEnabled,
+  isGraphExtractionEnabled,
+  isGraphYieldEnabled,
 } from "../config.js";
 import { logger } from "../logger.js";
 import { nameSession } from "../functions/session-title.js";
@@ -48,13 +50,23 @@ function consolidationDue(kv: StateKV): Promise<boolean> {
 }
 
 export function registerEventTriggers(sdk: IIIClient, kv: StateKV): void {
-  sdk.registerFunction("event::session::stopped", async (data: { sessionId: string; skipConsolidation?: boolean }) => {
+  // Match the worker's queue policy at registration. Both paths still run heuristics.
+  const cooperative = isGraphExtractionEnabled() && isGraphYieldEnabled();
+  sdk.registerFunction("event::session::stopped", async (data: {
+    sessionId: string; skipConsolidation?: boolean; graphInstanceId?: string; skipGraph?: boolean; requireGrant?: boolean;
+  }) => {
+    // A transient read after summary publication must not lose the only
+    // changed-summary notification. Never act on an unverified replacement.
+    const readOwner = () => kv.get<Session>(KV.sessions, data.sessionId);
+    const stale = async () => data.graphInstanceId !== undefined &&
+      (await readOwner().catch(readOwner))?.graphInstanceId !== data.graphInstanceId;
+    const durable = cooperative || !!data.graphInstanceId;
+    if (await stale()) return { success: false, unchanged: true };
     const summary = await sdk.trigger<typeof data, { unchanged?: boolean } | undefined>({
       function_id: "mem::summarize",
       payload: data,
       timeoutMs: getSummaryTriggerTimeoutMs(),
     });
-    if (summary?.unchanged === true) return summary;
     const fireVoid = (function_id: string, payload: unknown) =>
       sdk
         .trigger({ function_id, payload, action: TriggerAction.Void() })
@@ -64,11 +76,32 @@ export function registerEventTriggers(sdk: IIIClient, kv: StateKV): void {
             error: err instanceof Error ? err.message : String(err),
           }),
         );
+    if (await stale()) return { success: false, unchanged: true };
+    let admissionFailure: { error: unknown } | undefined;
+    if (durable && !data.skipGraph) {
+      // Wait for durable admission, not the provider. A retry of a stop whose
+      // summary was already stored must be able to recreate a missing grant.
+      try {
+        const grant = await sdk.trigger({ function_id: "mem::graph-extract", payload: {
+          sessionId: data.sessionId, enqueue: true,
+          ...(data.graphInstanceId && { graphInstanceId: data.graphInstanceId }),
+        } });
+        // Keyless workers may add heuristic links but cannot discharge a
+        // persisted model obligation. Keep that recovery retryable.
+        if (data.requireGrant && !(grant as { queued?: boolean } | undefined)?.queued)
+          throw Error("Graph recovery awaiting a model grant");
+      } catch (error) {
+        if (summary?.unchanged === true) throw error;
+        admissionFailure = { error };
+      }
+      if (await stale()) return { success: false, unchanged: true };
+    }
+    if (summary?.unchanged === true) return summary;
     if (isReflectEnabled()) {
       fireVoid("mem::slot-reflect", { sessionId: data.sessionId });
     }
     // Unconditional: mem::graph-extract gates its LLM pass internally.
-    fireVoid("mem::graph-extract", { sessionId: data.sessionId });
+    if (!durable && !data.skipGraph) fireVoid("mem::graph-extract", { sessionId: data.sessionId });
     try {
       await nameSession(kv, data.sessionId);
     } catch (err) {
@@ -102,6 +135,7 @@ export function registerEventTriggers(sdk: IIIClient, kv: StateKV): void {
         }
       }
     }
+    if (admissionFailure) throw admissionFailure.error;
     return summary;
   });
   // React to observation count changes and emit a lightweight live event for dashboards/viewer.

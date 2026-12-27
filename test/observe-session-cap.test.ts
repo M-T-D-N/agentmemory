@@ -101,6 +101,26 @@ describe("session observation cap evicts instead of refusing", () => {
     releasedImageRefs.length = 0;
   });
 
+  it("rechecks graph admission before evicting at capacity and ignores retired owners",async()=>{
+    const {sdk,kv}=await setup(1);
+    const {KV}=await import("../src/state/schema.js");
+    const {withKeyedLock}=await import("../src/state/keyed-mutex.js");
+    await seed(kv,[{id:"original",ts:"2020-01-01T00:00:00Z",importance:1}]);
+    await kv.set(KV.sessions,SESSION,{id:SESSION,graphInstanceId:"grant"});
+    let waiting!:ReturnType<typeof observeOnce>;
+    await withKeyedLock("graph:admission",async()=>{
+      waiting=observeOnce(sdk,"later");
+      await new Promise(resolve=>setTimeout(resolve,15));
+      await kv.set(KV.graphControl,"yield:legacy",[{sessionId:SESSION,owner:"grant"}]);
+    });
+    expect(await waiting).toMatchObject({success:false,code:"graph_pending"});
+    expect(storedIds(kv)).toEqual(["original"]);
+    expect(removedFromBm25).toEqual([]);
+    await kv.set(KV.sessions,SESSION,{id:SESSION,graphInstanceId:"new"});
+    expect((await observeOnce(sdk,"later")).observationId).toBeDefined();
+    expect(storedIds(kv)).not.toContain("original");
+  });
+
   it("accepts the new observation at the cap and drops the least valuable row", async () => {
     const { sdk, kv } = await setup(3);
     await seed(kv, [

@@ -4185,6 +4185,9 @@
                   "cursor": {
                     "type": "string"
                   },
+                  "cursorGeneration": {
+                    "type": "string"
+                  },
                   "timeBudgetMs": {
                     "type": "number"
                   }

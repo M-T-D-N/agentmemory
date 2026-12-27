@@ -443,6 +443,64 @@ describe("viewer navigation and shared components", () => {
     expect(rebuild).not.toMatch(/loadGraph\(/);
   });
 
+  it.each(["deferred", "queued"])("PR6-FIX-8 pauses a %s build until the next click", async reason => {
+    const sent: unknown[] = [];
+    const state = { graph: { rebuildResult: "" } };
+    const rebuild = new Function("state", "window", "apiPost", "renderGraphOverview", "renderGraphView",
+      `var graphRebuilding = false; async ${extractFunction("rebuildGraph")}; return rebuildGraph;`,
+    )(state, { confirm: () => true }, async (path: string, body: unknown) => {
+      sent.push({ path, body });
+      return sent.length === 1
+        ? { success: true, [reason]: true, nodes: 2, edges: 1, busySessions: 1, llmFailed: true, truncated: true, cursor: "s1", cursorGeneration: "legacy", remainingSessions: 2 }
+        : { success: true, sessions: 3, nodes: 3, edges: 2, truncated: false };
+    }, () => {}, () => {});
+    await rebuild();
+    expect(sent).toHaveLength(1);
+    expect(state.graph.rebuildResult).toMatch(/paused|waiting/i);
+    expect(state.graph.rebuildResult).toContain("1 sessions were already being extracted");
+    expect(state.graph.rebuildResult).toContain("LLM calls failed");
+    expect(state.graph.rebuildResult).not.toContain("Built from");
+    await rebuild();
+    expect(sent[1]).toEqual({ path: "graph/build", body: { timeBudgetMs: 15000, cursor: "s1", cursorGeneration: "legacy" } });
+    expect(state.graph.rebuildResult).toContain("Built from");
+    expect(state.graph.rebuildResult).toContain("5 nodes and 3 relations");
+    expect(state.graph.rebuildResult).toContain("LLM calls failed");
+    expect(state.graph.rebuildResult).toContain("1 sessions were already being extracted");
+    await rebuild();
+    expect(state.graph.rebuildResult).not.toContain("already being extracted");
+    expect(state.graph.rebuildResult).toContain("3 nodes and 2 relations");
+  });
+
+  it.each([true,false])("discards old progress when a different viewer resets the generation (cursor=%s)", async hasCursor => {
+    const state = { graph: { rebuildResult: "", rebuildCursor: hasCursor ? "s2" : undefined,
+      rebuildGeneration: "legacy", rebuildNodes: 2, rebuildEdges: 3, rebuildBusy: 1, rebuildLlmFailed: true } };
+    const rebuild = new Function("state", "window", "apiPost", "renderGraphOverview", "renderGraphView",
+      `var graphRebuilding = false; async ${extractFunction("rebuildGraph")}; return rebuildGraph;`,
+    )(state, { confirm: () => true }, async () => ({
+      success: true, restarted: hasCursor, nodes: 3, edges: 1, cursorGeneration: "after",
+    }), () => {}, () => {});
+    await rebuild();
+    expect(state.graph.rebuildResult).toContain("3 nodes and 1 relations");
+    expect(state.graph.rebuildResult).not.toMatch(/already being extracted|LLM calls failed/);
+    expect(state.graph).toMatchObject({rebuildNodes:0,rebuildEdges:0,rebuildLlmFailed:false,rebuildBusy:0});
+  });
+
+  it("clears paused progress if the server reports a reset before the viewer sees it", async () => {
+    const sent: unknown[] = [];
+    const state = { graph: { rebuildResult: "", rebuildCursor: "s2", rebuildGeneration: "legacy", rebuildNodes: 4, rebuildEdges: 2 } };
+    const rebuild = new Function("state", "window", "apiPost", "renderGraphOverview", "renderGraphView",
+      `var graphRebuilding = false; async ${extractFunction("rebuildGraph")}; return rebuildGraph;`,
+    )(state, { confirm: () => true }, async (_path: string, body: unknown) => {
+      sent.push(body);
+      return { success: false, reset: true };
+    }, () => {}, () => {});
+    await rebuild();
+    expect(state.graph.rebuildResult).toContain("reset");
+    expect(state.graph).toMatchObject({rebuildNodes: 0, rebuildEdges: 0});
+    await rebuild();
+    expect(sent).toEqual([{ timeBudgetMs: 15000, cursor: "s2", cursorGeneration: "legacy" }, { timeBudgetMs: 15000 }]);
+  });
+
   it("Rebuild Graph follows the cursor to the end, also through calls that only read finished sessions", async () => {
     const answers = [
       { success: true, sessions: 3, batches: 1, nodes: 2, edges: 1, remainingSessions: 2, truncated: true, cursor: "s1", llmFailed: "busy" },

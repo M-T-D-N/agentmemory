@@ -1,4 +1,5 @@
 import type { MemoryProvider, CircuitBreakerState } from "../types.js";
+import { yielded } from "./graph-yield.js";
 import { CircuitBreaker } from "./circuit-breaker.js";
 
 const FILTER_CODE = /content_filter|ResponsibleAIPolicyViolation/;
@@ -30,10 +31,11 @@ export class ResilientProvider implements MemoryProvider {
     }
     try {
       const result = await fn();
+      if (yielded(result)) throw result;
       this.breaker.recordSuccess(probe);
       return result;
     } catch (err) {
-      if (isPayloadRejection(err)) {
+      if (yielded(err) || isPayloadRejection(err)) {
         this.breaker.releaseProbe(probe);
       } else {
         this.breaker.recordFailure(probe);

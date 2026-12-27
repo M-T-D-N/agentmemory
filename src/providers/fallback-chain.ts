@@ -1,4 +1,5 @@
 import type { MemoryProvider } from "../types.js";
+import { yielded } from "./graph-yield.js";
 import { llmCallerDeadline, withFallbackPending } from "./_fetch.js";
 
 type ImageProvider = MemoryProvider &
@@ -42,6 +43,7 @@ export class FallbackChainProvider implements MemoryProvider {
       try {
         return await withFallbackPending(index < providers.length - 1, () => fn(provider));
       } catch (err) {
+        if (yielded(err)) throw err;
         lastError = err instanceof Error ? err : new Error(String(err));
       }
     }

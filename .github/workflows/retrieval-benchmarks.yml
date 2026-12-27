@@ -40,6 +40,7 @@ on:
       - "src/prompts/reflect.ts"
       - "src/prompts/xml.ts"
       - "src/providers/_fetch.ts"
+      - "src/providers/graph-yield.ts"
       - "src/telemetry/setup.ts"
       - "src/functions/evidence.ts"
       - "src/functions/graph-retrieval.ts"

@@ -1,4 +1,5 @@
 import { getEnvVar } from "../config.js";
+import { yielded } from "./graph-yield.js";
 import { CompressOutputSchema, SummaryOutputSchema } from "../eval/schemas.js";
 import { parseCompressionXml } from "../prompts/compression-output.js";
 import { COMPRESSION_SYSTEM } from "../prompts/compression.js";
@@ -190,7 +191,7 @@ export class OpenRouterProvider implements MemoryProvider {
           return this.extract(second, retryBudget);
         }
       } catch (err) {
-        if (!partial) throw err;
+        if (!partial || yielded(err)) throw err;
       }
     }
 

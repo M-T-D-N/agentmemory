@@ -8,6 +8,7 @@ vi.mock("../src/config.js", () => ({
   getAgentId: vi.fn(() => undefined),
   isConsolidationEnabled: vi.fn(() => true),
   isGraphExtractionEnabled: vi.fn(() => false),
+  isGraphYieldEnabled: vi.fn(() => true),
   getConsolidationCooldownMs: vi.fn(() => 300000),
   detectLlmProviderKind: vi.fn(() => "noop"),
 }));
@@ -85,6 +86,17 @@ describe("event::session::stopped consolidation fan-out", () => {
     vi.mocked(logger.warn).mockClear();
   });
 
+  it("runs independent changed-summary actions before reporting failed admission", async () => {
+    vi.mocked(isReflectEnabled).mockReturnValue(true);
+    vi.mocked(isGraphExtractionEnabled).mockReturnValue(true);
+    const { sdk, handlers, trigger } = mockSdk({ rejectFor: "mem::graph-extract" });
+    registerEventTriggers(sdk as never, mockKV() as never);
+    await expect(handlers.get("event::session::stopped")!({ sessionId: "ses_1" })).rejects.toThrow("boom");
+    expect(functionIds(trigger)).toEqual(expect.arrayContaining([
+      "mem::slot-reflect", "mem::consolidate-pipeline", "mem::auto-crystallize",
+    ]));
+  });
+
   it("fires consolidate-pipeline and auto-crystallize when consolidation enabled", async () => {
     vi.mocked(isConsolidationEnabled).mockReturnValue(true);
     const { sdk, handlers, trigger } = mockSdk();
@@ -96,6 +108,7 @@ describe("event::session::stopped consolidation fan-out", () => {
     const ids = functionIds(trigger);
     expect(ids).toContain("mem::graph-extract");
     expect(ids).toContain("mem::summarize");
+    expect(ids.filter(id => id === "mem::graph-extract")).toHaveLength(1);
     expect(ids).toContain("mem::consolidate-pipeline");
     expect(ids).toContain("mem::auto-crystallize");
 

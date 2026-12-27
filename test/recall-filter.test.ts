@@ -375,7 +375,7 @@ it.each(["a","z","exact","active"])("finds an in-project partial match despite r
   expect((await q.searchByEntities(["dense"],1,5)).map(hit=>hit.obsId)).toEqual(["obs_ok"]);
 });
 
-it.each(["exact","partial","late exact"])("preserves %s hits across a full candidate group",async match=>{
+it.each(["exact","partial","late exact","wide exact","later term","wide partial","ranked partial","ranked held","reversed held"])("preserves %s hits across a full candidate group",async match=>{
   const {kv,calls} = createGraphIndexState();
   await initializeGraphIndex(kv,{status:"ready"});
   await kv.set(KV.lifecycle,"active",true);
@@ -392,7 +392,24 @@ it.each(["exact","partial","late exact"])("preserves %s hits across a full candi
     }
     return ids;
   };
-  if(match==="late exact"){
+  if(match==="ranked held" || match==="reversed held"){
+    if(match==="ranked held") await add("good","dense-a",["obs_ok"]);
+    for(let i=0;i<52;i++) await add("p"+i,"dense-z"+i,await held(String(i),1));
+    if(match==="reversed held") await add("good","dense-a",["obs_ok"]);
+  } else if(match==="ranked partial"){
+    await add("good","dense-a",["obs_ok"]);
+    for(let i=0;i<25;i++) await add("p"+i,"dense-z"+i,["obs_shared"]);
+  } else if(match==="later term"){
+    for(let i=0;i<6;i++) await add("a"+i,"dense",await held(String(i),32));
+    await add("later","xyz-hit",["obs_ok"]);
+  } else if(match==="wide partial"){
+    await add("good","dense-hit",["obs_ok"]);
+    for(let i=0;i<115;i++) await add("noise"+i,(i<107?"edens-":"dense-")+i,await held("near"+i,1));
+    for(let i=0;i<6;i++) await add("a"+i,"dense",await held(String(i),32));
+  } else if(match==="wide exact"){
+    await add("good","dense",[...await held("h",31),"obs_ok"]);
+    for(let i=0;i<127;i++) await add("noise"+i,"edens-"+i,["obs_shared"]);
+  } else if(match==="late exact"){
     await add("good","dense",[...await held("h",31),"obs_ok"]);
     for(let i=0;i<100;i++) await add("noise"+i,"edens-"+i,["obs_shared"]);
   } else if(match==="exact"){
@@ -408,7 +425,8 @@ it.each(["exact","partial","late exact"])("preserves %s hits across a full candi
   const query = new GraphRetrieval(kv,()=>"observation",()=>"s")
     .createQuery(async (_row,sid,read) => (await read<{project:string}>(KV.sessions,sid))?.project==="p");
   const before = calls.length;
-  expect((await query.searchByEntities(["dense"],1,5)).map(hit=>hit.obsId)).toContain("obs_ok");
+  const names = match==="later term" ? ["dense","xyz"] : ["dense"];
+  expect((await query.searchByEntities(names,1,5)).map(hit=>hit.obsId)).toContain("obs_ok");
   expect(calls.length-before).toBeLessThanOrEqual(514);
 });
 

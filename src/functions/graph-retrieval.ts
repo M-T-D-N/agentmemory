@@ -35,10 +35,7 @@ const MAX_EVIDENCE = 256;
 const MAX_OPERATIONS = 32;
 const MAX_RESULTS = 32;
 const FINAL_EVIDENCE_READS = 64;
-// Leave one preliminary owner/visibility check per ranked start, separate
-// from the reads needed to reauthorize results at the end of the query.
-const PARTIAL_SOURCE_READS = 8;
-const PARTIAL_DISCOVERY_READS = 128;
+const DISCOVERY_PAGE_SIZE = 8;
 
 function compareText(a: string, b: string): number { return a === b ? 0 : a < b ? -1 : 1; }
 function nodeNames(node: GraphNode): string[] {
@@ -220,9 +217,7 @@ export class GraphQuery {
       const exactNames = new Set(names);
       const exact = new Set<string>();
       const candidates = new Map<string, GraphNode>();
-      let pendingExactReads = 0;
-      const discoveryReads = () => reader.remainingReads - FINAL_EVIDENCE_READS - pendingExactReads -
-        Math.max(1, Math.min(MAX_START_NODES, candidates.size - exact.size)) * PARTIAL_SOURCE_READS;
+      const discoveryReads = () => reader.remainingReads - FINAL_EVIDENCE_READS;
       // An exact name is a ranking preference, not proof of project ownership.
       for (const name of names) {
         const linkedBudget = discoveryReads() - 2;
@@ -239,86 +234,85 @@ export class GraphQuery {
           }
         }
       }
-      // Validate exact hits before character postings can spend their reads.
-      // Keep a separate budget for partial discovery and validation.
-      const backed = new Set<string>();
-      let backedExact = 0;
-      const offsets = new Map<string, number>();
-      const probe = async (floor: number, ...queues: GraphNode[][]) => {
-        // Rotate after each citation, not after a whole group. A dense group
-        // must not consume every read before the other group's next source.
-        while (queues.some(queue => queue.length)) {
-          for (const queue of queues) {
-            if (backedExact >= MAX_START_NODES) { this.truncated(); return; }
-            const node = queue.shift();
-            if (!node || backed.has(node.id)) continue;
-            // Only an exact hit can displace a partial in a full start set.
-            if (backed.size >= MAX_START_NODES && !exact.has(node.id)) {
-              this.truncated();
-              queue.length = 0;
-              continue;
-            }
-            const sources = node.sourceObservationIds ?? [];
-            const offset = offsets.get(node.id) ?? 0;
-            if ("indexIncomplete" in node && node.indexIncomplete) this.truncated();
-            if (offset >= sources.length) continue;
-            if (reader.remainingReads <= floor || reader.exhausted) {
-              queue.unshift(node);
-              if (floor === FINAL_EVIDENCE_READS || reader.exhausted) this.truncated();
-              return;
-            }
-            offsets.set(node.id, offset + 1);
-            if (await this.source(reader, sources[offset])) {
-              backed.add(node.id);
-              if (exact.has(node.id)) backedExact++;
-            } else if (sources.length > offset + 1) queue.push(node);
-          }
-        }
-      };
       const rank = (a: GraphNode, b: GraphNode) =>
         compareText(normalizeGraphIndexText(a.name), normalizeGraphIndexText(b.name)) || compareText(a.id, b.id);
       const exactQueue = [...candidates.values()].sort(rank);
-      // Size the first discovery pass from the posting itself. Each linked
-      // candidate may require both a posting read and a node read. The reader
-      // caches the root and first entry for the actual scan below.
-      const first = [...names[0]][0];
-      const count = exactQueue.length && first
-        ? (await reader.posting("character", first, { limit: 1 })).total : 0;
-      const reserve = Math.max(PARTIAL_DISCOVERY_READS, 2 * Math.min(count, MAX_CANDIDATES) + PARTIAL_SOURCE_READS + 1);
-      await probe(FINAL_EVIDENCE_READS + reserve, exactQueue);
+      const partialQueue: GraphNode[] = [];
+      const backed = new Set<string>();
+      let backedExact = 0;
+      const offsets = new Map<string, number>();
+      // Probe a single citation per turn. Check both the oldest and newest
+      // citations early without changing their display order in append().
+      const probe = async (queue: GraphNode[]) => {
+        const node = queue.shift();
+        if (!node) return;
+        if ("indexIncomplete" in node && node.indexIncomplete) this.truncated();
+        const ids = node.sourceObservationIds ?? [];
+        const offset = offsets.get(node.id) ?? 0;
+        if (offset >= ids.length) return;
+        const index = offset % 2 ? ids.length - 1 - (offset >> 1) : offset >> 1;
+        if (await this.source(reader, ids[index])) {
+          backed.add(node.id);
+          if (exact.has(node.id)) backedExact++;
+        } else if (offset + 1 < ids.length) {
+          offsets.set(node.id, offset + 1);
+          queue.push(node);
+        }
+      };
+      // Page primary postings round-robin across terms. Secondary characters
+      // are bounded fallbacks for names shorter than the search term.
+      type Scan = { character: string; remaining: number; cursor?: string };
+      const primary: Scan[] = [], secondary: Scan[] = [];
+      const first = new Set<string>(), later = new Set<string>();
+      for (const name of names) {
+        const chars = [...new Set([...name].filter(value => value.trim()))];
+        if (chars.length > 16) this.truncated();
+        if (chars.length) first.add(chars[0]);
+        for (const c of chars.slice(1, 16)) later.add(c);
+      }
+      for (const character of first) primary.push({ character, remaining: MAX_CANDIDATES });
+      for (const character of later) if (!first.has(character)) secondary.push({ character, remaining: 16 });
       const examined = new Set<string>();
-      discovery: for (const name of names) {
-        if (reader.exhausted || discoveryReads() <= 0) { this.truncated(); break; }
-        const characters = [...new Set([...name].filter((value) => value.trim()))];
-        if (characters.length > 16) this.truncated();
-        for (const [position, character] of characters.slice(0, 16).entries()) {
-          // Leave room to read nodes from the linked posting itself.
-          const linkedBudget = Math.floor((discoveryReads() - 1) / 2);
-          if (linkedBudget <= 0 || examined.size >= MAX_CANDIDATES) { this.truncated(); break discovery; }
-          const page = await reader.posting("character", character, { limit: position === 0 ? MAX_CANDIDATES : 16, maxLinkedEntries: linkedBudget });
-          if (page.cursor) this.truncated();
-          for (const id of page.ids) {
-            if (candidates.has(id) || examined.has(id)) continue;
-            if (examined.size >= MAX_CANDIDATES || discoveryReads() <= 0) { this.truncated(); break discovery; }
-            examined.add(id);
-            const node = await reader.getNode(id);
-            if (node && !node.stale && nodeNames(node).some(value => names.some(term =>
-              value.includes(term) || term.includes(value)))) {
-              candidates.set(id, node);
-            }
-          }
-          // Later characters often repeat the same posting. Protect the
-          // exact citations still waiting when the primary scan ends.
-          if (!position && exactQueue.length) {
-            const remaining = exactQueue.reduce((total, node) => total +
-              (node.sourceObservationIds?.length ?? 0) - (offsets.get(node.id) ?? 0), 0);
-            pendingExactReads = remaining * PARTIAL_SOURCE_READS;
+      while (discoveryReads() > 0 && !reader.exhausted) {
+        if (backedExact >= MAX_START_NODES) { this.truncated(); break; }
+        // Keep discovering partials until ranking. Posting order need not
+        // match the rank of the best MAX_START_NODES visible candidates.
+        if (exactQueue.length) await probe(exactQueue);
+        if (partialQueue.length && discoveryReads() > 0) await probe(partialQueue);
+        if (discoveryReads() <= 0) break;
+        const scans = primary.length ? primary : secondary;
+        if (!scans.length || examined.size >= MAX_CANDIDATES) {
+          if (scans.length) this.truncated();
+          if (!exactQueue.length && !partialQueue.length) break;
+          continue;
+        }
+        const scan = scans.shift()!;
+        const limit = Math.min(scan.remaining, DISCOVERY_PAGE_SIZE, MAX_CANDIDATES - examined.size, Math.floor((discoveryReads() - 1) / 2));
+        if (limit <= 0) { this.truncated(); break; }
+        const page = await reader.posting("character", scan.character, { limit, cursor: scan.cursor });
+        const pending = partialQueue.length;
+        scan.remaining -= page.ids.length;
+        if (page.cursor && page.ids.length && scan.remaining > 0) scans.push({ ...scan, cursor: page.cursor });
+        else if (page.cursor) this.truncated();
+        for (const id of page.ids) {
+          if (candidates.has(id) || examined.has(id)) continue;
+          examined.add(id);
+          const node = await reader.getNode(id);
+          if (node && !node.stale && nodeNames(node).some(value => names.some(term =>
+            value.includes(term) || term.includes(value)))) {
+            candidates.set(id, node);
+            partialQueue.push(node);
           }
         }
+        // New pages arrive in posting order, not result order. Within each
+        // citation round try the best unverified names first, even on late pages.
+        if (partialQueue.length !== pending) {
+          partialQueue.sort((a, b) => (offsets.get(a.id) ?? 0) - (offsets.get(b.id) ?? 0) || rank(a, b));
+        }
       }
+      if (backed.size > MAX_START_NODES || exactQueue.length || partialQueue.length || primary.length || secondary.length) this.truncated();
       const rankedNodes = [...candidates.values()].sort((a, b) =>
         Number(exact.has(b.id)) - Number(exact.has(a.id)) || rank(a, b));
-      await probe(FINAL_EVIDENCE_READS, rankedNodes.slice(exact.size), exactQueue);
       const nodes = rankedNodes.filter(node => backed.has(node.id)).slice(0, MAX_START_NODES);
       const results = new Map<string, GraphRetrievalResult>();
       const excluded = new Set<string>();

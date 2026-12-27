@@ -11,11 +11,12 @@ import { getSearchResultLayer, isSearchLayer, matchesSearchLayer, type SearchLay
 import { SearchIndex, type SearchIndexRevision } from '../state/search-index.js'
 import { VectorIndex } from '../state/vector-index.js'
 import type { EmbeddingProvider } from '../types.js'
-import { interruptedVersionPaths, memoryToObservation, observationEmbedText, sameMemoryOwner, supersededAt } from '../state/memory-utils.js'
+import { interruptedVersionPaths, memoryToObservation, observationEmbedText, sameMemoryOwner, supersededAt, unscopedDigest } from '../state/memory-utils.js'
 import { LINK_WINDOW, memoryQuestion, rankLinkedMemories } from "./linked-memories.js";
 import { buildRecallResponse, MAX_RECALL_LIMIT, type RecallFormat } from "./recall-response.js";
 import { buildEvidenceResponse, EVIDENCE_BUDGET_ERROR, invalidEvidenceBudget } from "./recall-evidence.js";
-import { accessHold, livePredecessor, recordAccessBatch } from './access-tracker.js'
+import { accessHold, recordAccessBatch } from './access-tracker.js'
+import { heldLinkTags, livePredecessor } from './lifecycle.js'
 import { logger } from "../logger.js";
 import { withoutObservationSource } from "./observation-source.js";
 import { withKeyedLocks, withReentrantKeyedLock } from "../state/keyed-mutex.js";
@@ -705,15 +706,21 @@ async function demoteInterruptedSupersedes(kv: StateKV, paths: Memory[][]): Prom
 async function setAsideInterruptedSupersedes(kv: StateKV, memories: Memory[], current = () => true): Promise<Set<string>> {
   // Exclude ambiguous global links before following any path. Another
   // successor can still identify the retained version unambiguously.
-  const legacy = new Set<string>()
+  const byId = new Map(memories.map(row => [row.id, row]))
+  const legacy = new Set<Memory>()
   for (const row of memories) {
     if (!row.supersededProjects || !Array.isArray(row.supersedes)) continue
-    for (const id of row.supersedes) if (row.supersededProjects[id] === "global") legacy.add(id)
+    for (const id of row.supersedes) {
+      const prior = byId.get(id)
+      const tag = row.supersededProjects[id]
+      if (prior && tag && (tag === "global" || tag === unscopedDigest(prior))) legacy.add(prior)
+    }
   }
-  const held = new Set<string>()
-  for (const id of legacy) {
+  const held = new Map<string, ReadonlySet<string>>()
+  for (const prior of legacy) {
     if (!current()) return new Set()
-    if (await accessHold(kv, id)) held.add(id)
+    const hold = await accessHold(kv, prior.id)
+    if (hold) held.set(prior.id, await heldLinkTags(kv, prior, hold))
   }
   const interrupted = interruptedVersionPaths(memories, held)
   if (!current()) return new Set()

@@ -1506,7 +1506,8 @@ it.each(["before", "after"])("recovers a moving header after interruption %s the
   expect(await kv.get(KV.sessions,"s")).toMatchObject({title:"renamed",firstPrompt:"original",observationCount:2});
 });
 
-it.each(["restore", "reuse", "inferred-copy", "corrupt", "foreign-agent", "foreign-project"])(
+it.each(["restore", "reuse", "inferred-copy", "global-copy-heal", "global-copy-rebuild",
+  "corrupt", "foreign-agent", "foreign-project"])(
   "consolidation retains only a verified hidden legacy version link (%s)", async kind => {
     const { kv, sdk, call, move } = archiveFixture();
     registerRelationsFunction(sdk as never, kv as never);
@@ -1523,13 +1524,22 @@ it.each(["restore", "reuse", "inferred-copy", "corrupt", "foreign-agent", "forei
         narrative: id, timestamp: at, concepts: ["auth"], importance: 8, facts: [], files: [] });
     }
     const { linkScope } = await import("../src/state/memory-utils.js");
+    const globalCopy = kind.startsWith("global-copy-");
     const old = { ...base, id: "old", ...(kind === "foreign-agent" && { agentId: "other" }),
+      ...(globalCopy && { project: undefined }),
       ...(kind === "inferred-copy" && { linkScope: linkScope({ ...base, id: "old", project: undefined }) }) };
     await kv.set(KV.memories, "old", old);
     await kv.set(KV.memories, "head", { ...base, project, id: "head", isLatest: true, content: "Second",
       version: 2, parentId: "old", supersedes: ["old"] });
-    const hidden = await move("memory", "old");
+    const moveOld = (fingerprint?: string) => globalCopy
+      ? call("archive", { entityType: "memory", id: "old", project: "global",
+        requestId: fingerprint ? "showOld" : "hideOld", action: fingerprint ? "restore" : "archive", fingerprint })
+      : move("memory", "old", fingerprint);
+    const hidden = await moveOld();
     expect(hidden.success).toBe(true);
+    if (globalCopy) {
+      await kv.set(KV.memories, "old", { ...old, project: "q", isLatest: true, linkScope: linkScope(old) });
+    }
     if (kind === "reuse") await kv.set(KV.memories, "old", { ...base, id: "old", project: "q", content: "Different" });
     if (kind === "inferred-copy") await kv.set(KV.memories, "old", { ...old, project: "q" });
     if (kind === "corrupt") {
@@ -1538,16 +1548,27 @@ it.each(["restore", "reuse", "inferred-copy", "corrupt", "foreign-agent", "forei
       await kv.set(KV.archiveRows, vault, { ...base, id: "old", content: "Changed" });
     }
     expect(await call("consolidate", { project, minObservations: 1 })).toMatchObject({ consolidated: 1 });
-    const latest = (await kv.list<Memory>(KV.memories)).find(m => m.isLatest)!;
+    const latest = (await kv.list<Memory>(KV.memories)).find(m => m.isLatest && m.project === project)!;
     const history = async () => (await call("get-related", { memoryId: latest.id, maxHops: 1 }))
       .results.map((hit: {memory: Memory}) => hit.memory.id).sort();
-    expect(await history()).toEqual(["head"]);
+    expect.soft(await history()).toEqual(["head"]);
+    if (globalCopy) {
+      if (kind === "global-copy-heal") {
+        registerDiagnosticsFunction(sdk as never, kv as never);
+        await call("heal", { categories: ["memories"] });
+      } else {
+        await rebuildKeywordIndex(kv as never);
+        const { withKeyedLock } = await import("../src/state/keyed-mutex.js");
+        await withKeyedLock("mem:remember", async () => {});
+      }
+      expect(await kv.get(KV.memories, "old")).toMatchObject({ project: "q", isLatest: true });
+    }
     if (kind === "corrupt" || kind.startsWith("foreign")) {
       expect(latest.supersedes).not.toContain("old");
       return;
     }
-    if (kind === "reuse" || kind === "inferred-copy") await kv.delete(KV.memories, "old");
-    expect(await move("memory", "old", hidden.fingerprint)).toMatchObject({ success: true });
+    if (globalCopy || kind === "reuse" || kind === "inferred-copy") await kv.delete(KV.memories, "old");
+    expect(await moveOld(hidden.fingerprint)).toMatchObject({ success: true });
     expect(await history()).toEqual(["head", "old"]);
     await kv.set(KV.memories, "old", { ...base, id: "old", content: "Reuse after restoration" });
     expect(await history()).toEqual(["head"]);
@@ -1756,6 +1777,31 @@ it.each(["heal","rebuild"])("keeps a legacy global tag from demoting a reused un
     await withKeyedLock("mem:remember",async()=>{});
   }
   expect(await kv.get(KV.memories,"m")).toMatchObject({isLatest:false,content:"independent"});
+});
+
+it.each(["heal", "rebuild"])("keeps an inferred version link distinct from an unrelated archive during %s", async repair => {
+  const { kv, sdk, call, move } = archiveFixture();
+  registerRelationsFunction(sdk as never, kv as never);
+  registerDiagnosticsFunction(sdk as never, kv as never);
+  const { linkScope } = await import("../src/state/memory-utils.js");
+  const stamp = "2026-03-01T00:00:00Z";
+  const original = { id: "m", title: "Prior", type: "fact" as const, content: "Separate", version: 1,
+    createdAt: stamp, updatedAt: stamp, sessionIds: [], concepts: [], files: [], strength: 2, isLatest: true };
+  await kv.set(KV.memories, "m", { ...original, project: "p", content: "Archived owner" });
+  expect((await move("memory", "m")).success).toBe(true);
+  const binding = linkScope(original);
+  await kv.set(KV.memories, "m", { ...original, project: "q", linkScope: binding });
+  await kv.set(KV.memories, "n", { ...original, id: "n", content: "Next", project: "q", version: 2,
+    parentId: "m", supersedes: ["m"], supersededProjects: { m: binding } });
+  if (repair === "heal") await call("heal", { categories: ["memories"] });
+  else {
+    await rebuildKeywordIndex(kv as never);
+    const { withKeyedLock } = await import("../src/state/keyed-mutex.js");
+    await withKeyedLock("mem:remember", async () => {});
+  }
+  expect.soft(await kv.get(KV.memories, "m")).toMatchObject({ project: "q", isLatest: false });
+  expect((await call("get-related", { memoryId: "n", maxHops: 1 })).results)
+    .toContainEqual(expect.objectContaining({ memory: expect.objectContaining({ id: "m", project: "q" }) }));
 });
 
 it("does not traverse a legacy adoption through a different archived owner", async () => {

@@ -1,6 +1,7 @@
 import { TriggerAction, type IIIClient } from "iii-sdk";
 import type { Memory, MemoryRelation } from "../types.js";
 import { bindMemoryLinks, linkScope, matchesLinkScope, memoryToObservation, observationEmbedText, predecessorProjects, sameMemoryOwner, sharesMemoryScope, writeSuccessor } from "../state/memory-utils.js";
+import { heldLinkTags } from "./lifecycle.js";
 import { memoryTitleFromContent } from "./remember.js";
 import {
   getSearchIndex,
@@ -53,7 +54,7 @@ function computeConfidence(
   return Math.max(0, Math.min(1, score));
 }
 
-type LiveEndpoint = { row: Memory; reused: boolean };
+type LiveEndpoint = { row: Memory; held?: ReadonlySet<string> };
 
 async function forWrite(kv: StateKV, id: string) {
   const row = await kv.get<Memory>(KV.memories, id);
@@ -62,10 +63,11 @@ async function forWrite(kv: StateKV, id: string) {
   return blocksAccess(hold, row) ? null : row;
 }
 
-function ownsLink({row, reused}: LiveEndpoint, tag?: string): boolean {
+function ownsLink({row, held}: LiveEndpoint, tag?: string): boolean {
   // Before link bindings, unscoped relationships were tagged "global".
   // That alias can only be trusted while the original ID is unambiguous.
-  if (tag === "global") return !reused && (!!row.linkScope || !row.project || row.project === "global");
+  if (tag && held?.has(tag)) return false;
+  if (tag === "global") return !!row.linkScope || !row.project || row.project === "global";
   return matchesLinkScope(row, tag);
 }
 
@@ -74,7 +76,7 @@ function ownsVersion(prior: LiveEndpoint, next: LiveEndpoint): boolean {
   if (b.parentId !== a.id && !b.supersedes?.includes(a.id)) return false;
   if (b.supersededProjects && Object.hasOwn(b.supersededProjects, a.id))
     return ownsLink(prior, b.supersededProjects[a.id]) && (a.agentId || undefined) === (b.agentId || undefined);
-  if (prior.reused || next.reused) return false;
+  if (prior.held || next.held) return false;
   // Older workers could adopt a scoped row from an unscoped request and
   // vice versa. Follow completed adoptions for reads only, never for repair.
   return sameMemoryOwner(a, b) || (a.isLatest === false && b.parentId === a.id &&
@@ -85,7 +87,7 @@ function ownedRelation(r: MemoryRelation, a: LiveEndpoint, b: LiveEndpoint): boo
   const [source, target] = r.sourceId === a.row.id ? [a,b] : [b,a];
   if (r.sourceId !== source.row.id || r.targetId !== target.row.id) return false;
   // Legacy links belong to the archived owner, not its temporary replacement.
-  if (r.sourceProject === undefined && r.targetProject === undefined) return !a.reused && !b.reused;
+  if (r.sourceProject === undefined && r.targetProject === undefined) return !a.held && !b.held;
   return ownsLink(source, r.sourceProject) && ownsLink(target, r.targetProject);
 }
 
@@ -343,7 +345,7 @@ export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
         const memory = await kv.get<Memory>(KV.memories, current.id);
         const hold = memory ? await accessHold(kv, current.id) : null;
         if (!memory || blocksAccess(hold, memory)) { visited.add(current.id); continue; }
-        const endpoint = {row: memory, reused: !!hold};
+        const endpoint = {row: memory, held: hold ? await heldLinkTags(kv, memory, hold) : undefined};
         const adjacent = allRelations.filter(r => r.sourceId === current.id || r.targetId === current.id);
         if (current.from) {
           const from = current.from;
@@ -355,7 +357,7 @@ export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
           const cachedProject = prior.relatedProjects?.[current.id];
           // Before owner tags, evolve copied relatedIds without copying the
           // relation row. The reverse link still points to the older version.
-          const legacyLink = () => !hold && !from.reused && (
+          const legacyLink = () => !hold && !from.held && (
             (memory.project || "global") === (prior.project || "global") ||
             memory.relatedIds?.some(id => id === prior.id || prior.supersedes?.includes(id))
           );

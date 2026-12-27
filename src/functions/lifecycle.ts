@@ -5,6 +5,7 @@ import { KV } from "../state/schema.js";
 import { withKeyedLock, withReentrantKeyedLock } from "../state/keyed-mutex.js";
 import type { ArchiveManifest, ExportData, Memory, Session } from "../types.js";
 import { accessHold } from "./access-tracker.js";
+import { matchesPredecessor, unscopedDigest } from "../state/memory-utils.js";
 
 export function digest(value: unknown): string {
   return createHash("sha256")
@@ -31,6 +32,10 @@ export const address = (project: string, kind: string, id: string, session = "")
 export async function legacyVersion(kv: StateKV, id: string, live?: Memory) {
   const hold = await accessHold(kv, id);
   if (!hold) return live;
+  return archivedVersion(kv, id, hold);
+}
+
+async function archivedVersion(kv: StateKV, id: string, hold: ArchiveManifest) {
   if (hold.phase !== "hidden" || !Array.isArray(hold.rows)) return;
   const key = address(hold.project, "memory", id);
   if (digest([hold.project, key, hold.generation, hold.rows, hold.op]) !== hold.fingerprint) return;
@@ -39,6 +44,27 @@ export async function legacyVersion(kv: StateKV, id: string, live?: Memory) {
   const vault = digest([key, hold.fingerprint, row.scope, id]);
   const saved = await kv.get<Memory>(KV.archiveRows, vault);
   if (saved?.id === id && (saved.project || "global") === hold.project && digest(saved) === row.hash) return saved;
+}
+
+// A pre-inference digest may refer to the archived owner or a separately
+// imported live chain. Exclude only an actual collision or an unverified
+// alias. The old literal "global" has no identity to check.
+export async function heldLinkTags(kv: StateKV, live: Memory, hold: ArchiveManifest) {
+  const tags = new Set(["global"]);
+  const alias = unscopedDigest(live);
+  if (alias) {
+    const saved = await archivedVersion(kv, live.id, hold);
+    if (!saved || unscopedDigest(saved) === alias) tags.add(alias);
+  }
+  return tags;
+}
+
+export async function livePredecessor(kv: StateKV, prior: Memory, next: Memory) {
+  if (!matchesPredecessor(prior, next)) return false;
+  const tag = next.supersededProjects?.[prior.id];
+  if (!tag || (tag !== "global" && tag !== unscopedDigest(prior))) return true;
+  const hold = await accessHold(kv, prior.id);
+  return !hold || !(await heldLinkTags(kv, prior, hold)).has(tag);
 }
 
 export const lifecycle = <T>(run: () => Promise<T>) => withReentrantKeyedLock("lifecycle:publish", run);

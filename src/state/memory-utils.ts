@@ -72,6 +72,12 @@ export function linkScope(memory: Memory): string {
   ]));
 }
 
+// Inferred copies can still recognize a digest written before assignment.
+// Keep it separate from the binding of the current project.
+export function unscopedDigest(memory: Memory): string | undefined {
+  return memory.linkScope ?? (memory.project && memory.project !== "global" ? undefined : linkScope(memory));
+}
+
 export function matchesLinkScope(memory: Memory, tag?: string): boolean {
   // Older scoped links contain only the project name. An inferred project
   // must not adopt those links from an unrelated occupant of the same ID.
@@ -109,13 +115,14 @@ export function predecessorProjects(prior: Memory, inherit = true): Pick<Memory,
   return { supersededProjects: Object.fromEntries(entries) };
 }
 
-export function interruptedVersionPaths(memories: Memory[], heldGlobal?: ReadonlySet<string>): Memory[][] {
+export function interruptedVersionPaths(memories: Memory[], held?: ReadonlyMap<string, ReadonlySet<string>>): Memory[][] {
   const byId = new Map(memories.map(memory => [memory.id, memory]));
   const successors = new Map<string, Memory[]>();
   for (const memory of memories) {
     for (const id of Array.isArray(memory.supersedes) ? memory.supersedes : []) {
       const prior = byId.get(id);
-      if (heldGlobal?.has(id) && memory.supersededProjects?.[id] === "global") continue;
+      const tag = memory.supersededProjects?.[id];
+      if (tag && held?.get(id)?.has(tag)) continue;
       if (!prior || !matchesPredecessor(prior, memory)) continue;
       const list = successors.get(id);
       if (list) list.push(memory);

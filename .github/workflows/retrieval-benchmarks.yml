@@ -32,6 +32,7 @@ on:
       - "src/functions/cascade.ts"
       - "src/functions/consolidat*.ts"
       - "src/functions/context.ts"
+      - "src/functions/lifecycle.ts"
       - "src/functions/reflect.ts"
       - "src/functions/skill-extract.ts"
       - "src/functions/slots.ts"

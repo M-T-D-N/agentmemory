@@ -3,7 +3,7 @@ import type { StateKV } from "../state/kv.js";
 import { KV } from "../state/schema.js";
 import { withKeyedLock, withKeyedLocks } from "../state/keyed-mutex.js";
 import { sameMemoryOwner } from "../state/memory-utils.js";
-import { livePredecessor } from "./access-tracker.js";
+import { livePredecessor } from "./lifecycle.js";
 import { getSearchIndex, vectorIndexRemove, flushIndexSave } from "./search.js";
 import { recordAudit } from "./audit.js";
 import { findOrphanFacets, isFacetStillOrphan } from "./facets.js";

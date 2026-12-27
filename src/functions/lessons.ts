@@ -193,16 +193,19 @@ export function registerLessonsFunctions(sdk: IIIClient, kv: StateKV): void {
 
         if (existing && !existing.deleted) {
           const indexedTextChanged = !!context && !existing.context;
+          // Lesson details link by label. A known observation may still
+          // need its first visible link or one that aged out of the list.
+          const missingLabel = sourceIds.some(id => !existing.sourceIds?.includes(id));
           if (addedRefs.length) existing.observationRefs = [...refs, ...addedRefs];
-          if (repeated && !indexedTextChanged && !addedRefs.length) {
+          if (repeated && !indexedTextChanged && !addedRefs.length && !missingLabel) {
             return { success: true, action: "unchanged", lesson: existing };
           }
           if (indexedTextChanged) existing.context = context;
+          if (missingLabel) existing.sourceIds = mergeSourceIds(existing.sourceIds, sourceIds);
           if (repeated) {
             existing.updatedAt = new Date().toISOString();
           } else {
             reinforceLesson(existing);
-            if (sourceIds.length) existing.sourceIds = mergeSourceIds(existing.sourceIds, sourceIds);
           }
           await kv.set(KV.lessons, existing.id, existing);
           lessonRecords.set(existing.id, existing);

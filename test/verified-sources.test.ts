@@ -106,6 +106,17 @@ it.each([true, false])("updates verification without strengthening the same sour
   }
 });
 
+it("links a previously verified observation on a sourced resave without crediting it again", async () => {
+  const { call, kv } = await fixture();
+  const { lesson } = await call("lesson-save", input);
+  const request = { ...input, sourceIds: [address.observationId] };
+  expect(await call("lesson-save", request)).toMatchObject({action:"updated"});
+  expect(await kv.get(KV.lessons,lesson.id)).toMatchObject({
+    sourceIds: ["o"], observationRefs: [address], reinforcements: 0, confidence: lesson.confidence,
+  });
+  expect(await call("lesson-save", request)).toMatchObject({action:"unchanged"});
+});
+
 it.each([true, false])("recognizes a verified retry after its label ages out (deleted: %s)", async deleted => {
   const { call, kv } = await fixture();
   const request = { ...input, sourceIds: [address.observationId] };
@@ -117,8 +128,17 @@ it.each([true, false])("recognizes a verified retry after its label ages out (de
   expect(filled.observationRefs).toEqual([address]);
   if (deleted) await call("lesson-delete", { lessonId: lesson.id });
   const before = await kv.get(KV.lessons, lesson.id);
-  expect(await call("lesson-save", request)).toMatchObject({action:"unchanged"});
-  expect(await kv.get(KV.lessons, lesson.id)).toEqual(before);
+  if (deleted) {
+    expect(await call("lesson-save", request)).toMatchObject({action:"unchanged"});
+    expect(await kv.get(KV.lessons, lesson.id)).toEqual(before);
+  } else {
+    expect(await call("lesson-save", request)).toMatchObject({action:"updated"});
+    expect(await kv.get(KV.lessons, lesson.id)).toMatchObject({
+      sourceIds: [...filled.sourceIds.slice(1), "o"], confidence: filled.confidence,
+      reinforcements: filled.reinforcements, observationRefs: [address],
+    });
+    expect(await call("lesson-save", request)).toMatchObject({action:"unchanged"});
+  }
 });
 
 it("does not strengthen or revive a lesson on an observation-only retry", async () => {

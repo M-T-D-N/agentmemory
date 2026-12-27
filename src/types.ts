@@ -178,6 +178,8 @@ export interface Memory {
   recurrence?: number;
   parentId?: string;
   supersedes?: string[];
+  /** Stable link namespace when a previously unscoped row is assigned a project. */
+  linkScope?: string;
   /** Explicit owner of an ancestor adopted across an otherwise compatible scope. */
   supersededProjects?: Record<string, string>;
   relatedIds?: string[];

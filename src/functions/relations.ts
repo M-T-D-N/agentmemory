@@ -1,6 +1,6 @@
 import { TriggerAction, type IIIClient } from "iii-sdk";
 import type { Memory, MemoryRelation } from "../types.js";
-import { matchesPredecessor, memoryToObservation, observationEmbedText, writeSuccessor } from "../state/memory-utils.js";
+import { bindMemoryLinks, linkScope, memoryToObservation, observationEmbedText, predecessorProjects, sameMemoryOwner, sharesMemoryScope, writeSuccessor } from "../state/memory-utils.js";
 import { memoryTitleFromContent } from "./remember.js";
 import {
   getSearchIndex,
@@ -12,7 +12,7 @@ import { KV, generateId } from "../state/schema.js";
 import { StateKV, collectAll } from "../state/kv.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { safeAudit } from "./audit.js";
-import { accessHold, blocksAccess, memoryHeld, recordAccessBatch } from "./access-tracker.js";
+import { accessHold, blocksAccess, recordAccessBatch } from "./access-tracker.js";
 import { logger } from "../logger.js";
 
 const MEMORY_TYPES = new Set([
@@ -55,13 +55,38 @@ function computeConfidence(
 
 type LiveEndpoint = { row: Memory; reused: boolean };
 
+async function forWrite(kv: StateKV, id: string) {
+  const row = await kv.get<Memory>(KV.memories, id);
+  if (!row) return null;
+  const hold = await accessHold(kv, id);
+  return blocksAccess(hold, row) ? null : row;
+}
+
+function ownsLink({row, reused}: LiveEndpoint, tag?: string): boolean {
+  // Before link bindings, unscoped relationships were tagged "global".
+  // That alias can only be trusted while the original ID is unambiguous.
+  if (tag === "global") return !reused && (!!row.linkScope || linkScope(row) === "global");
+  return tag === linkScope(row);
+}
+
+function ownsVersion(prior: LiveEndpoint, next: LiveEndpoint): boolean {
+  const a = prior.row, b = next.row;
+  if (b.parentId !== a.id && !b.supersedes?.includes(a.id)) return false;
+  if (b.supersededProjects && Object.hasOwn(b.supersededProjects, a.id))
+    return ownsLink(prior, b.supersededProjects[a.id]) && (a.agentId || undefined) === (b.agentId || undefined);
+  if (prior.reused || next.reused) return false;
+  // Older workers could adopt a scoped row from an unscoped request and
+  // vice versa. Follow completed adoptions for reads only, never for repair.
+  return sameMemoryOwner(a, b) || (a.isLatest === false && b.parentId === a.id &&
+    b.supersedes?.includes(a.id) === true && sharesMemoryScope(a, b));
+}
+
 function ownedRelation(r: MemoryRelation, a: LiveEndpoint, b: LiveEndpoint): boolean {
   const [source, target] = r.sourceId === a.row.id ? [a,b] : [b,a];
   if (r.sourceId !== source.row.id || r.targetId !== target.row.id) return false;
   // Legacy links belong to the archived owner, not its temporary replacement.
   if (r.sourceProject === undefined && r.targetProject === undefined) return !a.reused && !b.reused;
-  return r.sourceProject === (source.row.project || "global") &&
-    r.targetProject === (target.row.project || "global");
+  return ownsLink(source, r.sourceProject) && ownsLink(target, r.targetProject);
 }
 
 export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
@@ -75,15 +100,17 @@ export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
       // Shares the lock with remember/evolve: relate rewrites whole memory
       // records, so any other writer of the same memory must be excluded.
       return withKeyedLock("mem:remember", async () => {
-        const source = await kv.get<Memory>(KV.memories, data.sourceId);
-        const target = await kv.get<Memory>(KV.memories, data.targetId);
-        if (!source || !target || await memoryHeld(kv, data.sourceId, source) || await memoryHeld(kv, data.targetId, target)) {
+        let source = await forWrite(kv, data.sourceId);
+        let target = data.sourceId === data.targetId ? source : await forWrite(kv, data.targetId);
+        if (!source || !target) {
           return {
             success: false,
             error: "source or target memory not found",
           };
         }
 
+        source = await bindMemoryLinks(kv, source);
+        target = source.id === target.id ? source : await bindMemoryLinks(kv, target);
         const confidence =
           data.confidence !== undefined
             ? Math.max(0, Math.min(1, data.confidence))
@@ -93,8 +120,8 @@ export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
           type: data.type,
           sourceId: data.sourceId,
           targetId: data.targetId,
-          sourceProject: source.project || "global",
-          targetProject: target.project || "global",
+          sourceProject: linkScope(source),
+          targetProject: linkScope(target),
           createdAt: new Date().toISOString(),
           confidence,
         };
@@ -103,7 +130,7 @@ export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
         await kv.set(KV.relations, relationId, relation);
 
         const cacheLink = async (row: Memory, other: Memory) => {
-          const project = other.project || "global";
+          const project = linkScope(other);
           row.relatedIds ??= [];
           if (!row.relatedIds.includes(other.id)) row.relatedIds.push(other.id);
           else if (row.relatedProjects?.[other.id] === project) return false;
@@ -168,8 +195,8 @@ export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
         return { success: false, error: `invalid type: ${data.newType}` };
       }
       return withKeyedLock("mem:remember", async () => {
-        const existing = await kv.get<Memory>(KV.memories, data.memoryId);
-        if (!existing || await memoryHeld(kv, data.memoryId, existing)) {
+        let existing = await forWrite(kv, data.memoryId);
+        if (!existing) {
           return { success: false, error: "memory not found", code: "not_found" };
         }
         if (existing.isLatest === false) {
@@ -188,6 +215,7 @@ export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
           return { success: false, error: "nothing changed", code: "unchanged" };
         }
 
+        existing = await bindMemoryLinks(kv, existing);
         const titleWasDerived =
           existing.title === memoryTitleFromContent(existing.content);
         const now = new Date().toISOString();
@@ -204,8 +232,11 @@ export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
           version: (existing.version || 1) + 1,
           parentId: existing.id,
           supersedes: [existing.id, ...(existing.supersedes || [])],
+          ...predecessorProjects(existing),
           isLatest: true,
         };
+        if (!evolved.project || evolved.project === "global") evolved.linkScope = generateId("link");
+        else delete evolved.linkScope;
 
         await writeSuccessor(kv, evolved, existing, now);
         try {
@@ -248,8 +279,8 @@ export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
           type: "supersedes",
           sourceId: evolved.id,
           targetId: existing.id,
-          sourceProject: evolved.project || "global",
-          targetProject: existing.project || "global",
+          sourceProject: linkScope(evolved),
+          targetProject: linkScope(existing),
           createdAt: now,
           confidence: 1.0,
         };
@@ -318,8 +349,7 @@ export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
           const from = current.from;
           const prior = from.row;
           const pair = adjacent.filter(r => r.sourceId === prior.id || r.targetId === prior.id);
-          const declared = matchesPredecessor(memory, prior) &&
-            (prior.parentId === current.id || prior.supersedes?.includes(current.id));
+          const declared = ownsVersion(endpoint, from);
           // Legacy relatedIds still work on ordinary rows. An explicit
           // owner mismatch cannot be bypassed via the cached ID list.
           const cachedProject = prior.relatedProjects?.[current.id];
@@ -330,7 +360,7 @@ export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
             memory.relatedIds?.some(id => id === prior.id || prior.supersedes?.includes(id))
           );
           const cached = !pair.length && prior.relatedIds?.includes(current.id) &&
-            (cachedProject !== undefined ? cachedProject === (memory.project || "global") : legacyLink());
+            (cachedProject !== undefined ? ownsLink(endpoint, cachedProject) : legacyLink());
           if (!declared && !cached && !pair.some(r => ownedRelation(r, from, endpoint))) continue;
         }
         visited.add(current.id);

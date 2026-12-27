@@ -11,7 +11,7 @@ import { scanSessionObservations } from "../state/observation-scan.js";
 import { safeAudit } from "./audit.js";
 import { withKeyedLocks } from "../state/keyed-mutex.js";
 import { stableStringify } from "../capture/event-id.js";
-import { matchesPredecessor, predecessorProjects, supersededAt } from "../state/memory-utils.js";
+import { bindMemoryLinks, matchesPredecessor, predecessorProjects, supersededAt } from "../state/memory-utils.js";
 import { flushIndexSave, indexMemory, unindexMemory } from "./search.js";
 
 const CONSOLIDATION_SYSTEM = `You are a memory consolidation engine. Given a set of related observations from coding sessions, synthesize them into a single long-term memory.
@@ -235,7 +235,7 @@ export function registerConsolidateFunction(
               memory.title.toLowerCase() === parsed.title.toLowerCase(),
             );
             if (sameTitle.length > 1) return false;
-            const previous = sameTitle[0];
+            const previous = sameTitle[0] && await bindMemoryLinks(kv, sameTitle[0]);
             const memory: Memory = {
               id: generateId("mem"),
               createdAt: now,
@@ -250,7 +250,7 @@ export function registerConsolidateFunction(
                   (obsIds.some((id) => !(previous.sourceObservationIds ?? []).includes(id)) ? 1 : 0),
                 parentId: previous.id,
                 supersedes: [previous.id, ...(previous.supersedes || [])],
-                ...predecessorProjects(previous, scopedProject),
+                ...predecessorProjects(previous),
               }),
               ...(scopedProject !== undefined && { project: scopedProject }),
             };

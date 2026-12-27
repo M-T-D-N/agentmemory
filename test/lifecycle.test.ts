@@ -8,6 +8,7 @@ import { registerObserveFunction } from "../src/functions/observe.js";
 import { registerCaptureFunctions } from "../src/functions/capture.js";
 import { getSearchIndex, rebuildKeywordIndex } from "../src/functions/search.js";
 import { registerDiagnosticsFunction } from "../src/functions/diagnostics.js";
+import { inferMemoryProjects } from "../src/functions/migrate.js";
 import { captureEventScope } from "../src/capture/event-record.js";
 import { createImporter } from "../src/functions/export-import.js";
 import { VERSION } from "../src/version.js";
@@ -1582,6 +1583,124 @@ it("scores only the current relation between reused endpoints in either directio
   }
   await restore();
   expect((await call("get-related",{memoryId:"base"})).results).toMatchObject([{confidence:0.99}]);
+});
+
+it.each(["prior","next"])("traverses pre-upgrade scoped adoption with an unscoped %s", async side => {
+  const {kv,sdk,call} = archiveFixture();
+  registerRelationsFunction(sdk as never,kv as never);
+  const common = {type:"fact",title:"Adopted",content:"source",concepts:[],files:[],sessionIds:[],
+    createdAt:"2026-01-01T00:00:00Z",updatedAt:"2026-01-02T00:00:00Z",strength:2};
+  await kv.set(KV.memories,"m",{...common,id:"m",version:1,isLatest:false,project:side==="prior"?undefined:"p"});
+  await kv.set(KV.memories,"n",{...common,id:"n",version:2,isLatest:true,parentId:"m",supersedes:["m"],
+    project:side==="next"?undefined:"p"});
+  const read=await call("get-related",{memoryId:"n",maxHops:1});
+  expect(read.results).toContainEqual(expect.objectContaining({memory:expect.objectContaining({id:"m"})}));
+});
+
+it("does not traverse a legacy adoption through a different archived owner", async () => {
+  const {kv,sdk,call,move} = archiveFixture();
+  registerRelationsFunction(sdk as never,kv as never);
+  const prior = {id:"m",project:"p",content:"predecessor",isLatest:false};
+  await kv.set(KV.memories,"m",prior);
+  await kv.set(KV.memories,"n",{id:"n",isLatest:true,parentId:"m",supersedes:["m"]});
+  const read = async () => (await call("get-related",{memoryId:"n",maxHops:1})).results;
+  expect(await read()).toHaveLength(1);
+  expect((await move("memory","m")).success).toBe(true);
+  await kv.set(KV.memories,"m",{...prior,project:"q",content:"unrelated"});
+  expect(await read()).toEqual([]);
+});
+
+it("preserves existing global link tags through a new relation and project inference", async () => {
+  const {kv,sdk,call} = archiveFixture();
+  registerRelationsFunction(sdk as never,kv as never);
+  const common = {type:"fact",title:"Memory",content:"old",concepts:[],files:[],sessionIds:[]};
+  await kv.set(KV.sessions,"s",{id:"s",project:"p"});
+  await kv.set(KV.memories,"m",{...common,id:"m",sessionIds:["s"],isLatest:false});
+  await kv.set(KV.memories,"n",{...common,id:"n",project:"p",isLatest:true,parentId:"m",
+    supersedes:["m"],supersededProjects:{m:"global"}});
+  await kv.set(KV.memories,"b",{...common,id:"b",project:"q"});
+  await kv.set(KV.memories,"c",{...common,id:"c",project:"q"});
+  await kv.set(KV.relations,"old",{sourceId:"m",targetId:"b",sourceProject:"global",
+    targetProject:"q",confidence:0.9,type:"related"});
+  const check = async () => {
+    for (const id of ["n","b"]) {
+      const response=await call("get-related",{memoryId:id,maxHops:1});
+      expect.soft(response.results).toContainEqual(expect.objectContaining({memory:expect.objectContaining({id:"m"})}));
+    }
+  };
+  await check();
+  expect((await call("relate",{sourceId:"m",targetId:"c",type:"related",confidence:0.3})).success).toBe(true);
+  await check();
+  await inferMemoryProjects(kv as never);
+  await check();
+});
+
+it.each([undefined,"global"])("keeps inferred relationships without donating them to a reused %s ID", async project => {
+  const {kv,sdk,call,move} = archiveFixture();
+  registerRelationsFunction(sdk as never,kv as never);
+  const stamp="2026-01-01T00:00:00Z";
+  const common={title:"Inference",content:"start",isLatest:true,type:"fact",strength:2,version:1,
+    concepts:[],files:[],createdAt:stamp,updatedAt:stamp,sessionIds:[]};
+  await kv.set(KV.sessions,"assigned",{id:"assigned",project:"p"});
+  await kv.set(KV.memories,"m",{...common,id:"m",sessionIds:["assigned"]});
+  await kv.set(KV.memories,"b",{...common,id:"b",project:"q"});
+  const link=async(confidence:number) => call("relate",{sourceId:"m",targetId:"b",type:"related",confidence});
+  const score=async(id:string,other:string)=> (await call("get-related",{memoryId:id,maxHops:1}))
+    .results.find((r:{memory:{id:string}})=>r.memory.id===other)?.confidence;
+  expect((await link(0.99)).success).toBe(true);
+  const evolved=await call("evolve",{memoryId:"b",newContent:"next"});
+  await inferMemoryProjects(kv as never);
+  expect(await kv.get(KV.memories,"m")).toMatchObject({project:"p"});
+  expect.soft(await score("m","b")).toBe(0.99);
+  expect.soft(await score("b","m")).toBe(0.99);
+  expect.soft(await score(evolved.memory.id,"m")).toBeDefined();
+  const hidden=await move("memory","m");
+  expect(hidden.success).toBe(true);
+  await kv.set(KV.memories,"m",{...common,id:"m",content:"independent",project});
+  expect.soft(await score("b","m")).toBeUndefined();
+  expect.soft(await score(evolved.memory.id,"m")).toBeUndefined();
+  await link(0.1);
+  expect.soft(await score("b","m")).toBe(0.1);
+  expect.soft(await score("m","b")).toBe(0.1);
+  // Remove both replacement-owned slots. A live access log would
+  // intentionally block restore of the archived owner's log.
+  const {withKeyedLock} = await import("../src/state/keyed-mutex.js");
+  await withKeyedLock("mem:access:m", async () => {
+    await kv.delete(KV.accessLog,"m");
+  });
+  await kv.delete(KV.memories,"m");
+  expect((await move("memory","m",hidden.fingerprint)).success).toBe(true);
+  expect.soft(await score("b","m")).toBe(0.99);
+  expect.soft(await score(evolved.memory.id,"m")).toBeDefined();
+});
+
+it.each([
+  ["heal", "before"], ["heal", "after"], ["rebuild", "before"], ["rebuild", "after"],
+])("does not demote a replacement during %s with inference %s evolution", async (repair, timing) => {
+  const {kv,sdk,call,move} = archiveFixture();
+  registerRelationsFunction(sdk as never,kv as never);
+  registerDiagnosticsFunction(sdk as never,kv as never);
+  const stamp="2026-01-01T00:00:00Z";
+  const base={id:"m",title:"Inference",content:"start",isLatest:true,type:"fact",strength:2,version:1,
+    concepts:[],files:[],createdAt:stamp,updatedAt:stamp,sessionIds:["assigned"]};
+  await kv.set(KV.sessions,"assigned",{id:"assigned",project:"p"});
+  await kv.set(KV.memories,"m",base);
+  if (timing === "before") await inferMemoryProjects(kv as never);
+  const next = await call("evolve",{memoryId:"m",newContent:"next"});
+  if (timing === "after") await inferMemoryProjects(kv as never);
+  expect(next.success).toBe(true);
+  expect((await call("get-related",{memoryId:next.memory.id,maxHops:1})).results)
+    .toContainEqual(expect.objectContaining({memory:expect.objectContaining({id:"m",project:"p"})}));
+  expect((await move("memory","m")).success).toBe(true);
+  await kv.set(KV.memories,"m",{...base,content:"replacement",sessionIds:[]});
+  if (repair==="heal") await call("heal",{categories:["memories"]});
+  else {
+    await rebuildKeywordIndex(kv as never);
+    const {withKeyedLock} = await import("../src/state/keyed-mutex.js");
+    await withKeyedLock("mem:remember", async () => {});
+  }
+  expect(await kv.get(KV.memories,"m")).toMatchObject({content:"replacement",isLatest:true});
+  expect((await call("get-related",{memoryId:next.memory.id,maxHops:1})).results).toEqual([]);
 });
 
 it("keeps a pre-upgrade unscoped link inherited from a previous version within one hop", async () => {

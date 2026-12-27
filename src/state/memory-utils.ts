@@ -1,6 +1,6 @@
 import type { CompressedObservation, Lesson, Memory } from "../types.js";
 import type { StateKV } from "./kv.js";
-import { KV } from "./schema.js";
+import { generateId, KV } from "./schema.js";
 import { withReentrantKeyedLock } from "./keyed-mutex.js";
 
 const MAX_DATE_MS = 8.64e15;
@@ -56,25 +56,37 @@ export function sameMemoryOwner(a: Memory, b: Memory): boolean {
     (a.agentId || undefined) === (b.agentId || undefined);
 }
 
+export function linkScope(memory: Memory): string {
+  return memory.linkScope || memory.project || "global";
+}
+
+// The global namespace isn't a permanent owner. A later project inference
+// can move this row while a different import reuses its ID in global scope.
+// Bind before publishing the first reference, under mem:remember.
+export async function bindMemoryLinks<T extends Memory>(kv: StateKV, row: T): Promise<T> {
+  if (row.linkScope || (row.project && row.project !== "global")) return row;
+  const bound = { ...row, linkScope: generateId("link") };
+  await kv.set(KV.memories, row.id, bound);
+  return bound;
+}
+
 export function matchesPredecessor(prior: Memory, next: Memory): boolean {
   if (!next.supersededProjects || !Object.hasOwn(next.supersededProjects, prior.id))
     return sameMemoryOwner(prior, next);
-  return next.supersededProjects[prior.id] === (prior.project || "global") &&
+  return next.supersededProjects[prior.id] === linkScope(prior) &&
     (prior.agentId || undefined) === (next.agentId || undefined);
 }
 
-export function predecessorProjects(prior: Memory, project?: string, inherit = true): Pick<Memory, "supersededProjects"> {
-  const owner = prior.project || "global";
-  const entries: Array<[string, string]> = [];
-  if (owner !== (project || "global")) entries.push([prior.id, owner]);
+export function predecessorProjects(prior: Memory, inherit = true): Pick<Memory, "supersededProjects"> {
+  const entries: Array<[string, string]> = [[prior.id, linkScope(prior)]];
   if (inherit) {
     for (const id of prior.supersedes ?? []) {
-      const original = prior.supersededProjects && Object.hasOwn(prior.supersededProjects, id)
-        ? prior.supersededProjects[id] : owner;
-      if (original !== (project || "global")) entries.push([id, original]);
+      // A legacy ancestor never owned its descendant's binding.
+      if (prior.supersededProjects && Object.hasOwn(prior.supersededProjects, id))
+        entries.push([id, prior.supersededProjects[id]]);
     }
   }
-  return entries.length ? { supersededProjects: Object.fromEntries(entries) } : {};
+  return { supersededProjects: Object.fromEntries(entries) };
 }
 
 export function interruptedVersionPaths(memories: Memory[]): Memory[][] {

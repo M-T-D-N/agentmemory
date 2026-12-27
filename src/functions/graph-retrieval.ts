@@ -274,6 +274,29 @@ export class GraphQuery {
           (backed ? selected : queue).push(node);
         }
       };
+      // Finish a small exact set before paging through dense partials.
+      // Up to one result page of citations gets first use of half the
+      // remaining reads. For larger exact sets, only extend that head
+      // start if there's room for a full posting and its projections.
+      const exactIds = new Set<string>();
+      const available = MAX_EVIDENCE - this.examinedEvidence;
+      count: for (const node of exactQueue) {
+        for (const id of node.sourceObservationIds ?? []) {
+          if (!this.evidence.has(id)) exactIds.add(id);
+          if (exactIds.size > available) break count;
+        }
+      }
+      const beforeExact = discoveryReads();
+      const allowance = Math.floor(beforeExact / 2);
+      const spare = beforeExact - 2 * MAX_CANDIDATES;
+      const initialEvidence = this.examinedEvidence;
+      while (exactQueue.length && !reader.exhausted && exactIds.size <= available &&
+          beforeExact - discoveryReads() < allowance) {
+        await probe(exactQueue);
+        const checked = this.examinedEvidence - initialEvidence;
+        const spent = beforeExact - discoveryReads();
+        if (exactIds.size > MAX_RESULTS && checked && spent * exactIds.size > checked * spare) break;
+      }
       // The 128-entry limit belongs to a posting, not to the union of
       // unrelated terms. Rotate pages under the shared reader budget so a
       // rejected alias cannot consume another term's last candidate.

@@ -81,13 +81,15 @@ async function recoverStaleSession(
   sessionId: string,
   graphInstanceId?: string,
   skipGraph = false,
+  requireGrant = false,
 ): Promise<boolean | "graphOnly"> {
   try {
     const result = await sdk.trigger({
       function_id: "event::session::stopped",
       // Suppress the per-session consolidation fan-out: eviction runs a
       // single corpus-wide consolidation pass after all recoveries instead.
-      payload: { sessionId, skipConsolidation: true, ...(graphInstanceId && { graphInstanceId }), ...(skipGraph && { skipGraph }) },
+      payload: { sessionId, skipConsolidation: true, ...(graphInstanceId && { graphInstanceId }),
+        ...(skipGraph && { skipGraph }), ...(requireGrant && { requireGrant }) },
     });
     if (graphInstanceId && (result as { error?: string } | null)?.error === "no_provider") return "graphOnly";
     if (!isValidRecoveryResult(result)) {
@@ -228,6 +230,7 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
             }
           }
           const durable = cooperative || !!receipt;
+          const requireGrant = !!receipt && !receipt.admitted;
           if (summarized && !receipt) continue;
           if (dryRun && !durable) {
             stats.staleSessions++;
@@ -311,7 +314,7 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
                   if (!prepared) continue;
                 }
                 const outcome = await recoverStaleSession(sdk, session.id, durable ? instance : undefined,
-                  receipt?.admitted && receipt.graphOnly);
+                  receipt?.admitted && receipt.graphOnly, requireGrant);
                 if (!outcome) continue;
                 graphOnly = outcome === "graphOnly";
                 recovered = outcome === true;

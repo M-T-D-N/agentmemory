@@ -633,13 +633,13 @@ async function recoveryFixture() {
   return { ...f, id, evict, live, summarize, compress };
 }
 
-it("recovers a transient identity failure without admitting an unbound graph job", async () => {
+it("binds the stop job to the same identity as the terminal update", async () => {
   const f = await recoveryFixture();
   const extract = vi.fn();
   f.handlers.set("mem::graph-extract", extract);
   const live = await f.kv.get<import("../src/types.js").Session>(KV.sessions,f.id);
-  vi.spyOn(f.kv, "update").mockRejectedValueOnce(Error("identity unavailable"));
-  const identity = await graphStopIdentity(f.kv,live!);
+  const {identity,updates} = graphStopIdentity(live!);
+  await f.kv.update(KV.sessions,f.id,[...updates,{type:"set",path:"status",value:"completed"}]);
   await f.handlers.get("event::session::stopped")!({sessionId:f.id, ...identity});
   expect(f.summarize).toHaveBeenCalledOnce();
   const owner = (await f.kv.get<{graphInstanceId:string}>(KV.sessions, f.id))?.graphInstanceId;
@@ -692,6 +692,32 @@ it("keeps owner-checked heuristic extraction available on a keyless stop", async
   expect(await f.coverage("live")).toBeNull();
   expect(await stop(owner)).toMatchObject({llm:false,batches:1});
   expect(primary.compress).not.toHaveBeenCalled();
+});
+
+it("retains an unadmitted model recovery across a keyless restart with yielding off", async () => {
+  const f = await recoveryFixture();
+  f.handlers.set("mem::graph-extract", async () => { throw Error("admission unavailable"); });
+  await f.evict();
+  stops.pop()!();
+  vi.stubEnv("AGENTMEMORY_GRAPH_YIELD","false");
+  const restart = async (model:MemoryProvider) => {
+    const worker = await setup(model, f.state);
+    registerEventTriggers(worker.sdk as never, f.kv);
+    registerEvictFunction(worker.sdk as never, f.kv);
+    worker.handlers.set("mem::summarize",async () => ({success:true,unchanged:true}));
+    return () => worker.handlers.get("mem::evict")!({});
+  };
+  await f.kv.set(KV.config,"eviction",{maxObservationsPerProject:1});
+  const keyless = await restart({...provider(),name:"noop"});
+  expect(await keyless()).toMatchObject({staleSessions:0,capEvictions:0});
+  expect(await f.live()).not.toBeNull();
+  expect(await f.kv.list(KV.observations(f.id))).toHaveLength(2);
+  stops.pop()!();
+  const restored = await restart(provider());
+  expect(await restored()).toMatchObject({staleSessions:0});
+  await vi.advanceTimersByTimeAsync(6000);
+  expect((await f.coverage(f.id))?.observations).toMatchObject({a:{llm:true}, b:{llm:true}});
+  expect(await restored()).toMatchObject({staleSessions:1});
 });
 
 it("holds admission through observation deletion under the project cap", async () => {

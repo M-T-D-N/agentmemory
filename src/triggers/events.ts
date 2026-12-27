@@ -53,7 +53,7 @@ export function registerEventTriggers(sdk: IIIClient, kv: StateKV): void {
   // Match the worker's queue policy at registration. Both paths still run heuristics.
   const cooperative = isGraphExtractionEnabled() && isGraphYieldEnabled();
   sdk.registerFunction("event::session::stopped", async (data: {
-    sessionId: string; skipConsolidation?: boolean; graphInstanceId?: string; skipGraph?: boolean;
+    sessionId: string; skipConsolidation?: boolean; graphInstanceId?: string; skipGraph?: boolean; requireGrant?: boolean;
   }) => {
     // A transient read after summary publication must not lose the only
     // changed-summary notification. Never act on an unverified replacement.
@@ -82,10 +82,14 @@ export function registerEventTriggers(sdk: IIIClient, kv: StateKV): void {
       // Wait for durable admission, not the provider. A retry of a stop whose
       // summary was already stored must be able to recreate a missing grant.
       try {
-        await sdk.trigger({ function_id: "mem::graph-extract", payload: {
+        const grant = await sdk.trigger({ function_id: "mem::graph-extract", payload: {
           sessionId: data.sessionId, enqueue: true,
           ...(data.graphInstanceId && { graphInstanceId: data.graphInstanceId }),
         } });
+        // Keyless workers may add heuristic links but cannot discharge a
+        // persisted model obligation. Keep that recovery retryable.
+        if (data.requireGrant && !(grant as { queued?: boolean } | undefined)?.queued)
+          throw Error("Graph recovery awaiting a model grant");
       } catch (error) {
         if (summary?.unchanged === true) throw error;
         admissionFailure = { error };

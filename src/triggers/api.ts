@@ -1363,9 +1363,10 @@ export function registerApiTriggers(
           await kv.update(KV.sessions, sessionId, updates);
           return "deferred" as const;
         }
-        const identity = await graphStopIdentity(kv, session);
+        const { identity, updates } = graphStopIdentity(session);
         await requestSummaryRefresh(kv, sessionId);
         await kv.update(KV.sessions, sessionId, [
+          ...updates,
           { type: "set", path: "endedAt", value: new Date().toISOString() },
           { type: "set", path: "status", value: "completed" },
         ]);

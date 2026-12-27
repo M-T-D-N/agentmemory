@@ -57,13 +57,14 @@ export function registerSessionSweepFunction(sdk: IIIClient, kv: StateKV): void 
           const abandonedSession = await withKeyedLock(`obs:${candidate.id}`, async () => {
             const current = await kv.get<Session>(KV.sessions, candidate.id);
             if (!isStaleActive(current, cutoff)) return null;
-            const identity = (current.observationCount ?? 0) > 0 ? await graphStopIdentity(kv, current) : {};
+            const { identity, updates } = graphStopIdentity(current, (current.observationCount ?? 0) > 0);
             await requestSummaryRefresh(kv, candidate.id);
             await kv.update(KV.sessions, candidate.id, [
+              ...updates,
               { type: "set", path: "status", value: "abandoned" },
               { type: "set", path: "endedAt", value: new Date().toISOString() },
             ]);
-            return { ...current, ...identity };
+            return { observationCount: current.observationCount, ...identity };
           });
           if (!abandonedSession) continue;
           abandonedIds.push(candidate.id);

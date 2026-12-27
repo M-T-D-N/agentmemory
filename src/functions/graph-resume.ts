@@ -40,17 +40,16 @@ export async function ensureGraphOwner(kv: StateKV, session: Session) {
 
 // Capture the instance under the initiator's observation lock, before the
 // detached stop can race a forget followed by reuse of the same session ID.
-export async function graphStopIdentity(kv: StateKV, session: Session): Promise<{graphInstanceId?: string}> {
-  if (!isGraphExtractionEnabled() || !isGraphYieldEnabled()) return {};
-  try {
-    return { graphInstanceId: await ensureGraphOwner(kv, session) };
-  } catch {
-    // Still under obs:<session>. A lost acknowledgement may already have
-    // assigned the owner. Retry once before committing a terminal status.
-    const live = await kv.get<Session>(KV.sessions, session.id);
-    if (!live) throw Error("Missing session during graph admission");
-    return { graphInstanceId: await ensureGraphOwner(kv, live) };
-  }
+export function graphStopIdentity(session: Session, hasWork = true) {
+  // Publish the owner together with the terminal status. A separate identity
+  // write must never become a prerequisite for finalization or summarization.
+  const graphInstanceId = hasWork && isGraphExtractionEnabled() && isGraphYieldEnabled()
+    ? session.graphInstanceId || generateId("grant") : undefined;
+  return {
+    identity: graphInstanceId ? { graphInstanceId } : {},
+    updates: graphInstanceId && !session.graphInstanceId
+      ? [{ type: "set" as const, path: "graphInstanceId", value: graphInstanceId }] : [],
+  };
 }
 
 export async function graphGrantPending(kv: StateKV, session: Session) {

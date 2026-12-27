@@ -21,10 +21,17 @@ describe("api::session::end → event::session::stopped", () => {
       const kv = mockKV();
       await kv.set(KV.sessions, "a", { id: "a", status: "active" });
       const send = vi.spyOn(sdk, "trigger");
+      const update = kv.update.bind(kv);
+      vi.spyOn(kv,"update").mockImplementation(async (scope,key,ops) => {
+        if (scope === KV.sessions && ops.length === 1 && ops[0]?.path === "graphInstanceId")
+          throw Error("standalone identity write unavailable");
+        return update(scope,key,ops);
+      });
       registerApiTriggers(sdk as never, kv as never);
       await sdk.fns.get("api::session::end")!({ body: { sessionId: "a" }, headers: {}, query_params: {} });
       const owner = (await kv.get<{ graphInstanceId?: string }>(KV.sessions, "a"))?.graphInstanceId;
       expect(owner).toBeTruthy();
+      expect(await kv.get(KV.sessions,"a")).toMatchObject({status:"completed",graphInstanceId:owner});
       expect(send).toHaveBeenCalledWith(expect.objectContaining({
         function_id: "event::session::stopped", payload: { sessionId: "a", graphInstanceId: owner },
       }));

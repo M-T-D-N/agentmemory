@@ -87,9 +87,10 @@ export function registerSessionFinalizeFunction(sdk: IIIClient, kv: StateKV): vo
             }
             const idleUntil = lastActivityMs(session) + idleMs;
             if (idleUntil > now) return idleUntil;
-            const identity = await graphStopIdentity(kv, session);
+            const { identity, updates } = graphStopIdentity(session);
             await requestSummaryRefresh(kv, sessionId);
             await kv.update(KV.sessions, sessionId, [
+              ...updates,
               { type: "set", path: "endedAt", value: new Date(now).toISOString() },
               { type: "set", path: "status", value: "completed" },
             ]);

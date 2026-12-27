@@ -32,7 +32,8 @@ const nodeTypes = new Set(["file","function","concept","error","decision","patte
 const edgeTypes = new Set(["uses","imports","modifies","causes","fixes","depends_on","related_to",
   "works_at","prefers","blocked_by","caused_by","optimizes_for","rejected","avoids","located_in","succeeded_by"]);
 const clean = (s: unknown): s is string => typeof s === "string" && !!s && s.trim() === s && s.length <= 1024;
-const id = (s: unknown): s is string => clean(s) && !s.includes("|") && !Object.hasOwn(Object.prototype,s);
+const id = (s: unknown): s is string => clean(s) && Buffer.byteLength(s) <= 1024 &&
+  !s.includes("|") && !Object.hasOwn(Object.prototype,s);
 const only = (obj: object, fields: string[]) => !!obj && Object.keys(obj).every(k=>fields.includes(k));
 const invalid = { success:false, error:"Invalid graph edit or unavailable source" };
 const conflict = { success:false, error:"Graph edit conflict. Preview again." };
@@ -87,8 +88,7 @@ async function plan(kv: StateKV, data: GraphEdit, refs: ObservationRef[]) {
   const nodes: GraphNode[] = [], edges: GraphEdge[] = [];
   const createdAt = new Date().toISOString();
   function markEvidenceChange(row: Row) {
-    // Bounded nodes use revision-only LWW. Other rows have a separate evidence clock.
-    if ("name" in row && !allSources()) row.updatedAt = createdAt;
+    // A citation-only edit must never win a peer's metadata comparison.
     row.evidenceUpdatedAt = createdAt;
   }
   function reviseSource(row: Row, id: string, action: "remove" | "replace" | "restore") {
@@ -145,7 +145,13 @@ async function plan(kv: StateKV, data: GraphEdit, refs: ObservationRef[]) {
       if (old && (old.project!==project || old.stale || old.id!==row.id || identity(old)!==key ||
           ("isLatest" in old && old.isLatest===false))) return null;
       const next = old ? await expandSources(kv,old) : row;
-      if (old && ids.some(id => !next.sourceObservationIds.includes(id))) markEvidenceChange(next);
+      if (old) {
+        const added = ids.filter(id => !next.sourceObservationIds.includes(id));
+        if (added.length) markEvidenceChange(next);
+        // Plain bounded nodes retain revision-only LWW. Mark just the
+        // manually added citations for the independent source merge path.
+        if (node && !allSources()) for (const id of added) reviseSource(next, id, "replace");
+      }
       if (next.sourceRevisions) for (const id of ids) reviseSource(next, id, "restore");
       next.sourceObservationIds = [...new Set([...next.sourceObservationIds,...ids])];
       // A manual addition must never silently evict another source.

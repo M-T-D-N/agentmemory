@@ -106,9 +106,34 @@ it.each([true, false])("updates verification without strengthening the same sour
   }
 });
 
+it.each([false,true])("recognizes new verified evidence despite an existing label (deleted: %s)",async deleted=>{
+  const {call,kv}=await fixture();
+  const args = {...input,sourceIds:["known"]};
+  const {lesson}=await call("lesson-save",args);
+  if (deleted) await call("lesson-delete",{lessonId:lesson.id});
+  await kv.set(KV.observations("s"),"new",{id:"new",sessionId:"s",title:"new"});
+  const next = {...args,observationRefs:[{sessionId:"s",observationId:"new"}]};
+  const result=await call("lesson-save",next);
+  expect(result.action).toBe(deleted ? "created" : "strengthened");
+  expect(result.lesson.observationRefs).toContainEqual(next.observationRefs[0]);
+  expect((await call("lesson-save",next)).action).toBe("unchanged");
+});
+
+it("links observation-only lessons at creation and on additional evidence", async () => {
+  const {call,kv}=await fixture();
+  const {lesson}=await call("lesson-save",input);
+  expect(lesson.sourceIds).toEqual(["o"]);
+  await kv.set(KV.observations("s"),"new",{id:"new",sessionId:"s",title:"new"});
+  const next = {...input,observationRefs:[{sessionId:"s",observationId:"new"}]};
+  expect(await call("lesson-save",next)).toMatchObject({action:"strengthened",lesson:{sourceIds:["o","new"]}});
+  expect((await call("lesson-save",next)).action).toBe("unchanged");
+});
+
 it("links a previously verified observation on a sourced resave without crediting it again", async () => {
   const { call, kv } = await fixture();
   const { lesson } = await call("lesson-save", input);
+  // Legacy verified saves had no visible source labels.
+  await kv.set(KV.lessons,lesson.id,{...lesson,sourceIds:[]});
   const request = { ...input, sourceIds: [address.observationId] };
   expect(await call("lesson-save", request)).toMatchObject({action:"updated"});
   expect(await kv.get(KV.lessons,lesson.id)).toMatchObject({

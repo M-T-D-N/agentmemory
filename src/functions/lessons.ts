@@ -172,7 +172,11 @@ export function registerLessonsFunctions(sdk: IIIClient, kv: StateKV): void {
         return { success: false, error: "content is required" };
       }
 
-      const sourceIds = normalizeLessonSourceIds(data.sourceIds);
+      const labels = normalizeLessonSourceIds(data.sourceIds);
+      if (!labels) return { success: false, error: "invalid lesson sourceIds" };
+      // Preserve explicit opaque labels. For an observation-only write the
+      // verified addresses supply the links shown in the lesson viewer.
+      const sourceIds = labels.length ? labels : normalizeLessonSourceIds(data.observationRefs?.map(ref => ref.observationId));
       if (!sourceIds) return { success: false, error: "invalid lesson sourceIds" };
       const project = data.project || undefined;
       const context = typeof data.context === "string" ? data.context.trim() : "";
@@ -184,9 +188,12 @@ export function registerLessonsFunctions(sdk: IIIClient, kv: StateKV): void {
         // Free-form labels still count as new unless explicitly recorded.
         const verifiedRetry = (id: string) => data.observationRefs?.some(ref =>
           ref.observationId === id && refs.some(old => old.observationId === id && old.sessionId === ref.sessionId));
-        const repeated = sourceIds.length > 0
-          ? sourceIds.every(id => existing?.sourceIds?.includes(id) || verifiedRetry(id))
-          : !!data.observationRefs?.length && !addedRefs.length;
+        // Verifying an already credited observation ID adds its address,
+        // but an unrelated known label cannot account for a new observation.
+        const repeated = sourceIds.length > 0 &&
+          sourceIds.every(id => existing?.sourceIds?.includes(id) || verifiedRetry(id)) &&
+          addedRefs.every(ref => existing?.sourceIds?.includes(ref.observationId) &&
+            !refs.some(old => old.observationId === ref.observationId));
         if (existing?.deleted && repeated) {
           return { success: true, action: "unchanged", deleted: true };
         }

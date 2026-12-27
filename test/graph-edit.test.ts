@@ -53,6 +53,46 @@ async function fixture(scope="project", provenance="all") {
   return {...f,edit,apply,prepare,writes,read,compress,handlers};
 }
 
+it.each(["bounded","all"])("validates graph IDs in bytes before preview in %s", async mode => {
+  const f = await fixture("project",mode);
+  const id = "한".repeat(342);
+  for (const request of [
+    {...put(),nodes:[{...nodes[0],id}],edges:[]},
+    {...put(),edges:[{...edges[0],id}]},
+  ]) expect(await f.edit(request)).toMatchObject({success:false});
+  expect(f.writes()).toHaveLength(0);
+  await f.prepare({...put(),nodes:[{...nodes[0],id:"한".repeat(341)+"a"}],edges:[]});
+});
+
+it.each(["bounded","all"])("preserves peer node metadata on citation-only mesh edits in %s", async mode => {
+  const a = await fixture("project",mode);
+  const b = await fixture("project",mode);
+  vi.useFakeTimers({toFake:["Date"]});
+  try {
+    const start = Date.parse("2026-04-01T00:00:00Z");
+    vi.setSystemTime(start);
+    await a.apply({...put(),observationRefs:[ref("2")]},"initial");
+    const sync = (rows:GraphNode[]) => persistGraphRecords(b.kv,rows,[],{mode:"lww",graphScope:"project"});
+    const initial = (await meshGraphDelta(a.kv,0,true,false)).graphNodes;
+    await sync(initial.map(row=>({...row,properties:{local:1},updatedAt:new Date(start+1000).toISOString()})));
+    vi.setSystemTime(start+2000);
+    await a.apply(put(),"add-citations");
+    await sync((await meshGraphDelta(a.kv,start+1500,true,false)).graphNodes);
+    const added = (await b.read()).node;
+    expect(added?.properties).toEqual({local:1});
+    expect(added?.sourceObservationIds).toContain("3");
+    vi.setSystemTime(start+3000);
+    await a.apply(fix,"fix-citation");
+    const delta = (await meshGraphDelta(a.kv,start+1500,true,false)).graphNodes;
+    await sync(delta);
+    const {node} = await b.read();
+    expect(node?.sourceObservationIds).toContain("4");
+    expect(node?.sourceObservationIds).not.toContain("2");
+    expect(node?.properties).toEqual({local:1});
+    expect(await sync(delta)).toMatchObject({nodesWritten:0});
+  } finally { vi.useRealTimers(); }
+});
+
 it.each(["bounded", "all"])("includes existing graph rows in mesh after manual evidence changes in %s", async mode => {
   const { apply, kv } = await fixture("project", mode);
   vi.useFakeTimers({ toFake: ["Date"] });

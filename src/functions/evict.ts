@@ -214,11 +214,16 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
               generation = await getGraphGeneration(kv);
               receipt = await kv.get<RecoveryReceipt>(KV.graphControl, key);
               if (receipt?.owner && receipt.owner !== session.graphInstanceId) receipt = null;
+              // Only the exact drained revision can expire without a model.
+              // A reset invalidates the admission even if no grant is queued.
+              if (!extractionEnabled && receipt && (!receipt.admitted || receipt.generation !== generation)) {
+                protectedSessions.add(session.id);
+                continue;
+              }
               if (receipt && receipt.generation !== generation) {
                 receipt = cooperative ? { ...receipt, admitted: false } : null;
               }
-              if ((!extractionEnabled && receipt && !receipt.admitted) ||
-                  ((dryRun || !cooperative) && await graphGrantPending(kv, session))) {
+              if ((dryRun || !cooperative) && await graphGrantPending(kv, session)) {
                 protectedSessions.add(session.id);
                 continue;
               }
@@ -262,6 +267,10 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
             const emptyRecovery = observations.length === 0 && !!receipt?.graphOnly;
             const changed = !emptyRecovery && !!receipt && receipt.revision !== fingerprint();
             if (receipt && changed) {
+              if (!extractionEnabled) {
+                protectedSessions.add(session.id);
+                continue;
+              }
               if (summarized && receipt.admitted && !receipt.graphOnly) continue;
               // A changed input invalidates the old deletion authority. Retry
               // unfinished admission against the new revision under protection.
@@ -303,7 +312,10 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
                     if (!live || sessionRevision(live) !== revision || live.graphInstanceId !== instance) return false;
                     instance = await ensureGraphOwner(kv, live);
                     generation = await getGraphGeneration(kv);
-                    if (receipt && receipt.generation !== generation) receipt = null;
+                    if (receipt && receipt.generation !== generation) {
+                      if (!extractionEnabled) return false;
+                      receipt = null;
+                    }
                     if (!receipt?.graphOnly || !receipt.admitted) {
                       await kv.set(KV.graphControl, key, { revision: fingerprint(), admitted: false, owner: instance, generation });
                     }

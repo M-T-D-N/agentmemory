@@ -477,6 +477,38 @@ it("names the graph selector and the missing provider key", () => {
   expect(() => select(provider(),vi.fn())).not.toThrow(/unknown-fixture/);
 });
 
+it.each(["input","reset","during preparation"])("holds invalidated graph-only receipts without a model (%s)",async reason=>{
+  const f=await recoveryFixture();
+  f.handlers.set("mem::summarize",async()=>({success:false,error:"no_provider"}));
+  await f.evict();
+  for(let i=0;i<4;i++) await f.resume();
+  stops.pop()!();
+  const model={...provider(),name:"noop"};
+  const worker=await setup(model,f.state);
+  registerEventTriggers(worker.sdk as never,f.kv);
+  registerEvictFunction(worker.sdk as never,f.kv,model);
+  worker.handlers.set("mem::summarize",f.summarize);
+  const reset=()=>worker.handlers.get("mem::graph-reset")!({});
+  if(reason==="input") await f.add(f.id,"new");
+  if(reason==="reset") await reset();
+  if(reason==="during preparation"){
+    const list=f.kv.list.bind(f.kv);
+    let resetOnce=true;
+    f.kv.list=async<T = unknown>(scope: string)=>{
+      if(resetOnce && scope===KV.observations(f.id)){
+        resetOnce=false;
+        await reset();
+      }
+      return list<T>(scope);
+    };
+  }
+  await f.kv.set(KV.config,"eviction",{maxObservationsPerProject:1});
+  const evict=worker.handlers.get("mem::evict")!;
+  for(let i=0;i<2;i++) expect(await evict({})).toMatchObject({staleSessions:0,capEvictions:0});
+  expect(await f.live()).not.toBeNull();
+  expect(f.summarize).not.toHaveBeenCalled();
+});
+
 it("expires admitted drained recoveries after restarting without a model",async()=>{
   const f=await recoveryFixture();
   expect(await f.evict()).toMatchObject({staleSessions:0});

@@ -536,8 +536,10 @@ function parseGraphXml(
     const targets = endpoints(targetName);
     let pair: { source: GraphNode; target: GraphNode; shared: string[] } | undefined;
     let ambiguous = false;
+    let distinctEndpoints = false;
     for (const from of endpoints(sourceName)) {
       for (const to of targets) {
+        if (from.node.id !== to.node.id) distinctEndpoints = true;
         const shared = sourceObservationIds.filter(id => from.sources.has(id) && to.sources.has(id));
         if (!shared.length) continue;
         if (pair) {
@@ -551,7 +553,9 @@ function parseGraphXml(
       }
       if (ambiguous) break;
     }
-    if (ambiguous) {
+    // Disjoint evidence for distinct owners drops a proposed relationship.
+    // Unresolved names and self-links alone still need no model retry.
+    if (ambiguous || (!pair && distinctEndpoints)) {
       malformed = true;
       continue;
     }
@@ -801,7 +805,7 @@ async function persistExtractedGraph(
       if (legacy && legacyKey && legacyKey !== indexKey) {
         const candidate = await resolveGraphName(kv, node.type, legacy.spelling, legacyResetAt, node.name);
         if (candidate && (!existing || existing.id === candidate.id) &&
-            (candidate.name === node.name || !candidate.literalName) &&
+            (candidate.name === node.name || (!candidate.literalName && !candidate.properties?.source)) &&
             await sharesStoredSource(candidate, legacy.sources)) {
           existing = candidate;
           repair = legacyKey;

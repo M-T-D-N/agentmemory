@@ -463,6 +463,20 @@ describe("viewer navigation and shared components", () => {
     expect(state.graph.rebuildResult).not.toContain("file and concept links only");
   });
 
+  it.each([true, false])("shows partial saves on early stop (earlier page: %s)", async earlier => {
+    const state = { graph: { rebuildResult: "" } };
+    const responses = [
+      { success: true, truncated: true, cursor: "s1", partialModelBatches: earlier ? 1 : 0 },
+      { success: false, partialModelBatches: earlier ? 0 : 1 },
+    ];
+    const rebuild = new Function("state", "window", "apiPost", "renderGraphOverview", "renderGraphView",
+      `var graphRebuilding = false; async ${extractFunction("rebuildGraph")}; return rebuildGraph;`,
+    )(state, { confirm: () => true }, async () => responses.shift(), () => {}, () => {});
+    await rebuild();
+    expect(state.graph.rebuildResult).toContain("stopped early");
+    expect(state.graph.rebuildResult).toContain("Valid model records were saved");
+  });
+
   it("Rebuild Graph waits for a whole call and says when another build is running", async () => {
     expect(upstreamTimeoutMs("/agentmemory/graph/build")).toBeGreaterThan(GRAPH_BUILD_BUDGET_MS + 60_000);
     expect(upstreamTimeoutMs("/agentmemory/graph/query")).toBe(10_000);

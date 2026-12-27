@@ -484,6 +484,23 @@ describe("mem::graph-extract", () => {
     expect(await kv.get(KV.graphNameIndex, "concept|A&amp;B")).toBe("old");
   });
 
+  it("keeps an imported spelling when inline repair shares a stored observation", async () => {
+    const { kv, call, compress, add } = await setup();
+    const row = observation("old", { files: [], narrative: "Called parse<T>" });
+    await add(row.sessionId, [row]);
+    const symbol: GraphNode = { id: "import", name: "parse&lt;T&gt;", type: "function",
+      createdAt: row.timestamp, properties: { source: "graphify" }, sourceObservationIds: [row.id] };
+    await persistGraphRecords(kv, [symbol], []);
+    compress.mockResolvedValueOnce(`<entities><entity type="function" name="parse&lt;T&gt;" source_refs="1"/></entities>
+      <relationships></relationships>`);
+    await call("mem::graph-extract", { observations: [row] });
+    expect(await kv.get(KV.graphNodes, symbol.id)).toEqual(symbol);
+    expect(await kv.get(KV.graphNameIndex, "function|parse&lt;T&gt;")).toBe(symbol.id);
+    const decoded = await resolveGraphName(kv, "function", "parse<T>");
+    expect(decoded?.name).toBe("parse<T>");
+    expect(decoded?.id).not.toBe(symbol.id);
+  });
+
   it("does not schedule model retries when every cited pair is a self-link", async () => {
     const { call, kv, compress, add } = await setup();
     await add("s1", [observation("a", { files: [], concepts: ["OAuth", "oauth"] }),
@@ -766,7 +783,6 @@ describe("mem::graph-extract", () => {
   it.each([
     ["known file hint", '<entity type="file" name="x"/>', "x", 1],
     ["unresolved endpoint", "", "unknown", 0],
-    ["disjoint sources", '<entity type="function" name="other" source_refs="2"/>', "other", 0],
   ] as const)("does not retry a valid answer with a %s", async (_, entity, target, count) => {
     const { kv, call, compress, add } = await setup();
     await add("s1", [observation("a", { files: ["x"] }), observation("b")]);
@@ -775,6 +791,17 @@ describe("mem::graph-extract", () => {
     expect(await call("mem::graph-extract", { sessionId: "s1" })).toMatchObject({ llm: true, failedBatches: 0 });
     expect(await kv.list(KV.graphEdges)).toHaveLength(count);
     expect(await call("mem::graph-extract", { sessionId: "s1" })).toMatchObject({ batches: 0 });
+  });
+
+  it("reports disjoint sources as partial and keeps stored coverage retryable", async () => {
+    const { kv, call, compress, add } = await setup();
+    await add("s1", [observation("a", { files: [] }), observation("b", { files: [] })]);
+    compress.mockResolvedValueOnce(`<entities><entity type="function" name="main" source_refs="1"/>
+      <entity type="function" name="other" source_refs="2"/></entities>
+      <relationships><relationship type="uses" source="main" target="other" source_refs="1,2"/></relationships>`);
+    expect(await call("mem::graph-build", {})).toMatchObject({ partialModelBatches: 1, failedBatches: 1 });
+    expect(await kv.list(KV.graphEdges)).toEqual([]);
+    expect((await kv.get<GraphCoverage>(KV.graphCoverage, "s1"))?.observations.a).toMatchObject({ failures: 1 });
   });
 
   describe.each([false, true])("shared concept spelling (reverse order: %s)", reverse => {

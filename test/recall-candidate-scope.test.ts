@@ -72,7 +72,8 @@ describe("scope before candidate limits", () => {
     expect(index.search("rollback window", 1000).some((r) => r.obsId === target.id)).toBe(false);
     const keyword = fixture(rows);
     expect(await keyword.query("mem::search", scope)).toEqual([target.id]);
-    expect(keyword.get.mock.calls.every(([, id]) => id === target.id)).toBe(true);
+    expect(keyword.get.mock.calls.every(([scope, id]) =>
+      (scope === KV.lifecycle && id === "active") || id === target.id)).toBe(true);
     const vectors = new VectorIndex();
     for (const item of other) vectors.add(item.id, "memory", new Float32Array([1, 0]));
     vectors.add(target.id, "memory", new Float32Array([0.5, 0.5]));
@@ -81,7 +82,8 @@ describe("scope before candidate limits", () => {
       expect(await hybrid.query(name, scope)).toEqual([target.id]);
       expect(await hybrid.query(name, { ...scope, query: "semantic only" })).toEqual([target.id]);
     }
-    expect(hybrid.get.mock.calls.every(([, id]) => id === target.id)).toBe(true);
+    expect(hybrid.get.mock.calls.every(([scope, id]) =>
+      (scope === KV.lifecycle && id === "active") || id === target.id)).toBe(true);
     expect(JSON.stringify(vi.mocked(logger.info).mock.calls)).not.toContain("rollback window");
   });
 

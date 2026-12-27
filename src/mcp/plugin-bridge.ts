@@ -1,6 +1,7 @@
 import { pathToFileURL } from "node:url";
 import { realpathSync } from "node:fs";
 import { VERSION } from "../version.js";
+import { needsRecallContract } from "../state/recall-filter.js";
 import { callTimeoutMs, resolveMcpEndpoint } from "./rest-proxy.js";
 import { createStdioTransport, JsonRpcError, type RequestHandler } from "./transport.js";
 
@@ -11,12 +12,16 @@ const SETUP = "Start Agent Memory, check `agentmemory status`, and verify AGENTM
 export function createPluginBridge(): RequestHandler {
   resolveMcpEndpoint().resolveSecret();
 
-  async function call(path: string, body?: Record<string, unknown>): Promise<any> {
-    const { url, resolveSecret } = resolveMcpEndpoint();
+  async function call(path: string, body?: Record<string, unknown>, endpoint = resolveMcpEndpoint()): Promise<any> {
+    const { url, resolveSecret } = endpoint;
     const secret = resolveSecret();
+    if (path === "call" && needsRecallContract(body?.name, body?.arguments)) {
+      const support = await call("search", { recallCapabilities: true }, endpoint);
+      if (support?.recallContract !== 1) throw Error("Cannot verify recall filters. Check or upgrade the agentmemory daemon.");
+    }
     let response: Response;
     try {
-      response = await fetch(`${url}/agentmemory/mcp/${path}`, {
+      response = await fetch(`${url}/agentmemory/${path === "search" ? "search" : "mcp/" + path}`, {
         method: body === undefined ? "GET" : "POST",
         headers: {
           "content-type": "application/json",

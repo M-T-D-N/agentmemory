@@ -177,6 +177,9 @@ export function expansion(entry: Entry, input: Fields) {
     arguments: {
       expandIds: [entry.layer === "memory" ? obsId : { obsId, sessionId }],
       targetLayer: entry.layer,
+      ...(typeof input.trackAccess === "boolean" && { trackAccess: input.trackAccess }),
+      ...(typeof input.sourceKind === "string" && { sourceKind: input.sourceKind }),
+      ...(typeof input.author === "string" && { author: input.author }),
       ...(typeof input.agentId === "string" && { agentId: input.agentId }),
       ...(typeof input.project === "string" && { project: input.project }),
     },

@@ -72,7 +72,7 @@ export function eventAddresses(project: string, session: string, row: Evidence) 
 }
 
 export async function blocked(
-  kv: StateKV,
+  kv: Pick<StateKV, "get">,
   project: string,
   session: string,
   id?: string,

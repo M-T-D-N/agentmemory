@@ -1,5 +1,12 @@
+import { authors, sourceKinds } from "../state/recall-filter.js";
 import { MEMORY_TYPES } from "./remember-arguments.js";
 import { workspaceTools } from "./workspace-tools.js";
+
+const recallFields = {
+  trackAccess: { type: "boolean", description: "Record result access (default true)." },
+  sourceKind: { type: "string", enum: [...sourceKinds], description: "Filter questions, final answers or derived records (default all)." },
+  author: { type: "string", enum: [...authors], description: "Require recorded authorship (default any)." },
+};
 
 export type McpToolAnnotations = {
   readOnlyHint: boolean;
@@ -99,6 +106,7 @@ export const CORE_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: "object",
       properties: {
+        ...recallFields,
         query: {
           type: "string",
           description: "Search query (keywords, file names, concepts)",
@@ -292,6 +300,7 @@ export const CORE_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: "object",
       properties: {
+        ...recallFields,
         query: { type: "string", description: "Search query" },
         expandIds: {
           description: "Expand comma-separated IDs or an array of evidence references. Keep each observation's sessionId when available. The query is optional.",
@@ -347,6 +356,7 @@ export const CORE_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: "object",
       properties: {
+        ...recallFields,
         anchor: {
           type: "string",
           description: "Anchor point: ISO date or keyword",

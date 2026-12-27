@@ -91,6 +91,29 @@ describe("@agentmemory/mcp standalone — server proxy", () => {
     expect(body.results[0].id).toBe("m1");
   });
 
+  it.each(["memory_recall","memory_smart_search","memory_timeline"])("refuses restricted %s on legacy daemons before sending a query",async tool=>{
+    const sent:string[]=[];
+    installFetch((url,init)=>{
+      if (url.endsWith("/agentmemory/livez")) return new Response("ok");
+      sent.push(String(init?.body));
+      return Response.json({results:[]});
+    });
+    await expect(handleToolCall(tool,{query:"fixture",anchor:"fixture",trackAccess:false,author:"user"})).rejects.toThrow(/upgrade/i);
+    expect(sent.join("")).not.toContain("fixture");
+  });
+
+  it("forwards filtered recall to a compatible daemon", async () => {
+    const sent: unknown[] = [];
+    installFetch((url,init) => {
+      if (url.endsWith("/agentmemory/livez")) return new Response("ok");
+      const body = JSON.parse(String(init?.body));
+      sent.push(body);
+      return Response.json(body.recallCapabilities ? { recallContract: 1 } : { results: [] });
+    });
+    await handleToolCall("memory_recall",{query:"fixture",trackAccess:false,author:"user"});
+    expect(sent).toMatchObject([{recallCapabilities:true},{query:"fixture",trackAccess:false,author:"user"}]);
+  });
+
   it("proxies memory_recall to POST /agentmemory/search and forwards format/token_budget", async () => {
     const calls: Array<{ url: string; body?: unknown }> = [];
     installFetch((url, init) => {

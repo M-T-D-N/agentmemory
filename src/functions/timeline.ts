@@ -8,16 +8,20 @@ import { KV } from "../state/schema.js";
 import { StateKV } from "../state/kv.js";
 import { recordAccessBatch } from "./access-tracker.js";
 import { logger } from "../logger.js";
-import { withoutObservationSource } from "./observation-source.js";
+import { readTurnText, withoutObservationSource } from "./observation-source.js";
 
+import { recallVisibility } from "./recall-visibility.js";
+import { matchesRecall, recallOptions, type RecallOptions } from "../state/recall-filter.js";
 export function registerTimelineFunction(sdk: IIIClient, kv: StateKV): void {
   sdk.registerFunction("mem::timeline", 
-    async (data: {
+    async (data: RecallOptions & {
       anchor: string;
       project?: string;
       before?: number;
       after?: number;
     }) => {
+      const options = recallOptions(data);
+      const visible = await recallVisibility(kv);
       const before = Math.max(0, Math.floor(data.before ?? 5));
       const after = Math.max(0, Math.floor(data.after ?? 5));
 
@@ -26,6 +30,7 @@ export function registerTimelineFunction(sdk: IIIClient, kv: StateKV): void {
       }
 
       let anchorTime: number;
+      let anchorHit: { sid: string; id: string } | undefined;
       const isoPattern = /^\d{4}-\d{2}-\d{2}/;
       if (isoPattern.test(data.anchor)) {
         anchorTime = new Date(data.anchor).getTime();
@@ -37,10 +42,12 @@ export function registerTimelineFunction(sdk: IIIClient, kv: StateKV): void {
           kv,
           data.anchor,
           data.project,
+          options,
         );
         if (searchResults.length === 0) {
           return { entries: [], anchor: data.anchor, reason: "no_match" };
         }
+        anchorHit = searchResults[0];
         anchorTime = new Date(searchResults[0].timestamp).getTime();
       }
 
@@ -55,7 +62,7 @@ export function registerTimelineFunction(sdk: IIIClient, kv: StateKV): void {
           KV.observations(session.id),
         );
         for (const obs of observations) {
-          if (obs.title && obs.timestamp) {
+          if (matchesRecall(obs, options) && (!visible || await visible(obs, session.id)) && obs.title && obs.timestamp) {
             allObs.push({ ...obs, sid: session.id });
           }
         }
@@ -66,9 +73,10 @@ export function registerTimelineFunction(sdk: IIIClient, kv: StateKV): void {
           new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime(),
       );
 
-      let anchorIdx = 0;
+      let anchorIdx = anchorHit ? allObs.findIndex(r => r.id === anchorHit.id && r.sid === anchorHit.sid) : 0;
+      if (anchorIdx < 0) return { entries: [], anchor: data.anchor, reason: "no_match" };
       let minDist = Infinity;
-      for (let i = 0; i < allObs.length; i++) {
+      for (let i = 0; !anchorHit && i < allObs.length; i++) {
         const dist = Math.abs(
           new Date(allObs[i].timestamp).getTime() - anchorTime,
         );
@@ -92,7 +100,7 @@ export function registerTimelineFunction(sdk: IIIClient, kv: StateKV): void {
         });
       }
 
-      void recordAccessBatch(
+      if (data.trackAccess !== false) void recordAccessBatch(
         kv,
         entries.map((e) => e.observation.id),
       );
@@ -110,26 +118,30 @@ async function findByKeyword(
   kv: StateKV,
   keyword: string,
   project?: string,
-): Promise<CompressedObservation[]> {
+  options?: RecallOptions,
+) {
   const sessions = await kv.list<Session>(KV.sessions);
   const filtered = project
     ? sessions.filter((s) => s.project === project)
     : sessions;
 
+  const visible = await recallVisibility(kv);
   const lower = keyword.toLowerCase();
-  const matches: CompressedObservation[] = [];
+  const matches: Array<{ sid: string; id: string; timestamp: string }> = [];
 
   for (const session of filtered) {
     const observations = await kv.list<CompressedObservation>(
       KV.observations(session.id),
     );
     for (const obs of observations) {
+      if (!obs.title || !obs.timestamp || !matchesRecall(obs, options) || (visible && !await visible(obs, session.id))) continue;
       if (
         obs.title?.toLowerCase().includes(lower) ||
         obs.narrative?.toLowerCase().includes(lower) ||
-        obs.concepts?.some((c) => c.toLowerCase().includes(lower))
+        obs.concepts?.some((c) => c.toLowerCase().includes(lower)) ||
+        (obs.turnText && await readTurnText(kv, obs).then(text => text.toLowerCase().includes(lower), () => false))
       ) {
-        matches.push(obs);
+        matches.push({ sid: session.id, id: obs.id, timestamp: obs.timestamp });
       }
     }
   }

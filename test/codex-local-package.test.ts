@@ -15,7 +15,7 @@ let server: Server;
 let url: string;
 let extracted: string;
 let pluginOut = "";
-let mode: "ok" | "unauthorized" | "invalid-json" | "redirect" = "ok";
+let mode: "ok" | "legacy" | "unauthorized" | "invalid-json" | "redirect" = "ok";
 let child: ChildProcessWithoutNullStreams;
 let request: (method: string, params?: Record<string, unknown>) => Promise<any>;
 const validResources = { resources: [
@@ -103,6 +103,8 @@ beforeAll(async () => {
     if (mode === "invalid-json") { res.end("invalid JSON"); return; }
     if (mode === "redirect") { res.writeHead(302, { location: "/leak" }).end(); return; }
     switch (req.url) {
+      case "/agentmemory/search":
+        res.end(JSON.stringify(mode === "legacy" ? {} : { recallContract: 1 })); break;
       case "/agentmemory/mcp/tools": res.end(JSON.stringify({ tools: getAllTools() })); break;
       case "/agentmemory/mcp/call":
         res.end(JSON.stringify({ content: [{ type: "text", text: "result" }], structuredContent: body, isError: body.name === "fail" })); break;
@@ -133,6 +135,17 @@ afterAll(async () => {
 });
 
 describe("packaged local Codex MCP over real stdio and HTTP", () => {
+  it("verifies recall support before disclosing filtered tool arguments", async () => {
+    const params = { name: "memory_smart_search", arguments: { query: "fixture", trackAccess: false } };
+    const start = requests.length;
+    mode = "legacy";
+    try {
+      expect((await request("tools/call", params)).result.isError).toBe(true);
+      expect(requests.slice(start).map(r => r.body)).toEqual([{ recallCapabilities: true }]);
+    } finally { mode = "ok"; }
+    expect((await request("tools/call", params)).result.structuredContent).toEqual(params);
+  });
+
   it("loads from an extracted path with spaces and negotiates capabilities", async () => {
     const message = await request("initialize", { protocolVersion: "2025-06-18" });
     expect(message.result.protocolVersion).toBe("2025-06-18");

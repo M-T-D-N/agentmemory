@@ -38,6 +38,7 @@ export function createObservationSource(
   maxBytes = OBSERVATION_SOURCE_MAX_BYTES,
 ): ObservationSource {
   const fields: Record<string, unknown> = {
+    ...(raw.assistantPhase && { assistantPhase: raw.assistantPhase }),
     toolName: raw.toolName,
     toolInput: raw.toolInput,
     toolOutput: raw.toolOutput,
@@ -67,7 +68,7 @@ export function createObservationSource(
       continue;
     }
     // A prefix would falsely attribute the event to a different identity.
-    if (key === "executionAgentId" || key === "executionAgentType") continue;
+    if (key === "executionAgentId" || key === "executionAgentType" || key === "assistantPhase") continue;
     const budget = maxBytes - bytes({ ...bounded, [key]: "" }) + 2;
     if (budget >= 2) {
       const text = typeof value === "string" ? value : JSON.stringify(value);
@@ -103,6 +104,7 @@ export function normalizeObservationSource(value: unknown, maxBytes = OBSERVATIO
     toolOutput: source.toolOutput,
     userPrompt: typeof source.userPrompt === "string" ? source.userPrompt : undefined,
     assistantResponse: typeof source.assistantResponse === "string" ? source.assistantResponse : undefined,
+    assistantPhase: source.assistantPhase === "intermediate" || source.assistantPhase === "final" ? source.assistantPhase : undefined,
     raw: source.payload,
   }, {
     originalBytes: Number.isSafeInteger(source.originalBytes) && (source.originalBytes as number) >= 0
@@ -131,6 +133,7 @@ export function rawFromObservationSource(observation: CompressedObservation): Ra
     toolOutput: source.toolOutput,
     userPrompt: source.userPrompt,
     assistantResponse: source.assistantResponse,
+    assistantPhase: source.assistantPhase,
     raw: source.payload ?? {},
     modality: observation.modality,
     imageData: observation.imageRef ?? observation.imageData,

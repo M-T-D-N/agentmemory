@@ -1014,6 +1014,47 @@ it("separates cleanup for delimiters in imported session and observation IDs", a
   expect(await kv.list(KV.turnPageCleanup)).toHaveLength(0);
 });
 
+it.each(["prune", "skip"])("keeps a working vector and retries failed embedding on %s", async mode => {
+  const { kv, sdk, send } = retained();
+  const id = (await send("lost-vector", "stop", "vectorfixture")).observationId!;
+  const row = (await kv.get<CompressedObservation>(KV.observations("s"), id))!;
+  const key = KV.turnText("s", id);
+  await kv.set(KV.turnPageCleanup, key, { sessionId: "s", obsId: id, reindex: [row.turnText!.gen] });
+  const previous = getVectorIndex(), provider = getEmbeddingProvider();
+  const vectors = new VectorIndex();
+  vectors.add(id, "s", new Float32Array([1, 0]));
+  const before = vectors.get(id);
+  let calls = 0;
+  const embed = async () => {
+    if (++calls === 1) throw Error("temporary outage");
+    return new Float32Array([0, 1]);
+  };
+  try {
+    setVectorIndex(vectors);
+    setEmbeddingProvider({ name: "test", dimensions: 2, embed, embedBatch: async () => [await embed()] });
+    const capture = registerCaptureFunctions(sdk as never, kv as never, { durableAfterMs: 0 });
+    if (mode === "prune") await capture.prune();
+    else {
+      const archive: ExportData = {
+        version: VERSION, exportedAt: new Date().toISOString(), sessions: [], memories: [], summaries: [],
+        observations: { s: [row], a: [] }, turnTextData: { s: { [id]: await readTurnText(kv as never, row) } },
+      };
+      expect(await createImporter(kv as never)({ exportData: archive, strategy: "skip" })).toMatchObject({ skipped: 1 });
+    }
+    expect(vectors.get(id)).toBe(before);
+    expect(await kv.get(KV.turnPageCleanup, key)).not.toBeNull();
+    await capture.prune();
+    expect(vectors.has(id)).toBe(true);
+    expect(vectors.get(id)).not.toBe(before);
+    expect(await kv.get(KV.turnPageCleanup, key)).toBeNull();
+    await capture.prune();
+    expect(calls).toBe(2);
+  } finally {
+    setEmbeddingProvider(provider);
+    setVectorIndex(previous);
+  }
+});
+
 it.each(["prune", "skip"])("allows deletion during deferred repair without restoring the vector (%s)", async mode => {
   const { kv, sdk, send } = retained();
   const id = (await send("repair-vector", "stop", "vectorfixture")).observationId!;

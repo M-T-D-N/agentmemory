@@ -600,11 +600,9 @@ export function createImporter(
         if (existing) {
           stats.skipped++;
           if (publish && "sessionId" in row && row.sessionId) {
-            await reconcileTurnPages(kv, row.sessionId, id, (store, live) => {
-              // Defer embedding until withKeyedLocks releases the outermost session.
-              const outer = storeKeys.reduce((a, b) => a < b ? a : b);
-              return repairRetainedIndex(store, live, outer);
-            }).catch(() => {
+            // Run embedding only after the outermost session lock is released.
+            const outer = storeKeys.reduce((a, b) => a < b ? a : b);
+            await reconcileTurnPages(kv, row.sessionId, id, repairRetainedIndex, outer).catch(() => {
               // Skip keeps the local row. A failed repair leaves its marker
               // for prune and must not block unrelated rows in the archive.
               logger.warn("Deferred retained turn repair on skip", { sessionId: row.sessionId, id });

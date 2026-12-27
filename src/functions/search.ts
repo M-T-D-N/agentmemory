@@ -19,7 +19,7 @@ import { buildEvidenceResponse, EVIDENCE_BUDGET_ERROR, invalidEvidenceBudget } f
 import { recordAccessBatch } from './access-tracker.js'
 import { logger } from "../logger.js";
 import { withoutObservationSource } from "./observation-source.js";
-import { afterKeyedLock, withKeyedLocks, withReentrantKeyedLock } from "../state/keyed-mutex.js";
+import { withKeyedLocks, withReentrantKeyedLock } from "../state/keyed-mutex.js";
 import { recordAudit } from "./audit.js";
 import {
   getAgentId,
@@ -434,25 +434,24 @@ function getRebuildEmbedBatchSize(): number {
 }
 
 // Called only for a live generation whose publication could not be verified.
-export async function repairRetainedIndex(kv: StateKV, obs: CompressedObservation, lock = `obs:${obs.sessionId}`) {
+export async function repairRetainedIndex(kv: StateKV, obs: CompressedObservation) {
   const idx = getSearchIndex()
   idx.remove(obs.id)
-  vectorIndexRemove(obs.id)
   await indexObservationSession(kv, obs.id, obs.sessionId)
   if (!stillIndexed(await indexRetained(idx, kv, obs))) throw new Error("Retained turn changed during recovery")
   scheduleIndexSave()
 
   if (!vectorIndex || !currentEmbeddingProvider) return
   const revision = idx.watchRevision(obs.id)
-  const embed = async () => {
+  // Keep a working vector until its guarded replacement is ready.
+  return async () => {
     try {
-      if (!revision.isCurrent()) return
-      await vectorIndexAddGuarded(obs.id, obs.sessionId, observationEmbedText(obs), { kind: "observation", logId: obs.id })
+      if (!revision.isCurrent()) return false
+      return await vectorIndexAddGuarded(obs.id, obs.sessionId, observationEmbedText(obs), { kind: "observation", logId: obs.id })
     } finally {
       revision.release()
     }
   }
-  if (!afterKeyedLock(lock, embed)) await embed()
 }
 
 class RetainedOwnershipUnavailable extends Error {}

@@ -3,7 +3,7 @@ import { logger } from "../logger.js";
 import { KV } from "../state/schema.js";
 import type { StateKV } from "../state/kv.js";
 import type { CompressedObservation } from "../types.js";
-import { withKeyedLock } from "../state/keyed-mutex.js";
+import { afterKeyedLock, withKeyedLock, withReentrantKeyedLock } from "../state/keyed-mutex.js";
 
 // Scope a historical write to its event inside the in-process exclusion guard.
 // No serialized API flag can recreate the authorization after an interruption.
@@ -124,7 +124,7 @@ export async function markCaptureEventDeleted(
 }
 
 type CleanupEntry = { sessionId: string; obsId: string; failedAt: string; reindex?: string[] };
-type RepairIndex = (kv: StateKV, row: CompressedObservation) => Promise<void>;
+type RepairIndex = (kv: StateKV, row: CompressedObservation) => Promise<(() => Promise<boolean>) | undefined>;
 
 // Before scoped keys, a colon in either field could alias another marker.
 async function legacyMarker(kv: StateKV, sessionId: string, obsId: string) {
@@ -158,7 +158,7 @@ export async function clearDeletedTurnPages(
 
 // The caller holds the observation lock. Re-read the marker after taking
 // it so an old cleanup pass cannot clear a newer generation's recovery work.
-export async function reconcileTurnPages(kv: StateKV, session: string, obsId: string, repair?: RepairIndex) {
+export async function reconcileTurnPages(kv: StateKV, session: string, obsId: string, repair?: RepairIndex, outer = `obs:${session}`) {
   let key = KV.turnText(session, obsId);
   const pending = await kv.get<CleanupEntry>(KV.turnPageCleanup, key);
   if (!pending) {
@@ -177,7 +177,27 @@ export async function reconcileTurnPages(kv: StateKV, session: string, obsId: st
     if (pending?.reindex?.includes(gen)) {
       if (live.id !== obsId || live.sessionId !== session) throw new Error("Mismatched retained turn identity");
       if (!repair) return;
-      await repair(kv, live);
+      const embed = await repair(kv, live);
+      if (embed) {
+        // Keep the durable marker until the replacement is published. The
+        // session may have been restored or forgotten while embedding.
+        const publish = async () => {
+          if (!await embed()) return;
+          await withReentrantKeyedLock(`obs:${session}`, async () => {
+            const marker = await kv.get<CleanupEntry>(KV.turnPageCleanup, key);
+            if (marker?.sessionId !== session || marker.obsId !== obsId || marker.failedAt !== pending.failedAt || !marker.reindex?.includes(gen)) return;
+            const owner = await kv.get<CompressedObservation>(KV.observations(session), obsId);
+            if (owner?.turnText?.gen !== gen || owner.id !== obsId || owner.sessionId !== session) return;
+            await clearTurnPages(kv, session, obsId, page => !page.startsWith(gen + ":"));
+            await kv.delete(KV.turnPageCleanup, key);
+          });
+        };
+        const retryable = () => publish().catch(() => {
+          logger.warn("Deferred retained vector cleanup", { session, obsId });
+        });
+        if (!afterKeyedLock(outer, retryable)) await retryable();
+        return;
+      }
     }
     await clearTurnPages(kv, session, obsId, page => !page.startsWith(gen + ":"));
   } else {

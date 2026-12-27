@@ -355,6 +355,26 @@ it("hides interrupted archives by default across ordinary recall", async () => {
   expect.soft((await call("smart-search", { ...args, expandIds: [r.id] })).results).toEqual([]);
   expect.soft((await call("timeline", args)).entries).toEqual([]);
 });
+it("authorizes partial hits before dense character postings exhaust discovery", async () => {
+  const {kv, calls} = createGraphIndexState();
+  await initializeGraphIndex(kv, {status:"ready"});
+  await kv.set(KV.lifecycle, "active", true);
+  await kv.set(KV.sessions, "s", {id:"s", project:"p"});
+  const needle = "abcdefghijklmnop";
+  const obs = row("obs_partial", "user");
+  await kv.set(KV.observations("s"), obs.id, obs);
+  for (let i=0; i<160; i++) {
+    const id = "node"+i;
+    await kv.set(KV.graphNodes,id,{id,name:needle+i,type:"concept",createdAt:stamp,properties:{},sourceObservationIds:[obs.id]});
+  }
+  const query = new GraphRetrieval(kv,()=>"observation",()=>"s").createQuery();
+  const before = calls.length;
+  const hits = await query.searchByEntities([needle],1,5);
+  expect(hits.map(hit => hit.obsId)).toEqual([obs.id]);
+  expect(query.diagnostics().truncated).toBe(true);
+  expect(calls.length - before).toBeLessThanOrEqual(514);
+}, 20000);
+
 it("reserves final checks on a node with many lifecycle-visible sources", async () => {
   const {kv} = createGraphIndexState();
   await initializeGraphIndex(kv,{status:"ready"});

@@ -35,6 +35,8 @@ const MAX_EVIDENCE = 256;
 const MAX_OPERATIONS = 32;
 const MAX_RESULTS = 32;
 const FINAL_EVIDENCE_READS = 64;
+// Allow for source lookup, owner, session, lifecycle and project checks.
+const PARTIAL_SOURCE_READS = 8;
 
 function compareText(a: string, b: string): number { return a === b ? 0 : a < b ? -1 : 1; }
 function nodeNames(node: GraphNode): string[] {
@@ -225,27 +227,34 @@ export class GraphQuery {
       }
       const partialCandidates = new Map<string, GraphNode>();
       const examined = new Set<string>();
-      for (const name of names) {
+      discovery: for (const name of names) {
         if (selected.size >= MAX_START_NODES || reader.exhausted || reader.remainingReads <= FINAL_EVIDENCE_READS) break;
         const characters = [...new Set([...name].filter((value) => value.trim()))];
         if (characters.length > 16) this.truncated();
         for (const [position, character] of characters.slice(0, 16).entries()) {
-          if (reader.remainingReads <= FINAL_EVIDENCE_READS + 1 || selected.size >= MAX_START_NODES) { this.truncated(); break; }
-          const page = await reader.posting("character", character, { limit: position === 0 ? MAX_CANDIDATES : 16, maxLinkedEntries: reader.remainingReads - FINAL_EVIDENCE_READS - 1 });
+          // Leave room for the posting root, a node and its owner/visibility checks.
+          const linkedBudget = reader.remainingReads - FINAL_EVIDENCE_READS - 2 - PARTIAL_SOURCE_READS;
+          if (linkedBudget <= 0 || examined.size >= MAX_CANDIDATES) { this.truncated(); break discovery; }
+          const page = await reader.posting("character", character, { limit: position === 0 ? MAX_CANDIDATES : 16, maxLinkedEntries: linkedBudget });
           if (page.cursor) this.truncated();
           for (const id of page.ids) {
             if (selected.has(id) || examined.has(id)) continue;
-            if (examined.size >= MAX_CANDIDATES || reader.remainingReads <= FINAL_EVIDENCE_READS) { this.truncated(); break; }
+            if (examined.size >= MAX_CANDIDATES || reader.remainingReads <= FINAL_EVIDENCE_READS + PARTIAL_SOURCE_READS) { this.truncated(); break discovery; }
             examined.add(id);
             const node = await reader.getNode(id);
-            if (node && !node.stale && nodeNames(node).some((value) => value.includes(name) || name.includes(value))) partialCandidates.set(id, node);
+            // Cache evidence while reads remain. Dense later postings must not
+            // consume the budget needed to authorize an already matched node.
+            if (node && !node.stale && nodeNames(node).some(value => names.some(term =>
+              value.includes(term) || term.includes(value))) && await this.backed(reader, node)) {
+              partialCandidates.set(id, node);
+            }
           }
         }
       }
       const orderedPartials = [...partialCandidates.values()].sort((a, b) => compareText(normalizeGraphIndexText(a.name), normalizeGraphIndexText(b.name)) || compareText(a.id, b.id));
       for (const node of orderedPartials) {
         if (selected.size >= MAX_START_NODES) { this.truncated(); break; }
-        if (await this.backed(reader, node)) selected.set(node.id, node);
+        selected.set(node.id, node);
       }
       const nodes = [...selected.values()].sort((a, b) =>
         Number(nodeNames(b).some((n) => exactNames.has(n))) - Number(nodeNames(a).some((n) => exactNames.has(n))) || compareText(normalizeGraphIndexText(a.name), normalizeGraphIndexText(b.name)) || compareText(a.id, b.id));

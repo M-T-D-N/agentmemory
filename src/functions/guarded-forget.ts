@@ -1,4 +1,5 @@
 import { type IIIClient } from "iii-sdk";
+import { randomUUID } from "node:crypto";
 import { getEnvVar } from "../config.js";
 import {
   cancelForgottenCaptures,
@@ -166,7 +167,12 @@ async function preview(kv: StateKV, input: ForgetInput): Promise<Plan> {
   const fingerprint = digest([
     project,
     session,
-    owner,
+    // An unrelated prompt may rename the session or increment its count
+    // while a partial deletion is waiting for dispatch. Pin its identity
+    // and the selected rows. Whole-session plans still bind the entire header.
+    ids && owner && !input.repairEmpty
+      ? [owner.id, owner.project, owner.agentId, owner.firstStartedAt ?? owner.startedAt]
+      : owner,
     whole,
     targets,
     metadataHash,
@@ -261,6 +267,9 @@ async function repair(
 }
 
 interface Receipt {
+  // The address locates a retry. A fresh anonymous operation can reuse that
+  // address after an identical memory has been restored.
+  attempt?: string;
   through?: number;
   guard: boolean;
   at: string;
@@ -277,6 +286,7 @@ async function commitForget(
   kv: StateKV, sdk: IIIClient, op: string, receipt: Receipt, onFence: (through: number) => void,
 ) {
   const { project, session, targets, whole, fingerprint, missing } = receipt.plan;
+  const operationId = receipt.attempt ?? op;
   const bucket = KV.observations(session);
   const scope = (kind: Target["kind"]) =>
     kind === "memory"
@@ -385,7 +395,7 @@ async function commitForget(
           sdk,
           image,
           t.id,
-          "release:" + digest([op, fingerprint, t.kind, t.id, image]),
+          "release:" + digest([operationId, fingerprint, t.kind, t.id, image]),
         );
         if (t.archive) await forgetImageHold(kv, image, session, t.id);
       }
@@ -405,10 +415,10 @@ async function commitForget(
       "forget",
       "mem::forget",
       targets.map((t) => t.id),
-      { operationId: op },
+      { operationId },
       undefined,
       undefined,
-      { id: "aud_" + digest([op, fingerprint]), timestamp: receipt.at },
+      { id: "aud_" + digest([operationId, fingerprint]), timestamp: receipt.at },
     );
   receipt.result = {
     success: true,
@@ -501,7 +511,11 @@ export function guardedForget(
               }
               const plan = await preview(kv, data);
               if (!plan.whole && !plan.targets.length && !data.dryRun && !data.fingerprint && !data.repairEmpty) {
-                return { success: true, deleted: 0, notFound: plan.missing, failed: 0, cleanupFailed: 0 };
+                const result = { success: true as const, deleted: 0, notFound: plan.missing, failed: 0, cleanupFailed: 0 };
+                if (data.requestId) await kv.set<Receipt>(KV.lifecycle, op, {
+                  input: request, plan, guard: mode(), at: new Date().toISOString(), result,
+                });
+                return result;
               }
               const count = (kind: Target["kind"]) => plan.targets.filter((t) => t.kind === kind).length;
               if (data.dryRun)
@@ -521,6 +535,7 @@ export function guardedForget(
                 return reject("stale_plan");
               if (data.repairEmpty) return repair(kv, data, plan, op, request);
               return commit({
+                ...(!data.requestId && { attempt: randomUUID() }),
                 input: request,
                 plan,
                 guard: mode(),

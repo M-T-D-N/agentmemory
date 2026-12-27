@@ -21,6 +21,7 @@ import { recordAudit } from "./audit.js";
 import { checkArchiveRow, persistGraphRecords } from "../state/graph-ingestion.js";
 import { address, digest, lifecycle, lifecycleLocks, eventAddresses, graphOwnerProject,
   sessionVault, imageVault, type ObservationVault } from "./lifecycle.js";
+import { accessVault, memoryHeld } from "./access-tracker.js";
 import { turnVault } from "../capture/event-record.js";
 import { flushIndexSave, getSearchIndex, indexRecords, vectorIndexRemove } from "./search.js";
 import { readTurnText } from "./observation-source.js";
@@ -66,17 +67,38 @@ async function hiddenPeers(kv: StateKV) {
     const m = await kv.get<Manifest>(KV.lifecycle,key);
     if (m?.phase !== "hidden") continue;
     const record = (row: Row, vault: string) => {
-      for (const peer of row.parallelEdges ?? []) {
+      for (const peer of row.parallelNodes ?? row.parallelEdges ?? []) {
         const list = peers.get(peer) ?? [];
         list.push({ row, vault });
         peers.set(peer,list);
       }
     };
-    for (const row of m.rows) if (row.scope === KV.graphEdges)
+    for (const row of m.rows) if (row.scope === KV.graphEdges || row.scope === KV.graphNodes)
       record(row,digest([key,m.fingerprint,row.scope,row.id]));
     for (const {row,vault} of m.deferred ?? []) if (row.scope === KV.graphEdges) record(row,vault);
   }
   return peers;
+}
+
+async function parallelNodes(kv: StateKV, node: GraphNode) {
+  const key = `${node.type}|${node.name}`;
+  const canonical = await kv.get<string>(KV.graphNameIndex, key);
+  const members = await kv.get<{ ids: string[] }>(KV.graphMembership, JSON.stringify([KV.graphNameIndex, key]));
+  const ids = new Set(members?.ids ?? []);
+  if (canonical) {
+    ids.delete(canonical);
+    ids.add(canonical);
+  }
+  const ordered = [...ids];
+  const followers = ordered.slice(ordered.indexOf(node.id) + 1);
+  ids.delete(node.id);
+  const identities: string[] = [];
+  for (const id of ids) {
+    const other = await kv.get<GraphNode>(KV.graphNodes, id);
+    if (!other || other.id !== id || other.name !== node.name || other.type !== node.type) return conflict();
+    identities.push(endpointIdentity(other).identity);
+  }
+  return { identities, followers };
 }
 
 async function parallelEdges(kv: StateKV, edge: GraphEdge) {
@@ -119,6 +141,19 @@ async function resolveRows(kv: StateKV, d: Input, sid: string) {
       return;
     }
     const row: Row = { scope, id, hash: digest(value), mask };
+    if (scope === KV.graphNodes && !(value as GraphNode).stale) {
+      const node = value as GraphNode;
+      const peers = await parallelNodes(kv, node);
+      hidden ??= await hiddenPeers(kv);
+      for (const {row: peer, vault} of hidden.get(endpointIdentity(node).identity) ?? []) {
+        const other = await kv.get<GraphNode>(KV.archiveRows, vault);
+        if (!other || digest(other) !== peer.hash) return conflict();
+        peers.identities.push(endpointIdentity(other).identity);
+        if (!peer.nodeFollowers?.includes(id)) peers.followers.push(other.id);
+      }
+      if (peers.identities.length) row.parallelNodes = peers.identities.sort();
+      if (peers.followers.length) row.nodeFollowers = peers.followers;
+    }
     if (scope === KV.graphEdges || scope === KV.graphEdgeHistory) {
       const edge = value as GraphEdge;
       if (scope === KV.graphEdges && !edge.stale && edge.isLatest !== false) {
@@ -246,7 +281,7 @@ async function resolveRows(kv: StateKV, d: Input, sid: string) {
     for (const facet of await kv.list<Facet>(KV.facets)) {
       if (
         targets.has(facet.targetId) &&
-        (facet.targetType === "memory" || facet.targetType === "observation")
+        facet.targetType === (d.entityType === "memory" ? "memory" : "observation")
       )
         await add(KV.facets, facet.id, true);
     }
@@ -254,7 +289,7 @@ async function resolveRows(kv: StateKV, d: Input, sid: string) {
 }
 
 type Deferred = { row: Row; vault: string; parent: string };
-type Manifest = ArchiveManifest & { deferred?: Deferred[]; at: string; restoringGeneration?: string | null };
+type Manifest = ArchiveManifest & { deferred?: Deferred[]; at: string; restoringGeneration?: string | null; pendingHeader?: Session };
 const maskedFields = ["fallbackTitle", "firstPrompt", "firstPromptAt", "title", "titleAt", "agentTitleAt", "summary"] as const;
 const metadata = (header: Session) => Object.fromEntries(maskedFields.map(key => [key, header[key]]));
 // Renames replace a title and its timestamps, not the masked first prompt.
@@ -301,6 +336,7 @@ async function transition(root: StateKV, d: Input, sid: string) {
   if (graph) await assertGraphWritable(kv, id);
   let state = await kv.get<Manifest>(KV.lifecycle, id);
   if (!state) {
+    if (d.entityType === "memory" && await memoryHeld(kv, d.id)) return conflict();
     if (restoring || (sid && (await kv.get(KV.lifecycle, address(d.project, "session", sid)))))
       return conflict();
     const rows = await resolveRows(kv, d, sid);
@@ -375,13 +411,12 @@ async function transition(root: StateKV, d: Input, sid: string) {
         owner.agentId !== initial.agentId
       )
         return conflict();
-      if (
-        (saved !== null && digest(saved) !== row.hash) ||
-        (saved === null && !restoring && digest(live) !== row.hash) ||
-        (restoring && !saved)
-      )
-        return conflict();
-      items.push({ row, value: saved ?? live });
+      // A prompt can change the visible header after moving is durable
+      // but before either the shared or the row-specific copy is written.
+      const original = saved ?? (!restoring && [state.pendingHeader, shared?.header, owner]
+        .find(value => value && digest(value) === row.hash));
+      if (!original || digest(original) !== row.hash) return conflict();
+      items.push({ row, value: original });
       continue;
     }
     if (d.entityType === "observation" && row.scope === KV.summaries && restoring && (shared || !unchanged || live))
@@ -422,6 +457,11 @@ async function transition(root: StateKV, d: Input, sid: string) {
   const deferred = new Set<Row>();
   if (graph && restoring) {
     for (const item of items) {
+      if (item.row.scope === KV.graphNodes && !(item.value as GraphNode).stale) {
+        const original = new Set(item.row.parallelNodes);
+        const peers = await parallelNodes(kv, item.value as GraphNode);
+        if (peers.identities.some(peer => !original.has(peer))) return conflict();
+      }
       if (item.row.scope !== KV.graphEdges && item.row.scope !== KV.graphEdgeHistory) continue;
       const edge = item.value as GraphEdge;
       if (item.row.scope === KV.graphEdges && !edge.stale && edge.isLatest !== false) {
@@ -477,6 +517,8 @@ async function transition(root: StateKV, d: Input, sid: string) {
       {
         archive: {
           checkOnly, remove: !restoring,
+          nodeFollowers: new Map(active.filter(x => x.row.scope === KV.graphNodes && x.row.nodeFollowers)
+            .map(x => [x.row.id, x.row.nodeFollowers!])),
           edgeFollowers: new Map(active.filter(x => x.row.scope === KV.graphEdges && x.row.edgeFollowers)
             .map(x => [x.row.id, x.row.edgeFollowers!])),
           history: active
@@ -492,16 +534,24 @@ async function transition(root: StateKV, d: Input, sid: string) {
   }
   await kv.set(KV.lifecycle, "active", true);
   if (graph) await kv.set(KV.lifecycle, GRAPH_TRANSITION, id);
-  await kv.set(KV.lifecycle, id, { ...state, at, input, phase: restoring ? "restoring" : "moving",
+  const access = d.entityType === "memory" ? { key: accessVault(d.id), owner: id + ":" + fingerprint } : null;
+  if (access) await kv.set(KV.archiveRows, access.key, access.owner);
+  const pendingHeader = !restoring && d.entityType === "observation"
+    ? items.find(item => item.row.scope === KV.sessions)!.value as Session : undefined;
+  await kv.set(KV.lifecycle, id, { ...state, at, input, ...(pendingHeader && { pendingHeader }),
+    phase: restoring ? "restoring" : "moving",
     ...(restoring ? { restoringGeneration: generation } : {}) });
   if (d.entityType === "observation" && !restoring && !shared?.holders.includes(id)) {
     // A later archive can mask a new title or summary written while the
     // first observation was hidden. Keep the most recent visible version
     // of each, without clearing a forget invalidation or losing holders.
-    const header = items.find(item => item.row.scope === KV.sessions)!.value as Session;
+    const header = pendingHeader!;
+    const current = await kv.get<Session>(KV.sessions, sid);
+    const initial = shared ? mergeMaskedHeader(shared.header, header) : header;
     const original = {
       ...shared,
-      header: shared ? mergeMaskedHeader(shared.header, header) : header,
+      header: current && !shared?.metadataInvalidated && current.forgottenAt === initial.forgottenAt
+        ? mergeMaskedHeader(initial, current) : initial,
       summary: items.find(item => item.row.scope === KV.summaries)?.value ?? shared?.summary ?? null,
       holders: shared?.holders ?? [],
     };
@@ -609,6 +659,7 @@ async function transition(root: StateKV, d: Input, sid: string) {
   const cleanup: CleanupKey[] = rows.filter((row) => !deferred.has(row)).map(vault);
   if (restoring) {
     cleanup.push(...ownerKeys);
+    if (access) cleanup.push(access);
     if (shared) {
       const holders = shared.holders.filter(key => key !== id);
       if (holders.length) await kv.set(KV.archiveRows, sharedKey, { ...shared, holders });
@@ -618,7 +669,8 @@ async function transition(root: StateKV, d: Input, sid: string) {
     await kv.set(KV.lifecycle, op, { input, fingerprint, cleanup: { id, rows: cleanup } });
     await finishRestore(kv, op, input, fingerprint, id, cleanup);
   } else {
-    await kv.set(KV.lifecycle, id, { ...state, phase: "hidden" });
+    const { pendingHeader: _pending, ...hidden } = state;
+    await kv.set(KV.lifecycle, id, { ...hidden, phase: "hidden" });
     await kv.set(KV.lifecycle, op, { input, fingerprint });
   }
   if (graph) await kv.delete(KV.lifecycle, GRAPH_TRANSITION);

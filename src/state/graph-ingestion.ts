@@ -10,7 +10,10 @@ export interface GraphIngestionOptions {
   mode?: "merge" | "skip" | "lww";
   replace?: boolean;
   /** Internal lifecycle operation. Journal each bounded batch of the verified set. */
-  archive?: { remove: boolean; history: GraphMutationWrite[]; checkOnly?: boolean; edgeFollowers?: Map<string, string[]> };
+  archive?: {
+    remove: boolean; history: GraphMutationWrite[]; checkOnly?: boolean;
+    edgeFollowers?: Map<string, string[]>; nodeFollowers?: Map<string, string[]>;
+  };
 }
 
 const TOP_N = 500;
@@ -143,10 +146,16 @@ export async function persistGraphRecords(
           const saved = await get<GraphIndexMembership>(KV.graphMembership, memberKey);
           const canonical = await get<string>(scope, key);
           const ids = new Set(saved?.ids ?? []);
-          if (canonical) ids.add(canonical);
+          if (canonical) {
+            // An index rebuild may elect a different canonical member
+            // without rewriting the historical membership order.
+            if (options.archive) ids.delete(canonical);
+            ids.add(canonical);
+          }
           if (add) ids.add(id); else ids.delete(id);
           const members = [...ids];
-          const followers = add && scope === KV.graphEdgeKey ? options.archive?.edgeFollowers?.get(id) : undefined;
+          const followers = !add ? undefined : scope === KV.graphEdgeKey
+            ? options.archive?.edgeFollowers?.get(id) : options.archive?.nodeFollowers?.get(id);
           if (followers) {
             // The last member receives new extraction evidence. Insert a
             // restored peer before its surviving followers in the same journal.

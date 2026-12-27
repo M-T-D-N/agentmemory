@@ -1,9 +1,21 @@
 import { KV } from "../state/schema.js";
 import type { StateKV } from "../state/kv.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
+import { createHash } from "node:crypto";
+import type { ArchiveManifest } from "../types.js";
 import { logger } from "../logger.js";
 
 const RECENT_CAP = 20;
+
+// Access logs are keyed by ID even when their memory is absent. Link a hold
+// to the exact manifest so a lost write or delayed cleanup cannot block reuse.
+export const accessVault = (id: string) => "access:" + createHash("sha256").update(id).digest("hex");
+export async function memoryHeld(kv: StateKV, id: string) {
+  const hold = await kv.get<string>(KV.archiveRows, accessVault(id));
+  if (!hold) return false;
+  const [parent, fingerprint] = hold.split(":");
+  return !!fingerprint && (await kv.get<ArchiveManifest>(KV.lifecycle, parent))?.fingerprint === fingerprint;
+}
 
 export interface AccessLog {
   memoryId: string;
@@ -60,6 +72,7 @@ export async function recordAccess(
   const ts = timestampMs ?? Date.now();
   try {
     await withKeyedLock(`mem:access:${memoryId}`, async () => {
+      if (await memoryHeld(kv, memoryId)) return;
       const existing = await getAccessLog(kv, memoryId);
       existing.count += 1;
       existing.lastAt = new Date(ts).toISOString();

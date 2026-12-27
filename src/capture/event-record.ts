@@ -90,7 +90,10 @@ export async function clearDeletedTurnPages(
   if (!manifest && !id.startsWith("obs_turn_")) return;
   const key = `${sessionId}:${id}`;
   try {
-    if (await kv.get(KV.archiveRows, turnVault(sessionId, id))) return;
+    if (await kv.get(KV.archiveRows, turnVault(sessionId, id))) {
+      await deferTurnPageCleanup(kv, sessionId, id);
+      return;
+    }
     await clearTurnPages(kv, sessionId, id);
     await kv.delete(KV.turnPageCleanup, key).catch(() => {});
   } catch (error) {

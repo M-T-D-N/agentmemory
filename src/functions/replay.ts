@@ -430,6 +430,9 @@ export function registerReplayFunctions(sdk: IIIClient, kv: StateKV): void {
 
       const sessionIds: string[] = [];
       let observationCount = 0;
+      const auditImport = () => safeAudit(kv, "import", "mem::replay::import-jsonl", sessionIds, {
+        source: "jsonl", path: abs, files: files.length, observations: observationCount,
+      });
       let sourceTruncated = 0;
       let sourceOmitted = 0;
 
@@ -494,7 +497,10 @@ export function registerReplayFunctions(sdk: IIIClient, kv: StateKV): void {
           }
           return { ...planned, sessionRow, added };
         });
-        if (!committed.success) return { ...committed, imported: sessionIds.length, sessionIds, observations: observationCount };
+        if (!committed.success) {
+          if (sessionIds.length) await auditImport();
+          return { ...committed, imported: sessionIds.length, sessionIds, observations: observationCount };
+        }
         const { sessionRow, observations: compressed } = committed;
         // Prompts that say too little leave a session without a title. It is then named after the files it edited.
         await nameSession(kv, parsed.sessionId);
@@ -527,12 +533,7 @@ export function registerReplayFunctions(sdk: IIIClient, kv: StateKV): void {
         );
       }
 
-      await safeAudit(kv, "import", "mem::replay::import-jsonl", sessionIds, {
-        source: "jsonl",
-        path: abs,
-        files: files.length,
-        observations: observationCount,
-      });
+      await auditImport();
 
       return {
         success: true,

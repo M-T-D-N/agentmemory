@@ -464,6 +464,10 @@ describe("Git snapshot ingestion", () => {
       await r.kv.set(KV.graphEdgeHistory, "old", { ...edge("old", "a", "b"), isLatest: false });
       await r.kv.set(KV.reflectClusters, "c", { id: "c", evidence: "before" });
       await addImage("obs-old");
+      await r.kv.set(KV.imageEmbeddings, path("obs-old"), {
+        ...image("obs-old"), owners: [{sessionId:"session", observationId:"obs-old"},
+          {sessionId:"session", observationId:"missing"}, {sessionId:"other"}],
+      });
       const { snapshot } = await r.call("mem::snapshot-create");
 
       const after = await r.call("mem::routine-run", { routineId: routine.id });

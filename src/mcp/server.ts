@@ -129,6 +129,9 @@ export function registerMcpEndpoints(
       }
 
       const { name, arguments: args = {} } = req.body;
+      if (!args || typeof args !== "object" || Array.isArray(args)) {
+        return { status_code: 400, body: { error: "arguments must be an object" } };
+      }
 
       const proxyAgentId =
         typeof req.body.agentId === "string" && req.body.agentId.trim()

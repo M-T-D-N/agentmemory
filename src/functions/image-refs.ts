@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { TriggerAction, type IIIClient } from "iii-sdk";
 import { KV } from "../state/schema.js";
+import { shardFor } from "../state/obs-index.js";
 import { StateKV } from "../state/kv.js";
 import type { CompressedObservation } from "../types.js";
 import { deleteImage, isManagedImagePath, saveImageToDisk, touchImage } from "../utils/image-store.js";
@@ -20,6 +21,7 @@ export interface StoredEmbedding extends ImageOwner {
   dimensions: number;
   updatedAt: string;
   owners?: ImageOwner[];
+  standalone?: true;
 }
 
 // Every capture of the same picture shares one file and one vector.
@@ -145,7 +147,7 @@ export async function restoreImageRef(
     const hidden = new Set(holds?.hidden);
     const visible = (o: ImageOwner) => !!o.sessionId && !!o.observationId && !hidden.has(ownerKey(o));
     const prior = imageOwners(row);
-    const source = holds && !live ? prior.filter(visible) : prior;
+    const source = !live ? await confirmedOwners(kv, filePath, prior, holds) : prior;
     const candidates = new Map<string, ImageOwner>();
     if ((!holds || visible(owner)) && (owner.sessionId || owner.observationId)) candidates.set(ownerKey(owner), owner);
     for (const capture of source) {
@@ -164,7 +166,7 @@ export async function restoreImageRef(
         await kv.set(KV.archiveRows, holdKey(filePath), { ...holds, order: next });
       }
     }
-    if (holds && !live) {
+    if (!live) {
       const { observationId: _id, sessionId: _sid, ...embedding } = row;
       await kv.set(KV.imageEmbeddings, filePath, { ...embedding, owners });
     } else {
@@ -202,6 +204,40 @@ function snapshotOrder(saved: string[], live: ImageOwner[], candidates: Map<stri
 
 export async function hasImageHolds(kv: StateKV, path: string) {
   return !!await kv.get(KV.archiveRows, holdKey(path));
+}
+
+// A snapshot or a session alias is not proof that a particular capture is
+// still visible. Rebuild aliases from the live bucket and check the path too.
+async function confirmedOwners(kv: StateKV, path: string, owners: ImageOwner[], holds: ImageHolds | null) {
+  const hidden = new Set(holds?.hidden);
+  const result = new Map<string, ImageOwner>();
+  for (const { sessionId: recorded, observationId } of owners) {
+    // A legacy observation-only owner can be resolved from its index.
+    // A failed read must abort the write, never discard a possible owner.
+    const sessionId = recorded ?? (observationId &&
+      await kv.get<string>(KV.obsSessionIndex(shardFor(observationId)), observationId));
+    if (!sessionId) continue;
+    const scope = KV.observations(sessionId);
+    for (const id of observationId ? [observationId] : await kv.listKeys(scope)) {
+      const owner = { sessionId, observationId: id };
+      const key = ownerKey(owner);
+      if (hidden.has(key)) continue;
+      const row = await kv.get<CompressedObservation>(scope, id);
+      if (row?.id !== id || row.sessionId !== sessionId || !imageRefsOf(row).has(path)) continue;
+      result.delete(key);
+      result.set(key, owner);
+    }
+  }
+  return [...result.values()].slice(-MAX_IMAGE_OWNERS);
+}
+
+export async function visibleEmbedding(kv: StateKV, path: string, row: StoredEmbedding, snapshot = false) {
+  const holds = await kv.get<ImageHolds>(KV.archiveRows, holdKey(path));
+  if (!holds && !snapshot) return row;
+  if (row.imageRef !== path) throw Error("Snapshot image path mismatch");
+  const { sessionId: _sid, observationId: _id, standalone, ...vector } = row;
+  const owners = await confirmedOwners(kv, path, imageOwners(row), holds);
+  return { ...vector, owners, ...(!holds && standalone === true && { standalone: true as const }) };
 }
 
 async function removeHold(kv: StateKV, path: string, token: string, holds: ImageHolds | null) {
@@ -304,7 +340,12 @@ export async function moveImageOwner(
         // New captures are newer than anything present at archive time.
         const order = new Map(holds?.order.map((key, i) => [key, i]));
         const rank = (o: ImageOwner) => order.get(ownerKey(o)) ?? Infinity;
-        const next = [capture, ...owners].sort((a, b) => rank(a) - rank(b)).slice(-MAX_IMAGE_OWNERS);
+        // Re-embedding a live capture changes its rank while this one is
+        // hidden. Insert at the first surviving follower without sorting it.
+        const next = [...owners];
+        const successor = next.findIndex(owner => rank(owner) > rank(capture));
+        next.splice(successor < 0 ? next.length : successor, 0, capture);
+        if (next.length > MAX_IMAGE_OWNERS) next.splice(0, next.length - MAX_IMAGE_OWNERS);
         await kv.set(KV.imageEmbeddings, filePath, { ...row, owners: next });
       }
       await removeHold(kv, filePath, token, holds);
@@ -317,6 +358,9 @@ export async function moveImageOwner(
       owners = await expandSessionOwner(kv, filePath, session, id, timestamp, owners, aliases, implicit);
     }
     const matches = (o: ImageOwner) => o.observationId === id && (!o.sessionId || o.sessionId === session);
+    // An earlier hold can have recorded this capture in observation-only
+    // form even when there was no session alias to expand this time.
+    if (owners.some(o => !o.sessionId && o.observationId === id)) aliases.set(ownerKey({ observationId: id }), token);
     if (!holds?.hidden.includes(token)) {
       const hidden = [...(holds?.hidden ?? []), token];
       const current = owners.map(o => matches(o) ? token : ownerKey(o));
@@ -360,10 +404,18 @@ export async function moveImageOwner(
       if (!order.includes(token)) order.unshift(token);
       await kv.set(KV.archiveRows, holdKey(filePath), { hidden, order });
     }
-    if (!row || !owners.some(matches)) return;
-    if (!saved) await kv.set(KV.archiveRows, vault, capture);
+    if (!row) return;
+    if (!saved && owners.some(matches)) await kv.set(KV.archiveRows, vault, capture);
     const { observationId: _id, sessionId: _sid, ...vector } = row;
-    await kv.set(KV.imageEmbeddings, filePath, { ...vector, owners: owners.filter(o => !matches(o)).slice(-MAX_IMAGE_OWNERS) });
+    // Keep the original slots for verified legacy aliases. A later archive
+    // needs them to place implicit captures relative to the other owners.
+    const remaining = owners.filter(o => !matches(o));
+    const visible = await confirmedOwners(kv, filePath, remaining, holds);
+    const kept = remaining.filter(owner => visible.some(capture =>
+      (!owner.sessionId || owner.sessionId === capture.sessionId) &&
+      (!owner.observationId || owner.observationId === capture.observationId) &&
+      (owner.sessionId || owner.observationId))).slice(-MAX_IMAGE_OWNERS);
+    await kv.set(KV.imageEmbeddings, filePath, { ...vector, owners: kept });
   });
 }
 

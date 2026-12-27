@@ -211,6 +211,13 @@ it("uses the same validation for HTTP and MCP and preserves their error channels
   registerApiTriggers(sdk as never, kv as never);
   registerMcpEndpoints(sdk as never, kv as never);
   const list = (await sdk.trigger("mcp::tools::list", { headers: {} })) as any;
+  for (const name of ["memory_forget", "memory_forget_plan", "memory_archive"]) {
+    for (const args of [null, false, 42, "x", []]) {
+      expect(await sdk.trigger("mcp::tools::call", {
+        headers: {}, body: { name, arguments: args },
+      })).toMatchObject({ status_code: 400 });
+    }
+  }
   for (const [name, route, args] of [
     ["memory_archive", "archive", { action: "drop", entityType: "memory", id: "m" }],
     ["memory_forget_plan", "forget-plan", { sessionId: "s", observationIds: [] }],
@@ -447,6 +454,30 @@ it("filters HTTP listings, single-record lookups and export while archived", asy
   await check(true);
 });
 
+it("remembers a named empty forget across creation and rejects a changed selector", async () => {
+  const {kv,call}=setup();
+  const request={memoryId:"m",project:"p",requestId:"none"};
+  const first=await call("forget",request);
+  expect(first).toMatchObject({success:true,deleted:0,notFound:["m"]});
+  await kv.set(KV.memories,"m",{id:"m",project:"p",content:"new"});
+  expect(await call("forget",request)).toEqual(first);
+  expect(await kv.get(KV.memories,"m")).toBeTruthy();
+  expect(await call("forget",{...request,memoryId:"other"})).toMatchObject({success:false,error:"request_conflict"});
+});
+
+it("distinguishes a new unguarded deletion of an identical restored memory", async () => {
+  const {kv,call}=setup();
+  vi.stubEnv("AGENTMEMORY_REPLAY_GUARD","false");
+  const image="restored-fixture.png";
+  for(let i=0;i<2;i++){
+    await kv.set(KV.imageRefs,image,2);
+    await kv.set(KV.memories,"m",{id:"m",project:"p",imageRef:image});
+    expect(await call("forget",{memoryId:"m",project:"p"})).toMatchObject({success:true,deleted:1});
+    expect(await kv.get(KV.imageRefs,image)).toBe(1);
+  }
+  expect(new Set(audits(kv).filter(row=>row.functionId==="mem::forget").map(row=>row.id)).size).toBe(2);
+});
+
 it("does not release the same shared image twice after an acknowledged write is lost", async () => {
   const { kv, call } = setup();
   const image = "shared-fixture.png";
@@ -667,6 +698,8 @@ it.each(["memory", "observation"])("R1-3 hides facets and journals %s once", asy
     files: [],
   });
   await kv.set(KV.facets, "f", { id: "f", targetType: entityType, targetId: "x" });
+  const other = { id: "g", targetType: entityType === "memory" ? "observation" : "memory", targetId: "x" };
+  await kv.set(KV.facets, "g", other);
   const data = {
     id: "x",
     project: "p",
@@ -678,6 +711,7 @@ it.each(["memory", "observation"])("R1-3 hides facets and journals %s once", asy
   const a = await call("archive", data);
   expect(a.success).toBe(true);
   expect(await kv.get(KV.facets, "f")).toBeNull();
+  expect(await kv.get(KV.facets, "g")).toEqual(other);
   await call("archive", data);
   const restore = { ...data, action: "restore", requestId: "show", fingerprint: a.fingerprint };
   expect(await call("archive", restore)).toMatchObject({ success: true });
@@ -927,6 +961,8 @@ import { address, allowsArchive } from "../src/functions/lifecycle.js";
 import { registerApiTriggers } from "../src/triggers/api.js";
 import { registerVisionSearchFunctions } from "../src/functions/vision-search.js";
 import { registerGovernanceFunction } from "../src/functions/governance.js";
+import { registerRelationsFunction } from "../src/functions/relations.js";
+import { recordAccess } from "../src/functions/access-tracker.js";
 import { registerEvictFunction } from "../src/functions/evict.js";
 import { recordAudit, addAuditListener } from "../src/functions/audit.js";
 import { incrementImageRef, decrementImageRef } from "../src/functions/image-refs.js";
@@ -990,6 +1026,32 @@ it("imports independent summaries with their project and honors a held session",
   expect(await check("s","p")).toBe(false);
   await kv.set(KV.sessions,"live",{...session,id:"live"});
   expect(await check("live","different")).toBe(false);
+});
+
+it("defers deletion of restored turn pages until interrupted marker cleanup completes", async () => {
+  const {kv,move,call,post} = archiveFixture();
+  const { turnVault, drainDeletedTurnPages } = await import("../src/capture/event-record.js");
+  vi.stubEnv("AGENTMEMORY_RETAIN_TURN_TEXT","true");
+  vi.stubEnv("AGENTMEMORY_REPLAY_GUARD","false");
+  const {observationId:id} = await post();
+  await kv.set(KV.sessions,"s",session);
+  const first = await move("observation",id);
+  const marker = turnVault("s",id);
+  const del = vi.mocked(kv.delete).getMockImplementation()!;
+  vi.mocked(kv.delete).mockImplementation(async (s,k) => {
+    if (s === KV.archiveRows && k === marker) throw Error("cleanup interrupted");
+    return del(s,k);
+  });
+  expect(await move("observation",id,first.fingerprint)).toMatchObject({success:false});
+  vi.mocked(kv.delete).mockImplementation(del);
+  expect(await call("forget",{sessionId:"s",observationIds:[id]})).toMatchObject({success:true,deleted:1});
+  await drainDeletedTurnPages(kv as never);
+  expect(await kv.get(KV.turnPageCleanup,"s:"+id)).toBeTruthy();
+  expect((await kv.listKeys(KV.turnText("s",id))).length).toBeGreaterThan(0);
+  expect(await move("observation",id,first.fingerprint)).toMatchObject({success:true,replayed:true});
+  await drainDeletedTurnPages(kv as never);
+  expect(await kv.listKeys(KV.turnText("s",id))).toEqual([]);
+  expect(await kv.listKeys(KV.turnPageCleanup)).toEqual([]);
 });
 
 it("keeps the next archive's retained-turn marker when replaying interrupted cleanup", async () => {
@@ -1110,6 +1172,54 @@ it("rejects imports into an archived observation's reserved summary slot", async
   }
   expect(await move("observation","a",hidden.fingerprint)).toMatchObject({success:true});
   expect(await kv.get(KV.summaries,"s")).toMatchObject({title:"original"});
+});
+
+it.each([["one","two"],["two","one"],["one","one"],["two","two"]])(
+  "preserves same-name canonical nodes (hide %s first, restore %s first)", async (hide,show) => {
+    const {kv,move}=await graphFixture();
+    const {persistGraphRecords}=await import("../src/state/graph-ingestion.js");
+    const n=(await kv.get<import("../src/types.js").GraphNode>(KV.graphNodes,"a"))!;
+    const key="concept|common";
+    await persistGraphRecords(kv,["one","two"].map(id=>({...n,id,name:"common"})),[]);
+    const other=(id:string)=>id==="one"?"two":"one";
+    const fingerprints=new Map<string,string>();
+    for (const id of [hide,other(hide)]) {
+      const result=await move(id);
+      expect(result.success).toBe(true);
+      fingerprints.set(id,result.fingerprint);
+    }
+    for (const id of [show,other(show)]) expect(await move(id,fingerprints.get(id))).toMatchObject({success:true});
+    expect(await kv.get(KV.graphNameIndex,key)).toBe("two");
+    expect(await kv.get(KV.graphMembership,JSON.stringify([KV.graphNameIndex,key]))).toEqual({ids:["one","two"]});
+  },
+);
+
+it("retains the canonical name after rebuilding only its direct index", async()=>{
+  const {kv,move}=await graphFixture();
+  const {persistGraphRecords}=await import("../src/state/graph-ingestion.js");
+  const a=(await kv.get<import("../src/types.js").GraphNode>(KV.graphNodes,"a"))!;
+  await persistGraphRecords(kv,[{...a,id:"middle"},{...a,id:"tail"}],[]);
+  await kv.set(KV.graphNameIndex,"concept|a","middle");
+  const hidden=await move("a");
+  expect(hidden.success).toBe(true);
+  expect(await kv.get(KV.graphNameIndex,"concept|a")).toBe("middle");
+  expect((await move("a",hidden.fingerprint)).success).toBe(true);
+  expect(await kv.get(KV.graphNameIndex,"concept|a")).toBe("middle");
+});
+
+it("never replaces a new name owner when restoring a noncanonical node",async()=>{
+  const {kv,move}=await graphFixture();
+  const {persistGraphRecords}=await import("../src/state/graph-ingestion.js");
+  const a=(await kv.get<import("../src/types.js").GraphNode>(KV.graphNodes,"a"))!;
+  await persistGraphRecords(kv,[{...a,id:"peer"}],[]);
+  const hidden=await move("a");
+  expect((await move("a",hidden.fingerprint)).success).toBe(true);
+  expect(await kv.get(KV.graphNameIndex,"concept|a")).toBe("peer");
+  const next=await move("peer");
+  await persistGraphRecords(kv,[{...a,id:"new"}],[]);
+  expect(await move("peer",next.fingerprint)).toMatchObject({success:false,error:"archive_conflict"});
+  expect(await kv.get(KV.graphNameIndex,"concept|a")).toBe("new");
+  expect(await kv.get(KV.graphNodes,"peer")).toBeNull();
 });
 
 it.each([true,false])("retains parallel membership and extraction owner on restore (canonical=%s)",async canonical => {
@@ -1370,6 +1480,56 @@ it("R3 resumes an unguarded deletion after removing the session header", async (
   expect(await kv.listKeys(KV.archiveRows)).toHaveLength(0);
 });
 
+it.each(["before", "after"])("recovers a moving header after interruption %s the first vault write", async phase => {
+  const {kv,move}=archiveFixture();
+  await kv.set(KV.sessions,"s",{...session,title:"original",firstPrompt:"original",firstPromptAt:"2026-01-01"});
+  await kv.set(scope,"a",{id:"a",sessionId:"s"});
+  const set=vi.mocked(kv.set).getMockImplementation()!;
+  vi.mocked(kv.set).mockImplementation(async(s,k,v)=>{
+    if(s!==KV.archiveRows) return set(s,k,v);
+    if(phase==="after") await set(s,k,v);
+    throw Error("vault unavailable");
+  });
+  expect(await move("observation","a")).toMatchObject({success:false});
+  vi.mocked(kv.set).mockImplementation(set);
+  await kv.set(scope,"b",{id:"b",sessionId:"s"});
+  await kv.set(KV.sessions,"s",{...session,title:"renamed",firstPrompt:"later prompt",firstPromptAt:"2026-01-02",observationCount:2});
+  const hidden=await move("observation","a");
+  expect(hidden).toMatchObject({success:true});
+  expect(await kv.get(KV.lifecycle,address("p","observation","a","s"))).not.toHaveProperty("pendingHeader");
+  expect(await kv.get(scope,"b")).toBeTruthy();
+  expect(await move("observation","a",hidden.fingerprint)).toMatchObject({success:true});
+  expect(await kv.get(KV.sessions,"s")).toMatchObject({title:"renamed",firstPrompt:"original",observationCount:2});
+});
+
+it.each([KV.memories, KV.accessLog])("fences access through an interrupted %s restore",async failScope=>{
+  const {kv,sdk,call,move}=archiveFixture();
+  registerRelationsFunction(sdk as never,kv as never);
+  await kv.set(KV.memories,"base",{id:"base",project:"p",relatedIds:["m"]});
+  await kv.set(KV.memories,"m",{id:"m",project:"p",content:"visible only after commit"});
+  const log={memoryId:"m",count:3,recent:[17],lastAt:"2026-01-01T00:00:00Z"};
+  await kv.set(KV.accessLog,"m",log);
+  const {fingerprint}=await move("memory","m");
+  await recordAccess(kv as never,"m");
+  expect(await kv.get(KV.accessLog,"m")).toBeNull();
+  const set=vi.mocked(kv.set).getMockImplementation()!;
+  vi.mocked(kv.set).mockImplementation(async(s,k,v)=>{
+    const result=await set(s,k,v);
+    if(s===failScope && k==="m") throw Error("reply lost");
+    return result;
+  });
+  expect(await move("memory","m",fingerprint)).toMatchObject({success:false});
+  vi.mocked(kv.set).mockImplementation(set);
+  expect((await call("get-related",{memoryId:"base"})).results).toEqual([]);
+  expect(await call("relate",{sourceId:"base",targetId:"m",type:"related"})).toMatchObject({success:false});
+  await recordAccess(kv as never,"m");
+  expect(await kv.get(KV.accessLog,"m")).toEqual(failScope===KV.accessLog?log:null);
+  expect(await move("memory","m",fingerprint)).toMatchObject({success:true});
+  expect(await kv.get(KV.accessLog,"m")).toEqual(log);
+  await recordAccess(kv as never,"m");
+  expect(await kv.get(KV.accessLog,"m")).toMatchObject({count:4});
+});
+
 it.each([false,true])("keeps the original first prompt and agent title (lost mask reply %s)",async lost=>{
   const {kv,move}=archiveFixture();
   const before="2026-01-01T00:00:00Z", later="2026-01-02T00:00:00Z";
@@ -1541,6 +1701,96 @@ function visionFixture() {
   return { ...f, ref, search };
 }
 
+it.each(["alias", "stale explicit", "standalone"])("does not expose the last archived capture through a %s", async mode=>{
+  const {kv,move,ref,search,call}=visionFixture();
+  await kv.set(KV.sessions,"s",session);
+  await kv.set(scope,"a",{id:"a",sessionId:"s",imageRef:ref});
+  await kv.set(KV.imageRefs,ref,1);
+  await call("vision-embed",{imageRef:ref,sessionId:"s",observationId:"a"});
+  if(mode==="stale explicit"){
+    const other=KV.observations("alias");
+    await kv.set(other,"x",{id:"x",sessionId:"alias",imageRef:ref});
+    await call("vision-embed",{imageRef:ref,sessionId:"alias",observationId:"x"});
+    await kv.delete(other,"x");
+  } else await call("vision-embed",{imageRef:ref,...(mode==="alias" && {sessionId:"alias"})});
+  const {fingerprint}=await move("observation","a");
+  expect(fingerprint).toBeTruthy();
+  expect(await search()).toEqual([]);
+  expect((await call("vision-search",{queryText:"test",sessionId:"alias"})).results).toEqual([]);
+  await call("vision-embed",{imageRef:ref});
+  expect(await search()).toEqual([]);
+  expect((await move("observation","a",fingerprint)).success).toBe(true);
+  expect(await search()).toEqual([expect.objectContaining({observationId:"a"})]);
+});
+
+it.each([true,false])("resolves an indexed observation-only owner while hiding its sibling (lookup failure %s)",async fail=>{
+  const {kv,move,ref,call,search}=visionFixture();
+  const {indexObservationSession,shardFor}=await import("../src/state/obs-index.js");
+  await kv.set(KV.sessions,"s",{...session,observationCount:2});
+  for (const id of ["a","b"]) {
+    await kv.set(scope,id,{id,sessionId:"s",imageRef:ref});
+    await indexObservationSession(kv as never,id,"s");
+  }
+  await kv.set(KV.imageRefs,ref,2);
+  await call("vision-embed",{imageRef:ref,observationId:"b"});
+  expect(await search()).toEqual([expect.objectContaining({observationId:"b"})]);
+  if (fail) {
+    const get=kv.get.bind(kv);
+    const spy=vi.spyOn(kv,"get").mockImplementation(async(s,k)=>{
+      if(s===KV.obsSessionIndex(shardFor("b")) && k==="b") throw Error("unavailable");
+      return get(s,k);
+    });
+    expect((await move("observation","a")).success).toBe(false);
+    spy.mockRestore();
+  }
+  const hidden=await move("observation","a");
+  expect(hidden.success).toBe(true);
+  expect(await search()).toEqual([expect.objectContaining({sessionId:"s",observationId:"b"})]);
+  expect((await move("observation","a",hidden.fingerprint)).success).toBe(true);
+  expect(await search()).toEqual([expect.objectContaining({observationId:"b"})]);
+});
+
+it.each(["ab","ba"].flatMap(hide=>["ab","ba"].flatMap(restore=>["b","a","ab"].map(legacy=>({hide,restore,legacy})))))(
+  "keeps observation-only image ranks across overlapping holds ($hide / $restore / $legacy)",async ({hide,restore,legacy})=>{
+    const {kv,move,ref,call,search}=visionFixture();
+    const {indexObservationSession}=await import("../src/state/obs-index.js");
+    await kv.set(KV.sessions,"s",{...session,observationCount:2});
+    await kv.set(KV.imageRefs,ref,2);
+    for(const id of ["b","a"]){
+      await kv.set(scope,id,{id,sessionId:"s",imageRef:ref});
+      await indexObservationSession(kv as never,id,"s");
+      await call("vision-embed",{imageRef:ref,observationId:id,...(!legacy.includes(id) && {sessionId:"s"})});
+    }
+    const keys=new Map<string,string>();
+    for(const id of hide){
+      const hidden=await move("observation",id);
+      expect(hidden.success).toBe(true);
+      keys.set(id,hidden.fingerprint);
+    }
+    expect(await search()).toEqual([]);
+    for(const id of restore) expect((await move("observation",id,keys.get(id))).success).toBe(true);
+    expect(await search()).toEqual([expect.objectContaining({observationId:"a"})]);
+    expect(await kv.get(KV.imageEmbeddings,ref)).toMatchObject({
+      owners:[{sessionId:"s",observationId:"b"},{sessionId:"s",observationId:"a"}],
+    });
+  },
+);
+
+it("preserves the order of re-embedded live owners when restoring a capture", async()=>{
+  const {kv,move,ref,search,call}=visionFixture();
+  await kv.set(KV.sessions,"s",{...session,observationCount:3});
+  await kv.set(KV.imageRefs,ref,3);
+  for(const id of ["a","b","c"]){
+    await kv.set(scope,id,{id,sessionId:"s",imageRef:ref});
+    await call("vision-embed",{imageRef:ref,sessionId:"s",observationId:id});
+  }
+  const {fingerprint}=await move("observation","a");
+  await call("vision-embed",{imageRef:ref,sessionId:"s",observationId:"b"});
+  expect(await search()).toEqual([expect.objectContaining({observationId:"b"})]);
+  expect((await move("observation","a",fingerprint)).success).toBe(true);
+  expect(await kv.get(KV.imageEmbeddings,ref)).toMatchObject({owners:["a","c","b"].map(observationId=>({sessionId:"s",observationId}))});
+});
+
 it.each([true, false])("keeps the legacy slot during overlapping archives (visible neighbour %s)", async visible => {
   const { moveImageOwner } = await import("../src/functions/image-refs.js");
   const { kv, ref, search } = visionFixture();
@@ -1549,6 +1799,7 @@ it.each([true, false])("keeps the legacy slot during overlapping archives (visib
   const hidden = { sessionId: "third", observationId: "c" };
   await kv.set(KV.observations("other"), "b", { id: "b", sessionId: "other", imageRef: ref, timestamp: "2026-01-02" });
   const neighbours = visible ? [newer] : [];
+  await kv.set(scope, "a", { id: "a", sessionId: "s", imageRef: ref, timestamp: "2026-01-01" });
   await kv.set(KV.imageEmbeddings, ref, { imageRef: ref, vector: [1], owners: [{ sessionId: "s" }, ...neighbours, hidden] });
   await moveImageOwner(kv as never, ref, "third", "c", "vc", false, "2026-01-03");
   await moveImageOwner(kv as never, ref, "s", "a", "va", false, "2026-01-01");
@@ -1575,6 +1826,8 @@ it.each([
   await writeFile(ref, "fixture");
   try {
     if (source === "live") await kv.set(KV.imageEmbeddings, ref, { imageRef: ref, vector: [1], owners: [recent] });
+    await kv.set(scope,"a",{id:"a",sessionId:"s",imageRef:ref});
+    await kv.set(KV.observations("other"),"b",{id:"b",sessionId:"other",imageRef:ref});
     await moveImageOwner(kv as never, ref, "other", "b", "vb", false, "2026-01-02");
     const vector = { imageRef: ref, vector: [1], owners: source === "legacy-cap"
       ? Array.from({ length: 500 }, (_, i) => ({ observationId: "unknown-" + i }))
@@ -1616,6 +1869,9 @@ it.each([
   await writeFile(ref, "fixture");
   try {
     if (live) await kv.set(KV.imageEmbeddings, ref, { ...vector, owners: [older, held] });
+    for (const {sessionId,observationId:id} of [older,held,later]) {
+      await kv.set(KV.observations(sessionId),id,{id,sessionId,imageRef:ref});
+    }
     await move(held, false);
     await restoreImageRef(kv as never, ref, { count: true, owner: later, vector });
     expect(await kv.get(KV.imageEmbeddings, ref)).toMatchObject({ owners: [older, later] });
@@ -1661,6 +1917,7 @@ it("keeps an expanded capture after a visible owner with an earlier timestamp", 
   const visible = { sessionId: "other", observationId: "b" };
   const hidden = { sessionId: "third", observationId: "c" };
   await kv.set(KV.observations("other"), "b", { id: "b", sessionId: "other", imageRef: ref, timestamp: "2026-01-01" });
+  await kv.set(scope, "a", { id: "a", sessionId: "s", imageRef: ref, timestamp: "2026-01-02" });
   await kv.set(KV.imageEmbeddings, ref, { imageRef: ref, vector: [1], owners: [{ sessionId: "s" }, visible, hidden] });
   await moveImageOwner(kv as never, ref, "third", "c", "vc", false, "2026-01-03");
   await moveImageOwner(kv as never, ref, "s", "a", "va", false, "2026-01-02");
@@ -1673,6 +1930,7 @@ it("migrates a sessionless rank while a newer image owner is hidden", async () =
   const { kv, ref, search } = visionFixture();
   const newest = { sessionId: "other", observationId: "z" };
   await kv.set(scope, "b", { id: "b", sessionId: "s", imageRef: ref, timestamp: "2026-01-02" });
+  await kv.set(KV.observations("other"),"z",{id:"z",sessionId:"other",imageRef:ref});
   await kv.set(KV.imageEmbeddings, ref, { imageRef: ref, vector: [1],
     owners: [{ sessionId: "s" }, { observationId: "b" }, newest] });
   await moveImageOwner(kv as never, ref, "other", "z", "v1", false, "2026-01-03");
@@ -1687,6 +1945,7 @@ it("breaks image timestamp ties using the deduplicated legacy slot", async () =>
   const older = { sessionId: "other", observationId: "b" };
   const newest = { sessionId: "other", observationId: "z" };
   await kv.set(scope, "c", { id: "c", sessionId: "s", imageRef: ref });
+  for(const id of ["b","z"]) await kv.set(KV.observations("other"),id,{id,sessionId:"other",imageRef:ref});
   await kv.set(KV.imageEmbeddings, ref, { imageRef: ref, vector: [1],
     owners: [older, older, { sessionId: "s" }, newest] });
   await moveImageOwner(kv as never, ref, "s", "a", "v", false);
@@ -1776,6 +2035,7 @@ it.each(["session","observation"])("PR4-FIX-5 hides only archived %s owners from
   await kv.set(KV.sessions,"s",session);
   await kv.set(scope,"a",{id:"a",sessionId:"s",imageRef:"x",imageData:"y"});
   const a={sessionId:"s",observationId:"a"},b={sessionId:"other",observationId:"b"};
+  await kv.set(KV.observations("other"),"b",{id:"b",sessionId:"other",imageRef:"x"});
   for(const ref of ["x","y"]) await kv.set(KV.imageEmbeddings,ref,{imageRef:ref,vector:[1],owners:ref==="x"?[b,a]:[a]});
   const search=async(sessionId?:string)=>(await call("vision-search",{queryText:"x",sessionId})).results;
   const id=kind==="session"?"s":"a";
@@ -1911,6 +2171,69 @@ it("R3 deduplicates audit notifications across pinned views of the same archive 
     expect(await other.move("observation", "a")).toMatchObject({ success: true });
     expect(notify).toHaveBeenCalledTimes(2);
   } finally { unsubscribe(); }
+});
+
+it.each([false,true])("resumes a partially deleted governance batch without reclassifying completed rows (reverse %s)", async reverse => {
+  const {kv,sdk,call,post}=setup();
+  const {observationId:a}=await post();
+  const {observationId:b}=await call("capture",{payload:{sessionId:"s",project:"p",
+    hookType:"prompt_submit",timestamp:new Date().toISOString(),data:{turn_id:"b",prompt:"another"}}});
+  registerGovernanceFunction(sdk as never,kv as never);
+  const del=vi.mocked(kv.delete).getMockImplementation()!;
+  vi.mocked(kv.delete).mockImplementation(async (s,k)=>{
+    if(s===scope && k===b) throw Error("unavailable");
+    return del(s,k);
+  });
+  expect(await call("governance-delete",{memoryIds:[a,b]})).toMatchObject({success:false});
+  expect(await kv.get(scope,a)).toBeNull();
+  expect(await kv.get(scope,b)).toBeTruthy();
+  vi.mocked(kv.delete).mockImplementation(del);
+  await kv.set(KV.memories,a,{id:a,project:"p",content:"new"});
+  expect(await call("governance-delete",{memoryIds:reverse?[b,a]:[a,b]}))
+    .toMatchObject({success:true,observationsDeleted:2,failed:0});
+  expect(await kv.get(scope,b)).toBeNull();
+  expect(await kv.get(KV.memories,a)).toBeTruthy();
+});
+
+it.each(["memory", "observation"])("pins a %s before a governance child has started", async kind => {
+  const {kv,sdk,call,post}=setup();
+  const id = kind === "memory" ? "b" : (await post()).observationId;
+  const bucket = kind === "memory" ? KV.memories : scope;
+  if (kind === "memory") await kv.set(bucket,id,{id,project:"p",content:"before"});
+  await kv.set(KV.memories,"a",{id:"a",project:"p",content:"a"});
+  registerGovernanceFunction(sdk as never,kv as never);
+  const forget = sdk.fns.get("mem::forget")!;
+  sdk.fns.set("mem::forget", async input => {
+    if ((input as {memoryId?:string}).memoryId === "a") return forget(input);
+    throw Error("dispatch interrupted");
+  });
+  const remove = () => call("governance-delete",{memoryIds:["a",id]});
+  expect(await remove()).toMatchObject({success:false});
+  expect(await kv.get(KV.memories,"a")).toBeNull();
+  sdk.fns.set("mem::forget",forget);
+  const replacement = kind === "memory" ? {id,project:"other",content:"after"} : {id,sessionId:"s",title:"after"};
+  await kv.set(bucket,id,replacement);
+  expect(await remove()).toMatchObject({success:false});
+  expect(await kv.get(bucket,id)).toEqual(replacement);
+});
+
+it.each([false,true])("keeps the original governance receipt on an empty child response (new prompt %s)", async later => {
+  const {kv,sdk,call,post}=setup();
+  await kv.set(KV.sessions,"s",session);
+  const {observationId:id}=await post();
+  registerGovernanceFunction(sdk as never,kv as never);
+  const forget = sdk.fns.get("mem::forget")!;
+  sdk.fns.set("mem::forget",async () => undefined);
+  const remove=()=>call("governance-delete",{memoryIds:[id]});
+  expect(await remove()).toMatchObject({success:false,observationsDeleted:0,failed:1});
+  expect(await kv.get(scope,id)).toBeTruthy();
+  if (later) {
+    await kv.set(KV.sessions,"s",{...await kv.get<object>(KV.sessions,"s"),title:"a later prompt",observationCount:2});
+    await kv.set(scope,"unrelated",{id:"unrelated",sessionId:"s",title:"unrelated"});
+  }
+  sdk.fns.set("mem::forget", forget);
+  expect(await remove()).toMatchObject({success:true,observationsDeleted:1});
+  if (later) expect(await kv.get(scope,"unrelated")).toBeTruthy();
 });
 
 it("R3 reports successful and failed legacy forget IDs separately in governance", async () => {

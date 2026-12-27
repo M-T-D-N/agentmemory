@@ -84,6 +84,9 @@ describe("vision-search", () => {
     expect(res.dimensions).toBe(3);
     const stored = await kv.list(KV.imageEmbeddings);
     expect(stored.length).toBe(1);
+    expect(await visionSearch({ queryText: "login" })).toMatchObject({ results: [{ imageRef: LOGIN_REF }] });
+    expect(await visionSearch({ queryText: "login", sessionId: "other" })).toMatchObject({ results: [] });
+    await kv.set(KV.imageEmbeddings, LOGIN_REF, {imageRef: LOGIN_REF, vector:[1,0,0], owners:[]});
     expect(await visionSearch({ queryText: "login" })).toMatchObject({ results: [] });
   });
 

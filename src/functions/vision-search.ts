@@ -5,7 +5,7 @@ import { StateKV } from "../state/kv.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { isManagedImagePath } from "../utils/image-store.js";
 import { recordAudit } from "./audit.js";
-import { getImageRefCount, hasImageHolds, imageOwners, imageRefsOf, imageRemovalReporter, withImageOwner, type ImageOwner, type StoredEmbedding } from "./image-refs.js";
+import { getImageRefCount, hasImageHolds, imageOwners, imageRefsOf, imageRemovalReporter, visibleEmbedding, withImageOwner, type ImageOwner, type StoredEmbedding } from "./image-refs.js";
 import { logger } from "../logger.js";
 
 // A capture can be forgotten while the model runs, and must not come back into the search.
@@ -54,12 +54,14 @@ export function registerVisionSearchFunctions(
           if (await getImageRefCount(kv, data.imageRef, imageRemovalReporter(sdk)) < 1) return null;
           const previous = await kv.get<StoredEmbedding>(KV.imageEmbeddings, data.imageRef);
           const captures = await storedCaptures(kv, data.imageRef, data);
+          const standalone = previous?.standalone || (!data.sessionId && !data.observationId && captures.length > 0);
           return kv.set<StoredEmbedding>(KV.imageEmbeddings, data.imageRef, {
             imageRef: data.imageRef,
             vector: Array.from(vec),
             modelName: imageProvider.name,
             dimensions: imageProvider.dimensions,
             updatedAt: new Date().toISOString(),
+            ...(standalone && { standalone: true }),
             owners: captures.reduce(withImageOwner, previous ? imageOwners(previous) : []),
           });
         });
@@ -128,17 +130,19 @@ export function registerVisionSearchFunctions(
       if (!queryVec) return { success: false, error: "failed to build query vector" };
 
       const stored = await kv.list<StoredEmbedding>(KV.imageEmbeddings);
-      const scored = stored.flatMap((s) => {
+      const scored = [];
+      for (const row of stored) {
+        const s = await visibleEmbedding(kv, row.imageRef, row);
         const owner = imageOwners(s).filter(({ sessionId }) => !data?.sessionId || sessionId === data.sessionId).at(-1);
-        if (!owner) return [];
-        return [{
+        if (!owner && (!s.standalone || data?.sessionId)) continue;
+        scored.push({
           imageRef: s.imageRef,
           score: cosine(queryVec!, s.vector),
           sessionId: owner?.sessionId,
           observationId: owner?.observationId,
           updatedAt: s.updatedAt,
-        }];
-      });
+        });
+      }
       scored.sort((a, b) => b.score - a.score);
       return { success: true, results: scored.slice(0, topK), total: scored.length };
     },

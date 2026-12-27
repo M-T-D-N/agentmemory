@@ -149,6 +149,28 @@ describe("import-jsonl re-key on parsed.sessionId", () => {
     expect((sessionWrites.at(-1)!.value as any).id).toBe("sess-no-id");
   });
 
+  it("audits earlier committed transcripts on a later lifecycle refusal", async () => {
+    const { address } = await import("../src/functions/lifecycle.js");
+    writeFixture("a-live");
+    const kv = mockKV();
+    const sdk = mockSdk(kv);
+    registerReplayFunctions(sdk, kv as never);
+    const invoke = () => sdk.trigger("mem::replay::import-jsonl",{path:tmpRoot});
+    await invoke();
+    const owner = await kv.get<{project:string}>(KV.sessions,"a-live");
+    await kv.set(KV.lifecycle,"active",true);
+    await kv.set(KV.lifecycle,address(owner!.project,"session","z-held"),{phase:"hidden"});
+    const {readFileSync}=await import("node:fs");
+    const data=readFileSync(join(tmpRoot,"proj","a-live.jsonl"),"utf8");
+    writeFileSync(join(tmpRoot,"proj","z-held.jsonl"),data.replaceAll("a-live","z-held"));
+    const before = kv.getSetCalls().length;
+    expect(await invoke()).toMatchObject({success:false,error:"replay_blocked",sessionIds:["a-live"]});
+    expect(await kv.get(KV.sessions,"z-held")).toBeNull();
+    const audits=kv.getSetCalls().slice(before).map(c=>c.value as {functionId?:string;targetIds:string[]})
+      .filter(row=>row?.functionId==="mem::replay::import-jsonl");
+    expect(audits.map(row=>row.targetIds)).toEqual([["a-live"]]);
+  });
+
   it.each(["hidden","deleted"])("refuses transcript replay before writing a %s observation or its session", async reason => {
     const { address } = await import("../src/functions/lifecycle.js");
     writeFixture("sess-held", undefined, "Private prompt");

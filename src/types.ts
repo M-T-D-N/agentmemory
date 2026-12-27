@@ -1237,5 +1237,7 @@ export interface ArchiveManifest {
     parallelEdges?: string[];
     /** Later members of the same directed key, including its canonical owner. */
     edgeFollowers?: string[];
+    parallelNodes?: string[];
+    nodeFollowers?: string[];
   }>;
 }

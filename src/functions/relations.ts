@@ -12,7 +12,7 @@ import { KV, generateId } from "../state/schema.js";
 import { StateKV, collectAll } from "../state/kv.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { safeAudit } from "./audit.js";
-import { recordAccessBatch } from "./access-tracker.js";
+import { memoryHeld, recordAccessBatch } from "./access-tracker.js";
 import { logger } from "../logger.js";
 
 const MEMORY_TYPES = new Set([
@@ -66,7 +66,7 @@ export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
       return withKeyedLock("mem:remember", async () => {
         const source = await kv.get<Memory>(KV.memories, data.sourceId);
         const target = await kv.get<Memory>(KV.memories, data.targetId);
-        if (!source || !target) {
+        if (!source || !target || await memoryHeld(kv, data.sourceId) || await memoryHeld(kv, data.targetId)) {
           return {
             success: false,
             error: "source or target memory not found",
@@ -160,7 +160,7 @@ export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
       }
       return withKeyedLock("mem:remember", async () => {
         const existing = await kv.get<Memory>(KV.memories, data.memoryId);
-        if (!existing) {
+        if (!existing || await memoryHeld(kv, data.memoryId)) {
           return { success: false, error: "memory not found", code: "not_found" };
         }
         if (existing.isLatest === false) {
@@ -299,7 +299,7 @@ export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
         visited.add(current.id);
 
         const memory = await kv.get<Memory>(KV.memories, current.id);
-        if (!memory) continue;
+        if (!memory || await memoryHeld(kv, current.id)) continue;
 
         if (current.hop > 0) {
           const matchingRelations = allRelations.filter(

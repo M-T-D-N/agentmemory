@@ -29,7 +29,7 @@ import { recordAudit, safeAudit } from "./audit.js";
 import { conflictsWithRetained, readTurnText, restoreObservation, RETAINED_CONFLICT, validateTurnTextData, validTurnText, TURN_TEXT_LIMIT, type TurnTextLoader } from "./observation-source.js";
 import { createImporter, EXPORT_COLLECTIONS } from "./export-import.js";
 import { persistGraphRecords, validateGraphRecords } from "../state/graph-ingestion.js";
-import { getImageRefCount, imageRefsOf, imageRemovalReporter, restoreImageRef } from "./image-refs.js";
+import { getImageRefCount, imageRefsOf, imageRemovalReporter, restoreImageRef, visibleEmbedding, type StoredEmbedding } from "./image-refs.js";
 import { flushIndexSave, getSearchIndex, indexRecords, vectorIndexRemove } from "./search.js";
 import { nameSession } from "./session-title.js";
 import { stableStringify } from "../capture/event-id.js";
@@ -161,7 +161,7 @@ async function replaceKeyedScopes(
     }
     for (const key of new Set([...await kv.listKeys(scope), ...archivedKeys])) {
       // Slots are edited under this lock. For the other scopes it changes nothing.
-      await withKeyedLock(`slot:${key}`, async () => {
+      await withKeyedLock(scope === KV.imageEmbeddings ? `imgRef:${key}` : `slot:${key}`, async () => {
         if (tracked?.changed.has(key)) return;
         const archived = Object.hasOwn(rows, key);
         if (archived) tracked?.expected.add(key);
@@ -176,7 +176,8 @@ async function replaceKeyedScopes(
             return;
           }
         }
-        if (archived) await kv.set(scope, key, rows[key]);
+        if (archived) await kv.set(scope, key, scope === KV.imageEmbeddings
+          ? await visibleEmbedding(kv, key, rows[key] as StoredEmbedding, true) : rows[key]);
         else if (Object.hasOwn(before, key)) {
           await kv.delete(scope, key);
           tracked?.expected.delete(key);

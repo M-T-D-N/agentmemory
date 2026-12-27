@@ -613,6 +613,80 @@ it("rejects an existing foreign identity in global scope",async()=>{
   expect(writes()).toEqual([]);
 });
 
+it.each([null, "5bf13992-e958-47d3-8a4f-71998cb42035"])("fences readers that cannot honor a project epoch under %s", async root => {
+  const { getGraphGeneration, setGraphGenerationListener } = await import("../src/state/graph-generation.js");
+  const { kv, apply, read, store } = await fixture();
+  if (root) await kv.set(KV.graphControl, "generation", root);
+  await apply(put(), "seed");
+  await apply(put("B"), "sibling");
+  const visible: string[] = [];
+  setGraphGenerationListener(async kind => { if (kind === "reset") visible.push((await read()).node?.id ?? "empty"); });
+  try {
+    await apply(purge, "purge");
+    const restarted = createGraphIndexState(store).kv;
+    const pointer = await restarted.get<string>(KV.graphControl, "generation");
+    // The merge-base daemon accepts only a missing root or a bare UUID.
+    expect.soft(pointer != null && !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(pointer)).toBe(true);
+    expect.soft(visible).toEqual(["empty"]);
+    expect(await getGraphGeneration(restarted)).toBe(root);
+    expect(await (await projectGraph(restarted,"A")).get(KV.graphNodes,"n")).toBeNull();
+    expect(await (await projectGraph(restarted,"B")).get(KV.graphNodes,"n")).toMatchObject({project:"B"});
+    await apply(put(), "next");
+    expect((await read()).node?.id).toBe("n");
+  } finally { setGraphGenerationListener(null); }
+});
+
+it("notifies after a committed epoch write loses its acknowledgement and never on replay", async () => {
+  const { setGraphGenerationListener } = await import("../src/state/graph-generation.js");
+  const { apply, edit, prepare, read, intercept, store } = await fixture();
+  await apply(put(),"seed");
+  const req = await prepare(purge,"drop");
+  const changes: string[] = [];
+  setGraphGenerationListener(async kind => { changes.push(kind); });
+  try {
+    intercept(async(id,p) => {
+      if(id==="state::set" && p.key.startsWith("epoch:")) {
+        store.get(p.scope)!.set(p.key,p.value);
+        throw Error("lost epoch acknowledgement");
+      }
+    });
+    await expect(edit(req)).rejects.toThrow("lost epoch acknowledgement");
+    intercept();
+    expect((await read()).node).toBeNull();
+    expect(changes).toEqual(["reset"]);
+    expect(await edit(req)).toMatchObject({success:true});
+    expect(changes).toEqual(["reset"]);
+  } finally { setGraphGenerationListener(null); }
+});
+
+it("refuses stale replacement publication after any project epoch rotates", async () => {
+  const { prepareGraphGeneration } = await import("../src/state/graph-generation.js");
+  const { kv, apply, read } = await fixture();
+  for (const round of [1,2]) {
+    await apply(put(),"seed-"+round);
+    const staged = await prepareGraphGeneration(kv, () => Promise.resolve());
+    try {
+      await apply(purge,"purge-"+round);
+      expect.soft(await staged.current()).toBe(false);
+      expect(await staged.publish()).toBe(false);
+      expect((await read()).node).toBeNull();
+    } finally { await staged.discard(); }
+  }
+});
+
+it("keeps the project reachable when the compatibility marker cannot be written", async () => {
+  const { apply, edit, prepare, read, intercept } = await fixture();
+  await apply(put(),"seed");
+  const req = await prepare(purge,"purge");
+  intercept(async (id,p) => {
+    if (id==="state::set" && p.scope===KV.graphControl && p.key==="generation") throw Error("guard unavailable");
+  });
+  await expect(edit(req)).rejects.toThrow("guard unavailable");
+  intercept();
+  expect((await read()).node?.id).toBe("n");
+  expect(await edit(req)).toMatchObject({success:true});
+});
+
 it("keeps the live project on interrupted purge and invalidates earlier previews",async()=>{
   const {apply,edit,prepare,intercept,read}=await fixture();
   await apply(put(),"seed");
@@ -704,6 +778,40 @@ it("audits each committed change once and skips previews, conflicts and replies"
   }
 });
 
+
+it.each([false,true])("recovers the original edit and audit after two project purges (interrupted %s)", async interrupted => {
+  const { apply, edit, prepare, read, store, calls, writes, intercept } = await fixture();
+  const req = await prepare(put(),"original");
+  vi.useFakeTimers({toFake:["Date"]});
+  try {
+    vi.setSystemTime(new Date("2026-01-31T23:59:50Z"));
+    if (interrupted) {
+      intercept(async (id,p) => {
+        if (id==="state::set" && p.value?.functionId==="mem::graph-edit") throw Error("audit unavailable");
+      });
+      await expect(edit(req)).rejects.toThrow("audit unavailable");
+      intercept();
+    } else expect(await edit(req)).toMatchObject({success:true});
+    vi.setSystemTime(new Date("2026-02-01T00:00:01Z"));
+    const first = await apply(purge,"first");
+    await apply(put(),"new");
+    await apply(purge,"second");
+    calls.length=0;
+    expect(await edit({...req,fingerprint:"wrong"})).toMatchObject({success:false});
+    expect(await edit(req)).toMatchObject({success:true});
+    expect(writes().every(w=>w.scope.startsWith("mem:audit:"))).toBe(true);
+    const audit = [...store].filter(([s])=>s.startsWith("mem:audit:"))
+      .flatMap(([,m])=>[...m.values()] as {functionId:string;details?:{requestId?:string};timestamp:string}[])
+      .filter(a=>a.functionId==="mem::graph-edit" && a.details?.requestId==="original");
+    expect(audit).toHaveLength(1);
+    expect(audit[0].timestamp).toMatch(/^2026-01-/);
+    calls.length=0;
+    expect(await edit(req)).toMatchObject({success:true});
+    expect(await edit(first)).toMatchObject({success:true});
+    expect((await read()).node).toBeNull();
+    expect(writes()).toEqual([]);
+  } finally { vi.useRealTimers(); }
+});
 
 it("repairs an interrupted audit without committing the graph twice", async()=>{
   const {prepare,edit,intercept,calls,writes}=await fixture();

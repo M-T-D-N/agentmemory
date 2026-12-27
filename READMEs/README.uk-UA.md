@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/tags/light/stat-tools.svg"><img src="../assets/tags/stat-tools.svg" alt="55 інструменти MCP" height="38" /></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/tags/light/stat-tools.svg"><img src="../assets/tags/stat-tools.svg" alt="55 інструментів MCP" height="38" /></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/tags/light/stat-hooks.svg"><img src="../assets/tags/stat-hooks.svg" alt="12 автоматичних хуків" height="38" /></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/tags/light/stat-deps.svg"><img src="../assets/tags/stat-deps.svg" alt="0 зовнішніх БД" height="38" /></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/tags/light/stat-tests.svg"><img src="../assets/tags/stat-tests.svg" alt="8,100+ тестів" height="38" /></picture>
@@ -840,11 +840,11 @@ EMBEDDING_PROVIDER=local
 
 <h2 id="mcp-server"><picture><source media="(prefers-color-scheme: dark)" srcset="../assets/tags/light/section-mcp.svg"><img src="../assets/tags/section-mcp.svg" alt="MCP-сервер" height="32" /></picture></h2>
 
-55 інструменти, 6 ресурсів, 3 промпти та 18 скілів.
+55 інструментів, 6 ресурсів, 3 промпти та 18 скілів.
 
 > [`@agentmemory/mcp`](../plugin/skills/agentmemory-mcp-tools/SKILL.md#transports) → `AGENTMEMORY_URL` → `tools/list` · [`AGENTMEMORY_FORCE_PROXY=1`](../plugin/skills/agentmemory-mcp-tools/TROUBLESHOOTING.md)
 
-### 55 інструменти
+### 55 інструментів
 
 <!-- mcp-visibility -->
 | [MCP](../plugin/skills/agentmemory-mcp-tools/REFERENCE.md) | `tools/list` |

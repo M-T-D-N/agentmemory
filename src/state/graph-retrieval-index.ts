@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { GraphEdge, GraphNode, GraphSnapshot, GraphRetrievalIndexControl, GraphRetrievalIndexRecord } from "../types.js";
 import type { StateKV } from "./kv.js";
-import { generationMatches, getGraphGeneration, pinGraphState, pinGraphStateGeneration } from "./graph-generation.js";
+import { decodeGraphRoot, generationMatches, getGraphGeneration, pinGraphState, pinGraphStateGeneration } from "./graph-generation.js";
 import { ensureGraphConsistency, noteGraphSnapshotWrite, withoutGraphRecovery } from "./graph-consistency.js";
 import { isKeyedLockHeld, withKeyedLock } from "./keyed-mutex.js";
 import { earlierEnd, expandSources, journalLimit } from "./graph-provenance.js";
@@ -659,7 +659,8 @@ export class GraphIndexReader {
     if (this.options.signal?.aborted || this.reads + 2 > this.maxReads) return false;
     this.reads += 2;
     const current = await getGraphIndexStatus(this.state);
-    const generation = await this.state.get<string>(KV.graphControl, "generation");
+    const pointer = await this.state.get<unknown>(KV.graphControl, "generation");
+    const generation = decodeGraphRoot(pointer);
     if (this.generation?.startsWith("project-")) {
       const base = this.generation.split(".")[0];
       if (!generationMatches(base, generation ?? null) || ++this.reads > this.maxReads) return false;
@@ -667,7 +668,7 @@ export class GraphIndexReader {
       this.readBytes += bytes(epoch);
       if (this.generation !== (epoch == null ? base : base + "." + epoch)) return false;
     } else if ((generation ?? null) !== this.generation) return false;
-    this.readBytes += bytes(generation) + bytes(current);
+    this.readBytes += bytes(pointer) + bytes(current);
     if (this.readBytes > this.maxBytes) {
       this.exhausted = true;
       if (!options.allowPartial) return false;

@@ -250,8 +250,16 @@ function validate(toolName: string, args: Record<string, unknown>): Validated {
   }
 }
 
-function needsSourceVerification(v: Validated) {
+type VerificationFields = Pick<Validated, "verifySources" | "observationRefs">;
+function needsSourceVerification(v: VerificationFields) {
   return (v.verifySources !== undefined && v.verifySources !== false) || v.observationRefs !== undefined;
+}
+
+async function checkSourceSupport(handle: ProxyHandle, fields: VerificationFields) {
+  if (!needsSourceVerification(fields)) return;
+  // Older daemons can accept either save while dropping verification fields.
+  const capabilities = await handle.call("/agentmemory/livez") as { verifySources?: boolean } | null;
+  if (capabilities?.verifySources !== true) throw new Error("Upgrade the daemon to verify observation sources");
 }
 
 async function handleProxy(
@@ -261,11 +269,7 @@ async function handleProxy(
   switch (v.tool) {
     case "memory_save": {
       const bridgeAgentId = getAgentId();
-      if (needsSourceVerification(v)) {
-        // Reachable older daemons silently ignore verification fields.
-        const capabilities = await handle.call("/agentmemory/livez") as { verifySources?: boolean } | null;
-        if (capabilities?.verifySources !== true) throw new Error("Upgrade the daemon to verify observation sources");
-      }
+      await checkSourceSupport(handle, v);
       const result = await handle.call("/agentmemory/remember", {
         method: "POST",
         body: JSON.stringify({
@@ -608,6 +612,7 @@ export async function handleToolCall(
   if (!IMPLEMENTED_TOOLS.has(toolName)) {
     if (handle.mode === "proxy") {
       try {
+        if (toolName === "memory_lesson_save") await checkSourceSupport(handle, args);
         return await handleProxyGeneric(toolName, args, handle);
       } catch (err) {
         process.stderr.write(

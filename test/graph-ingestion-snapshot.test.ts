@@ -226,6 +226,35 @@ describe("Git snapshot ingestion", () => {
     } finally { vi.unstubAllEnvs(); }
   });
 
+  it("rechecks a purge queued while replacing a project snapshot", async () => {
+    try {
+      const r = await historyFixture();
+      await r.partition.set(KV.graphEdgeHistory, "old", r.historical);
+      const { snapshot } = await r.call("mem::snapshot-create");
+      const purge = { operation: "purge-project", project: "p" };
+      const preview = await r.call("mem::graph-edit", purge);
+      expect(preview.success).toBe(true);
+      let begin!: () => void;
+      const start = new Promise<void>(resolve => { begin = resolve; });
+      const writer = start.then(() => r.call("mem::graph-edit", {
+        ...purge, dryRun:false, requestId:"purge-during-replace", fingerprint:preview.fingerprint,
+      }));
+      let queued = false;
+      r.intercept(async (fn, p) => {
+        if (fn === "state::set" && p.scope.startsWith(KV.graphEdgeHistory) && p.key === "old") {
+          queued = true;
+          begin();
+        }
+      });
+      const restore = await r.call("mem::snapshot-restore", { mode:"replace", commitHash:snapshot.commitHash });
+      expect(queued).toBe(true);
+      expect(restore.success).toBe(true);
+      expect((await writer).success).toBe(false);
+      const live = await projectGraph(r.kv, "p");
+      expect(await live.get(KV.graphNodes, "a")).toMatchObject({project:"p"});
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("keeps live owners when a reset wins during history staging", async () => {
     try {
       const r = await historyFixture();

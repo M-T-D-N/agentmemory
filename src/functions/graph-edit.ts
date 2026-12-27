@@ -6,7 +6,7 @@ import { deletionActive } from "../state/graph-edit-barrier.js";
 import { getGraphGeneration } from "../state/graph-generation.js";
 import { recordAudit } from "./audit.js";
 import { getGraphIndexStatus } from "../state/graph-retrieval-index.js";
-import { projectGraph, projectKey, projectScoped, purgeProject } from "../state/graph-project.js";
+import { graphEditReceipt, projectGraph, projectKey, projectScoped, purgeProject } from "../state/graph-project.js";
 import { allSources, digest, expandSources, mergeAdditions, protectedSources } from "../state/graph-provenance.js";
 import { verifiedObservation, validAddress } from "./verify.js";
 import { scrubRecord } from "./privacy.js";
@@ -216,7 +216,7 @@ export async function editGraph(state: StateKV, data: GraphEdit, persist: typeof
         return done;
       };
       if (!dryRun) {
-        const prior = await kv.get<string>(KV.graphMembership,receipt.key);
+        const prior = await graphEditReceipt(kv,receipt.key);
         if (prior != null) return finish(prior);
       }
       const pending = await plan(kv, data, refs);

@@ -6266,7 +6266,29 @@
                     "type": "string"
                   },
                   "context": {},
-                  "observationRefs": {},
+                  "observationRefs": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 50,
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "sessionId",
+                        "observationId"
+                      ],
+                      "properties": {
+                        "sessionId": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "observationId": {
+                          "type": "string",
+                          "minLength": 1
+                        }
+                      }
+                    }
+                  },
                   "project": {
                     "type": "string"
                   },
@@ -6280,7 +6302,9 @@
                       "string"
                     ]
                   },
-                  "verifySources": {}
+                  "verifySources": {
+                    "type": "boolean"
+                  }
                 },
                 "required": [
                   "content",
@@ -7728,6 +7752,14 @@
           },
           {
             "name": "graphProtocol",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "graphSourceRevisions",
             "in": "query",
             "required": false,
             "schema": {
@@ -9297,7 +9329,29 @@
                       "string"
                     ]
                   },
-                  "observationRefs": {},
+                  "observationRefs": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 50,
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "sessionId",
+                        "observationId"
+                      ],
+                      "properties": {
+                        "sessionId": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "observationId": {
+                          "type": "string",
+                          "minLength": 1
+                        }
+                      }
+                    }
+                  },
                   "project": {
                     "type": "string"
                   },
@@ -9312,7 +9366,9 @@
                     ]
                   },
                   "type": {},
-                  "verifySources": {}
+                  "verifySources": {
+                    "type": "boolean"
+                  }
                 },
                 "required": [
                   "content"

@@ -275,7 +275,10 @@ export function registerTemporalGraphFunctions(
               cursor = page.cursor ?? undefined;
             } while (cursor && !reader.exhausted);
             if (cursor || reader.exhausted || !await reader.finish()) throw new Error("Temporal edge reconciliation exceeded the graph read budget or changed revision");
-            edge.sourceObservationIds = boundSources([], edge.sourceObservationIds ?? []);
+            // A fresh edge ID supersedes the relationship, not its citation
+            // decisions. Filter before applying the bounded source limit.
+            if (existingEdge?.sourceRevisions) edge.sourceRevisions = { ...existingEdge.sourceRevisions };
+            edge.sourceObservationIds = boundSources([], edge.sourceObservationIds ?? [], edge.sourceRevisions);
             if (existingEdge) {
               const now = new Date().toISOString();
               const updatedOld = {

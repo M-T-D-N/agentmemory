@@ -56,6 +56,32 @@ describe("@agentmemory/mcp standalone — server proxy", () => {
     }
   });
 
+  it.each([
+    { support:false, fields:{verifySources:true}, forward:false },
+    { support:false, fields:{observationRefs:[{sessionId:"s",observationId:"o"}]}, forward:false },
+    { support:false, fields:{verifySources:false}, forward:true },
+    { support:true, fields:{verifySources:true,observationRefs:[{sessionId:"s",observationId:"o"}]}, forward:true },
+  ])("gates lesson verification before forwarding ($support, $fields)",async ({support,fields,forward})=>{
+    const posts: unknown[]=[];
+    installFetch((url,init)=>{
+      if(url.endsWith("/agentmemory/livez")) return Response.json({status:"ok",...(support && {verifySources:true})});
+      if(url.endsWith("/agentmemory/mcp/call")){
+        posts.push(JSON.parse(String(init?.body)));
+        return Response.json({content:[{type:"text",text:"ok"}]});
+      }
+      return new Response("missing",{status:404});
+    });
+    const args={title:"verified",content:"lesson",project:"p",...fields};
+    const saving=handleToolCall("memory_lesson_save",args,new InMemoryKV());
+    if(forward){
+      await saving;
+      expect(posts).toEqual([{name:"memory_lesson_save",arguments:args}]);
+    }else{
+      await expect(saving).rejects.toThrow(/Upgrade the daemon/);
+      expect(posts).toHaveLength(0);
+    }
+  });
+
   it("proxies memory_sessions to GET /agentmemory/sessions when server is up", async () => {
     const calls: Array<{ url: string; method: string }> = [];
     installFetch((url, init) => {

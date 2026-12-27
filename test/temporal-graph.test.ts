@@ -410,6 +410,32 @@ describe("temporal predecessor reconciliation", () => {
   };
   const input = { observations: [{ id: "obs", title: "test", narrative: "test", concepts: [], files: [], type: "discovery", timestamp: date }] };
 
+  it.each(["bounded","all"])("honors citation retractions across two successors in %s mode", async mode => {
+    const { registerTemporalGraphFunctions } = await import("../src/functions/temporal-graph.js");
+    const { digest, expandSources } = await import("../src/state/graph-provenance.js");
+    vi.stubEnv("AGENTMEMORY_GRAPH_PROVENANCE",mode);
+    try {
+      const { kv } = createGraphIndexState();
+      await initializeGraphIndex(kv, {status:"ready"});
+      for(const n of [makeNode("a","Alice"),makeNode("b","Acme")]) await kv.set(KV.graphNodes,n.id,n);
+      const removed = digest("obs");
+      await kv.set(KV.graphEdges,"old",makeEdge("old",{
+        sourceObservationIds:[], sourceRevisions:{[removed]:1,[digest("allowed")]:2},
+      }));
+      const sdk=mockSdk();
+      registerTemporalGraphFunctions(sdk as never,kv,provider);
+      for (const version of [2,3,4]) {
+        const observations = [...input.observations,{...input.observations[0],id:"allowed"}];
+        expect(await sdk.trigger("mem::temporal-graph-extract",{observations})).toMatchObject({success:true});
+        const current = (await kv.list<GraphEdge>(KV.graphEdges)).find(row=>row.isLatest)!;
+        expect(current.version).toBe(version);
+        const expanded=await expandSources(kv,current);
+        expect(expanded.sourceObservationIds).toEqual(version===4?["obs","allowed"]:["allowed"]);
+        if (version===3) await kv.set(KV.graphEdges,current.id,{...current,sourceRevisions:{[removed]:2}});
+      }
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("R19 F01 closes a predecessor with only a future bound at replacement time", async () => {
     const { registerTemporalGraphFunctions } = await import("../src/functions/temporal-graph.js");
     const { kv } = createGraphIndexState();

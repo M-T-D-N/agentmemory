@@ -1129,7 +1129,7 @@ export const V010_SLOTS_TOOLS: McpToolDef[] = [
 
 export const GRAPH_EDIT_TOOLS: McpToolDef[] = [{
   name: "memory_graph_edit",
-  description: "Preview a sourced graph change. Apply only with the same change, fingerprint, requestId and dryRun=false. Purge rotates just the named project.",
+  description: "Preview a sourced graph change. Apply only with the same change, fingerprint, requestId and dryRun=false. Purge rotates just the named project. Within the same graph root, retrying an earlier request confirms its original result and repairs its audit without undoing a purge. Stop older workers before purging. To downgrade, restore a pre-purge backup.",
   inputSchema: {
     type: "object", additionalProperties: false, required: ["operation","project"],
     properties: {

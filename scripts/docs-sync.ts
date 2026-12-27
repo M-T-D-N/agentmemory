@@ -430,6 +430,10 @@ async function main(): Promise<void> {
 
   const visibility = localizedMcpTable(nextState);
   for (const [path, text] of files) {
+    if (path === "plugin/opencode/README.md") {
+      files.set(path, text.replace(/\/badge\/MCP-\d+_tools-/g, `/badge/MCP-${nextState.facts.mcpTools[0]}_tools-`));
+      continue;
+    }
     if (path.endsWith("/stat-tests.svg")) {
       files.set(path, text.replaceAll("TESTS PASSING", "TESTS"));
       continue;

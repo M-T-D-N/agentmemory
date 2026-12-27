@@ -447,6 +447,51 @@ it.each(["push", "pull"])("R26 backfills omitted graph scopes on %s without rewi
   }
 });
 
+it.each(["node","edge"])("negotiates citation revisions independently of graphSync v2 for %s corrections", async kind => {
+  const { digest } = await import("../src/state/graph-provenance.js");
+  const source = fixture("peer"), target = fixture("peer");
+  const before = { sourceObservationIds: ["removed","kept"], updatedAt:"2026-02-01" };
+  const correction = { sourceObservationIds:["kept"], sourceRevisions:{[digest("removed")]:1}, evidenceUpdatedAt:"2026-03-06" };
+  const edge = { id:"e", type:"uses" as const, sourceNodeId:"same", targetNodeId:"b", weight:1, createdAt:"2026-01-01" };
+  for (const {kv} of [source,target]) {
+    const revision = kv === source.kv ? correction : {};
+    await persistGraphRecords(kv, kind === "node" ? [{...node(),...before,...revision}] : [],
+      kind === "edge" ? [{...edge,...before,...revision}] : []);
+  }
+  const lastSyncAt = "2026-03-01T00:00:00Z";
+  const headers = { authorization:"Bearer peer" };
+  const params = { graphSync:"v2", since:lastSyncAt, collections:"graph:"+kind+"s" };
+  const exported = (query_params: object) => source.call("api::mesh-export",{headers,query_params});
+  expect.soft(await exported(params)).toMatchObject({status_code:409});
+  expect.soft(await exported({...params,limit:"1"})).toMatchObject({status_code:409});
+  expect(await exported({collections:"memories"})).toMatchObject({status_code:200});
+  const peer = {id:"peer",url:"https://8.8.8.8",sharedScopes:[params.collections],lastSyncAt};
+  await source.kv.set(KV.mesh,"peer",peer);
+  const legacy = vi.fn(async () => Response.json({ graphSync:"v2", provenance:"bounded", accepted:0 }));
+  vi.stubGlobal("fetch",legacy);
+  try {
+    const pushed = await source.call("mem::mesh-sync",{peerId:"peer",direction:"push"});
+    expect.soft(pushed).toMatchObject({results:[{errors:[expect.stringMatching(/upgrade.*revision/i)]}]});
+    expect.soft(legacy).toHaveBeenCalledTimes(1);
+    expect.soft(await source.kv.get(KV.mesh,"peer")).toMatchObject({lastSyncAt});
+    expect(await exported({capabilities:"1"})).toMatchObject({body:{graphSourceRevisions:"v1"}});
+    await target.kv.set(KV.mesh,"peer",peer);
+    for (const direction of ["pull","push"]) {
+      const [local,remote] = direction==="pull" ? [target,source] : [source,target];
+      vi.stubGlobal("fetch",async (url:string,init:RequestInit)=>{
+        if (init.method==="POST") return Response.json(await remote.call("mem::mesh-receive", JSON.parse(String(init.body))));
+        const query_params = Object.fromEntries(new URL(url).searchParams);
+        const r = await remote.call("api::mesh-export",{headers,query_params}) as {body:object;status_code:number};
+        return Response.json(r.body,{status:r.status_code});
+      });
+      expect(await local.call("mem::mesh-sync",{peerId:"peer",direction})).toMatchObject({results:[{errors:[]}]});
+      const row = kind==="node" ? await target.kv.get(KV.graphNodes,"same") : await target.kv.get(KV.graphEdges,"e");
+      expect(row).toMatchObject({sourceObservationIds:["kept"],sourceRevisions:correction.sourceRevisions});
+      expect(await local.kv.get(KV.mesh,"peer")).not.toMatchObject({lastSyncAt});
+    }
+  } finally { vi.unstubAllGlobals(); }
+});
+
 it.each(["push", "pull"])("R15-F03 negotiates v2 global bounded %s between current peers", async direction => {
   const local = fixture("peer"), remote = fixture("peer");
   const [source, target] = direction === "push" ? [local, remote] : [remote, local];

@@ -3,7 +3,7 @@ import { collectAll } from "./kv.js";
 import type { StateKV } from "./kv.js";
 import { getGraphScope } from "../config.js";
 import { KV } from "./schema.js";
-import { getGraphGeneration, pinGraphState, pinGraphStateGeneration } from "./graph-generation.js";
+import { fenceProjectEpoch, getGraphGeneration, notifyGraphGenerationChange, pinGraphState, pinGraphStateGeneration } from "./graph-generation.js";
 import { getGraphIndexStatus, initializeGraphIndex, recoverGraphIndex } from "./graph-retrieval-index.js";
 import { digest, expandCollectedSources, exportGraphSources, protectedSources } from "./graph-provenance.js";
 
@@ -49,17 +49,48 @@ export async function pinProjectGraph(state: StateKV, project?: string): Promise
   return pinGraphStateGeneration(state, epoch ? base + "." + epoch : base);
 }
 
+const PREVIOUS_EPOCH = "edit-previous-epoch";
+
+// Follow only published predecessors of this project in this root. A retry
+// can repair a lost audit acknowledgement, never restore a purged record.
+export async function graphEditReceipt(partition: StateKV, key: string) {
+  const generation = await getGraphGeneration(partition);
+  const base = generation?.split(".")[0];
+  const seen = new Set<string>();
+  let view = partition;
+  while (true) {
+    const receipt = await view.get<string>(KV.graphMembership, key);
+    if (receipt != null || !base?.startsWith("project-")) return receipt;
+    const prior = await view.get<string>(KV.graphMembership, PREVIOUS_EPOCH);
+    if (prior == null) return null;
+    if (typeof prior !== "string" || (prior !== base && !(prior.startsWith(base+".") &&
+        /^[a-f0-9]{64}$/.test(prior.slice(base.length+1)))) || seen.has(prior)) throw Error("Invalid project receipt history");
+    seen.add(prior);
+    view = pinGraphStateGeneration(partition, prior);
+  }
+}
+
 // Publish a fresh, empty partition and its completion receipt in one pointer switch.
 // An interrupted initialization leaves the old project and every sibling reachable.
 export async function purgeProject(state: StateKV, project: string, receipt: {key: string; input: string}) {
   if (!projectScoped()) throw Error("Project scope required");
   const current = await projectGraph(state, project);
-  const base = (await getGraphGeneration(current))!.split(".")[0];
+  const previous = (await getGraphGeneration(current))!;
+  const base = previous.split(".")[0];
   const epoch = digest(receipt);
   const fresh = pinGraphStateGeneration(state, base + "." + epoch);
   await initializeGraphIndex(fresh, { status: "ready" });
+  await fresh.set(KV.graphMembership, PREVIOUS_EPOCH, previous);
   await fresh.set(KV.graphMembership, receipt.key, receipt.input);
-  await state.set(KV.graphControl, "epoch:" + base, epoch);
+  await fenceProjectEpoch(state, base.slice(partitionPrefix(project).length), epoch);
+  const key = "epoch:" + base;
+  try {
+    await state.set(KV.graphControl, key, epoch);
+  } catch (error) {
+    // A lost acknowledgement bypasses StateKV's post-write notification.
+    if (await state.get(KV.graphControl, key) === epoch) await notifyGraphGenerationChange(state, KV.graphControl, key);
+    throw error;
+  }
 }
 
 export async function recoverProjectGraph(partition: StateKV): Promise<void> {
@@ -168,6 +199,14 @@ export async function collectGraphRows<T>(
     selected[i] = await expandCollectedSources(source, row, scope) as T;
   }
   return selected;
+}
+
+// A graphSync v2 peer understands evidence timestamps but may still union
+// sources that were explicitly removed, then acknowledge the checkpoint.
+export function requiresSourceRevisions(nodes: GraphNode[] = [], edges: GraphEdge[] = []): boolean {
+  const edited = (row: GraphNode | GraphEdge) => row.sourceRevisions !== undefined ||
+    row.sourceAdditions !== undefined || row.retiredSourceAdditions !== undefined;
+  return nodes.some(edited) || edges.some(edited);
 }
 
 // Legacy receivers can acknowledge these rows without applying their independent revisions.

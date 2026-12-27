@@ -56,7 +56,7 @@ import { renderViewerDocument } from "../viewer/document.js";
 import { getBoundViewerPort, getViewerSkipped } from "../viewer/server.js";
 import { MAX_FILES_UPPER_BOUND } from "../functions/replay.js";
 import { allSources, graphInputError } from "../state/graph-provenance.js";
-import { archiveGraphKey, meshGraphDelta, projectScoped, requiresGraphSyncV2 } from "../state/graph-project.js";
+import { archiveGraphKey, meshGraphDelta, projectScoped, requiresGraphSyncV2, requiresSourceRevisions } from "../state/graph-project.js";
 import { cascadeRevision } from "../state/memory-utils.js";
 import { describeGraphNode } from "../functions/graph-node.js";
 import type { IndexedGraphQuery } from "../functions/graph-index-query.js";
@@ -3969,11 +3969,13 @@ export function registerApiTriggers(
       const selected = requested?.split(",");
       const include = (name: string) => !selected || selected.includes(name);
       if (req.query_params?.["capabilities"] === "1") {
-        return { status_code: 200, body: { graphSync: "v2", graphProtocol: projectScoped() ? "project-v1" : "global", provenance: allSources() ? "all" : "bounded" } };
+        return { status_code: 200, body: { graphSync: "v2", graphSourceRevisions: "v1",
+          graphProtocol: projectScoped() ? "project-v1" : "global", provenance: allSources() ? "all" : "bounded" } };
       }
       let scopedGraph = false;
       let needsFull = false;
       let needsV2 = false;
+      let needsSourceRevisions = false;
       const sinceTime = since ? new Date(since).getTime() : 0;
       const df = <T>(items: T[], field: "updatedAt" | "createdAt") =>
         items.filter((i) => new Date((i as Record<string, unknown>)[field] as string).getTime() > sinceTime);
@@ -3994,6 +3996,7 @@ export function registerApiTriggers(
         const relations = await collectAll<import("../types.js").MemoryRelation>(kv, KV.relations);
         const { graphNodes, graphEdges } = await meshGraphDelta(graphState, sinceTime, include("graph:nodes"), include("graph:edges"));
         needsV2 = requiresGraphSyncV2(graphNodes, graphEdges, sinceTime);
+        needsSourceRevisions = requiresSourceRevisions(graphNodes, graphEdges);
         scopedGraph = projectScoped() && graphNodes.length + graphEdges.length > 0;
         needsFull = [...graphNodes, ...graphEdges].some(row => row.sourceObservationIds?.length > 32);
         collections.push(
@@ -4003,6 +4006,9 @@ export function registerApiTriggers(
           ["graphNodes", graphNodes],
           ["graphEdges", graphEdges],
         );
+      }
+      if (needsSourceRevisions && req.query_params?.["graphSourceRevisions"] !== "v1") {
+        return { status_code: 409, body: { error: "Upgrade the receiver to support graph source revisions." } };
       }
       if (needsV2 && req.query_params?.["graphSync"] !== "v2") {
         return { status_code: 409, body: { error: "Upgrade the receiver to graphSync v2 before syncing graph revisions." } };

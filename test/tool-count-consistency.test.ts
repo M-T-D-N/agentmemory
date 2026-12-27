@@ -52,6 +52,10 @@ describe("Tool count consistency", () => {
     expect(readText("plugin/plugin.json")).toContain(`${skillCount} skills`);
   });
 
+  it("publishes the current tool count in the OpenCode shield URL", () => {
+    expect(readText("plugin/opencode/README.md")).toContain(`/badge/MCP-${EXPECTED_TOOL_COUNT}_tools-`);
+  });
+
   it("INSTALL_FOR_AGENTS.md names the real core tool set", () => {
     const names = [...ESSENTIAL_TOOLS].map((t) =>
       t.replace(/^memory_/, "").replace(/_/g, " "),

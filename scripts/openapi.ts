@@ -622,6 +622,19 @@ function fieldTypes(field: Field): Set<JsonType> {
 }
 
 function fieldSchema(field: Field, path: string, name: string): Record<string, unknown> {
+  if (path === "/agentmemory/remember" || path === "/agentmemory/lessons") {
+    if (name === "verifySources") return { type: "boolean" };
+    if (name === "observationRefs") return {
+      type: "array", minItems: 1, maxItems: 50,
+      items: {
+        type: "object", additionalProperties: false, required: ["sessionId", "observationId"],
+        properties: {
+          sessionId: { type: "string", minLength: 1 },
+          observationId: { type: "string", minLength: 1 },
+        },
+      },
+    };
+  }
   if (path === "/agentmemory/cascade-update" && name === "expectedRevision") {
     return {
       type: "string", pattern: "^[0-9a-f]{64}$",

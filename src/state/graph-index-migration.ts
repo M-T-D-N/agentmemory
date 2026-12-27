@@ -8,7 +8,7 @@ import { safeAudit, stateScopeFilePath } from "../functions/audit.js";
 import { replayDeferredCascades } from "../functions/cascade.js";
 import type { StateKV } from "./kv.js";
 import { KV } from "./schema.js";
-import { publishedGeneration, getGraphGeneration, pinGraphState } from "./graph-generation.js";
+import { generation as publishedRoot, publishedGeneration, getGraphGeneration, pinGraphState } from "./graph-generation.js";
 import { withKeyedLock } from "./keyed-mutex.js";
 import { withoutGraphRecovery } from "./graph-consistency.js";
 import {
@@ -196,7 +196,7 @@ export async function getGraphIndexMigrationStatus(kv: StateKV): Promise<GraphIn
       getGraphIndexStatus(state), state.get<unknown>(KV.graphIndexMigration, GRAPH_INDEX_MIGRATION_KEY),
     ]);
     const job = readJob(stored);
-    if (!await publishedGeneration(kv, generation, await kv.get<string>(KV.graphControl, "generation") ?? null)) {
+    if (!await publishedGeneration(kv, generation, await publishedRoot(kv))) {
       return { state: "unavailable", ready: false, coverage: "unknown", action: "Graph generation changed. Read status again." };
     }
     const matching = job?.generation === generation && job?.buildId === control?.buildId ? job : null;
@@ -258,7 +258,7 @@ export class GraphIndexMigrationController {
     const generation = await getGraphGeneration(state);
     let accepted: GraphIndexMigration | null = null;
     await withKeyedLock("graph:persist", async () => {
-      if ((await this.kv.get(KV.graphControl, "generation") ?? null) !== generation) {
+      if (await publishedRoot(this.kv) !== generation) {
         throw new GraphIndexMigrationError("invalid-state", "Graph generation changed. Retry the command.");
       }
       if (this.running?.generation === generation) return;
@@ -340,7 +340,7 @@ export class GraphIndexMigrationController {
 
   private async assertActive(state: StateKV, job: GraphIndexMigration): Promise<void> {
     if (this.stopped) throw new GraphIndexMigrationError("invalid-state", "Migration paused during shutdown; resume continues from its saved cursor.");
-    if ((await this.kv.get(KV.graphControl, "generation") ?? null) !== job.generation) {
+    if (await publishedRoot(this.kv) !== job.generation) {
       job.state = "superseded";
       throw new GraphIndexMigrationError("invalid-state", "Migration superseded by a graph reset or replacement.");
     }

@@ -372,7 +372,10 @@ export interface SourceQuery {
 }
 
 export async function querySourcePage(
-  kv: SourceReader & { onVerifiedNode?: () => void }, data: SourceQuery, build: string,
+  kv: SourceReader & {
+    onVerifiedNode?: () => void;
+    reserveInline?: (likelyPaged: (id: string) => Promise<boolean>) => Promise<number>;
+  }, data: SourceQuery, build: string,
   nodeLimit = Infinity, ownerLimit = Infinity,
 ): Promise<GraphQueryResult> {
   const { sourceId: id, sourceKind: type, sourceCursor: cursor } = data;
@@ -413,6 +416,29 @@ export async function querySourcePage(
       if (!page) return retry;
       if (!Array.isArray(page) || page.length < expected || page.length > 128) {
         throw new InvalidSource("Invalid graph source posting");
+      }
+      if (!cursor && kv.reserveInline) {
+        const candidates = new Set(page.slice(0, expected).filter(owner => owner?.kind === "node").map(owner => owner.id));
+        // The retrieval index lists new arrivals first. A later owner has a
+        // direct slot, so a single lookup can cover its neighbors without
+        // walking intervening edge-only pages. Hints never prove membership.
+        const loaded = new Set<number>();
+        nodeLimit -= await kv.reserveInline(async id => {
+          if (candidates.has(id)) return true;
+          if (count <= 128) return false;
+          const slot = await kv.get<number>(KV.graphSources, root + ":" + digest({ kind: "node", id }));
+          if (slot == null || !Number.isSafeInteger(slot) || slot < 128 || slot >= count) return false;
+          const pageIndex = Math.floor(slot / 128);
+          if (!loaded.has(pageIndex)) {
+            const entries = await kv.get<Owner[]>(KV.graphSources, root + ":" + pageIndex);
+            loaded.add(pageIndex);
+            if (!Array.isArray(entries)) return false;
+            for (const owner of entries.slice(0, Math.min(128, count - pageIndex * 128))) {
+              if (owner?.kind === "node") candidates.add(owner.id);
+            }
+          }
+          return candidates.has(id);
+        });
       }
       const sourceOwners: Owner[] = [];
       let nodes = 0;

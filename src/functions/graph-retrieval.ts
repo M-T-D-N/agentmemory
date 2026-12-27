@@ -271,17 +271,62 @@ export class GraphQuery {
     });
   }
 
-  async expandFromChunks(obsIds: string[], maxDepth = 1, maxResults = 10, targetLayer: SearchLayer = "all", sourceCursor?: string): Promise<GraphRetrievalResult[]> {
+  // Paged and pre-cutover owners share the retrieval posting. Once the
+  // provenance pages end, resume the posting independently, skipping paged
+  // nodes so they cannot displace the older inline evidence on every retry.
+  private async inlineOwners(
+    reader: GraphIndexReader, id: string, start: string, skip: (id: string) => boolean | Promise<boolean>, capacity: number,
+    scanLimit = MAX_CANDIDATES, rowLimit = scanLimit,
+  ) {
+    const ids: string[] = [];
+    let cursor = start;
+    const resume = (partial: boolean) => ({ ids, cursor: "~" + encodeURIComponent(cursor), partial });
+    for (let seen = 0; seen < scanLimit && ids.length < capacity;) {
+      // Reserve projections only for the owners already selected. Each
+      // additional match can cost a posting entry, a raw row and a projection.
+      const room = capacity - ids.length;
+      const reserve = CHUNK_TRAVERSAL_RESERVE - room;
+      const available = Math.floor((reader.remainingReads - reserve - 1) / 3);
+      const limit = Math.min(room, scanLimit - seen, rowLimit, available);
+      if (limit <= 0) break;
+      const page = await reader.posting("observation", id, { limit, cursor: cursor || null });
+      if (reader.exhausted) return resume(true);
+      const batch: string[] = [];
+      for (const candidate of page.ids) {
+        // A slot and its page may cost two extra reads before the raw row.
+        if (reader.remainingReads <= reserve + 3) return resume(false);
+        if (await skip(candidate)) continue;
+        rowLimit--;
+        const raw = await reader.read<GraphNode>(KV.graphNodes, candidate).catch(() => undefined);
+        if (raw === undefined || reader.exhausted) {
+          this.controller.signal.throwIfAborted();
+          return resume(true);
+        }
+        if (raw && !raw.sourceRef && raw.sourceObservationIds.includes(id)) batch.push(candidate);
+      }
+      ids.push(...batch);
+      if (!page.cursor) return { ids, cursor: null, partial: false };
+      if (!page.ids.length) break;
+      seen += page.ids.length;
+      cursor = page.cursor;
+    }
+    return resume(false);
+  }
+
+  async expandFromChunks(
+    obsIds: string[], maxDepth = 1, maxResults = 10, targetLayer: SearchLayer = "all", sourceCursor?: string, pageBudget = 1,
+  ): Promise<GraphRetrievalResult[]> {
     if (!obsIds.length || maxResults <= 0) return [];
     const ids = [...new Set(obsIds.slice(0, MAX_START_NODES))];
-    return this.run(JSON.stringify(["chunks", ids, maxDepth, maxResults, targetLayer, sourceCursor]), async () => {
+    const pages = Math.min(pageBudget, 3);
+    return this.run(JSON.stringify(["chunks", ids, maxDepth, maxResults, targetLayer, sourceCursor, pages]), async () => {
       const reader = await this.load();
       if (!reader) return [];
       const nodes = new Map<string, GraphNode>();
       const paged = await protectedSources(this.kv);
       const build = reader.status.buildId + ":" + reader.status.revision;
       const stamp = () => digest([build, ids]);
-      // null means complete, "" starts an observation, otherwise resume its page.
+      // null means complete, "" starts an observation, "~" resumes its inline posting.
       let positions: (string | null)[] = ids.map(() => "");
       if (sourceCursor) {
         const [prefix, ...parts] = sourceCursor.split(":");
@@ -306,54 +351,61 @@ export class GraphQuery {
           continue;
         }
         positions[i] = null;
-        const page = await reader.posting("observation", id, { limit: MAX_START_NODES });
-        if (page.cursor) this.truncated();
-        let owners = page.ids;
+        const owners: string[] = [];
         const verified = new Set<string>();
-        if (paged) {
-          // Hybrid search consumes the first page only. Include legacy
-          // inline owners before edge-only postings can spend its budget.
-          const inline: string[] = [];
-          const inspected = new Map<string, GraphNode | null>();
-          if (!cursor) for (const candidate of owners) {
-            if (nodes.has(candidate)) continue;
-            if (reader.remainingReads <= reserve) { partial = true; this.truncated(); break; }
-            const raw = await reader.read<GraphNode>(KV.graphNodes, candidate);
-            inspected.set(candidate, raw);
-            if (!raw || raw.stale || raw.sourceRef || !raw.sourceObservationIds.includes(id)) continue;
-            inline.push(candidate);
-            verified.add(candidate);
-            reserve = CHUNK_TRAVERSAL_RESERVE;
-            if (inline.length + nodes.size >= MAX_START_NODES) break;
-          }
+        const inline = cursor.startsWith("~");
+        const room = MAX_START_NODES - nodes.size;
+        let previewed = false;
+        if (!paged) {
+          const page = await reader.posting("observation", id, { limit: MAX_START_NODES });
+          if (page.cursor) this.truncated();
+          owners.push(...page.ids);
+        } else if (!inline) {
           const extra = await querySourcePage({
+            // Skip likely paged rows in the hybrid preview only. An interrupted
+            // publication can leave a stale posting, so the normal scan below
+            // must still check canonical rows before advancing its cursor.
+            reserveInline: pages > 1 && room > 1 ? async likelyPaged => {
+              previewed = true;
+              // A later page can own the entire preview window. Cap raw
+              // lookups separately from the cheaper posting scan.
+              const preview = await this.inlineOwners(reader, id, "", candidate => likelyPaged(candidate).catch(() => {
+                this.controller.signal.throwIfAborted();
+                return false;
+              }), room - 1, MAX_CANDIDATES, MAX_START_NODES);
+              for (const owner of preview.ids) verified.add(owner);
+              if (verified.size) reserve = CHUNK_TRAVERSAL_RESERVE;
+              partial ||= preview.partial;
+              return verified.size;
+            } : undefined,
             // Reserve traversal reads as soon as this page verifies a start, even mid-page.
             onVerifiedNode: () => { reserve = CHUNK_TRAVERSAL_RESERVE; },
             get: async <T>(scope: string, key: string) => {
-              if (scope === KV.graphNodes && inspected.has(key)) return inspected.get(key) as T | null;
               if (reader.remainingReads <= reserve) throw Error("Source read budget reached");
               const row = await reader.read<T>(scope, key);
               if (reader.exhausted) throw Error("Source read interrupted");
               return row;
             },
-          }, { sourceKind: "observation", sourceId: id, sourceCursor: cursor }, build, MAX_START_NODES - nodes.size - inline.length);
+          }, { sourceKind: "observation", sourceId: id, sourceCursor: cursor }, build, room);
           this.controller.signal.throwIfAborted();
           positions[i] = extra.sourceCursor ?? null;
           partial ||= !!extra.partial;
           if (extra.partial || extra.sourceCursor) this.truncated();
-          const related = extra.sourceOwners?.filter(owner => owner.kind === "node").map(owner => owner.id) ?? [];
-          for (const nodeId of related) verified.add(nodeId);
-          if (!cursor) owners = [...new Set([...inline, ...related])];
-          else if (extra.sourceCursor) owners = related;
-          else {
-            // Older cursors may not have visited the inline owners yet.
-            for (const candidate of owners) {
-              if (verified.has(candidate)) continue;
-              const raw = await reader.read<GraphNode>(KV.graphNodes, candidate);
-              if (raw && !raw.sourceRef && raw.sourceObservationIds.includes(id)) inline.push(candidate);
-            }
-            owners = [...related, ...inline];
+          for (const owner of extra.sourceOwners ?? []) {
+            if (owner.kind === "node") verified.add(owner.id);
           }
+          owners.push(...verified);
+        }
+        // An unfinished page can hide an inline starting node. Probe one
+        // posting page without replacing the outstanding provenance cursor.
+        const probe = !previewed && !cursor && positions[i] !== null && owners.length < room;
+        if (paged && (positions[i] === null || probe)) {
+          const start = inline ? decodeURIComponent(cursor.slice(1)) : "";
+          const page = await this.inlineOwners(reader, id, start, candidate => verified.has(candidate), room - owners.length, probe ? MAX_START_NODES : MAX_CANDIDATES);
+          owners.push(...page.ids);
+          if (!probe) positions[i] = page.cursor;
+          partial ||= page.partial;
+          if (page.cursor) this.truncated();
         }
         for (const nodeId of owners) {
           const node = await reader.getNode(nodeId);
@@ -362,17 +414,22 @@ export class GraphQuery {
         }
         if (nodes.size >= MAX_START_NODES) break;
       }
-      if (paged || partial || sourceCursor) {
-        this.diagnostic.sourceCursor = positions.some(value => value !== null)
-          ? [stamp(), ...positions.map(value => value ?? "-")].join(":") : undefined;
-        this.diagnostic.partial = partial;
-      }
+      const next = (paged || partial || sourceCursor) && positions.some(value => value !== null)
+        ? [stamp(), ...positions.map(value => value ?? "-")].join(":") : undefined;
+      this.diagnostic.sourceCursor = next;
+      this.diagnostic.partial = partial;
       const results = new Map<string, GraphRetrievalResult>();
       const excluded = new Set(ids);
       for (const node of [...nodes.values()].sort((a, b) => compareText(a.id, b.id))) {
         for (const path of await this.traverse(reader, node, maxDepth)) {
           await this.append(reader, path[path.length - 1].node, results, excluded, 0.5 / (path.length + 1), path.length, targetLayer);
         }
+      }
+      // Hybrid recall has no external cursor consumer. Follow empty pages on
+      // this same reader, sharing its read, byte, traversal and time budgets.
+      if (!results.size && pages > 1 && next && next !== sourceCursor && !partial &&
+          !reader.exhausted && reader.remainingReads > CHUNK_TRAVERSAL_RESERVE) {
+        return this.expandFromChunks(ids, maxDepth, maxResults, targetLayer, next, pages - 1);
       }
       const ranked = [...results.values()].sort((a, b) => b.score - a.score);
       return this.finish(reader, ranked.slice(0, maxResults));

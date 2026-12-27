@@ -579,6 +579,7 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
       };
 
       const projectObs = new Map<string, CompressedObservation[]>();
+      const retentionGeneration = retired.size ? await getGraphGeneration(kv).catch(() => undefined) : undefined;
       const oldAndLow = (o: CompressedObservation) => Boolean(o.title && o.timestamp) &&
         now - new Date(o.timestamp).getTime() > cfg.lowImportanceMaxDays * MS_PER_DAY &&
         (o.importance ?? 5) < cfg.lowImportanceThreshold;
@@ -586,13 +587,19 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
         // Exclude all outstanding grants from both the count and the victim
         // list, including ordinary stops and stale receipts after new activity.
         if (protectedSessions.has(session.id)) continue;
+        const proof = paused.get(session.id);
+        if (proof?.expired && proof.generation !== retentionGeneration) {
+          // A reset permanently retires this proof. A failed read must keep
+          // the receipt for retry. Neither can contribute to a live cap.
+          if (retentionGeneration === undefined) protectedSessions.add(session.id);
+          continue;
+        }
         if (!retired.has(session.id) && "graphInstanceId" in session && await graphInputsHeld(kv, session).catch(() => true)) continue;
         const obs = await retentionRows(session.id).catch(() => null);
         if (!obs) {
           protectedSessions.add(session.id);
           continue;
         }
-        const proof = paused.get(session.id);
         if (proof?.expired && !liveIds.has(session.id)) {
           // A prior sweep may have committed some removals before failing.
           // Only a subset of the exact original inputs can resume cleanup.
@@ -630,7 +637,8 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
         await withDeletionLock(id, async () => {
           if (await kv.get(KV.sessions, id) !== null) return;
           const key = retentionKey(id);
-          if ((await kv.get<RetentionReceipt>(KV.graphControl, key))?.owner === receipt.owner)
+          const current = await kv.get<RetentionReceipt>(KV.graphControl, key);
+          if (current?.owner === receipt.owner && current.generation === receipt.generation)
             await kv.delete(KV.graphControl, key);
         }).catch(error => logger.warn("Observation cleanup acknowledgement failed", {id, error: String(error)}));
       }

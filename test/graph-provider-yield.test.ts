@@ -730,6 +730,49 @@ it("does not report a completed build when the graph resets during extraction", 
   expect(await build).toMatchObject({ success: false, reset: true });
 });
 
+it.each(["continued", "boundary", "reset", "stalled"])("verifies a slow batch within its original grace window (%s)", async phase => {
+  const boundary = phase === "boundary";
+  const slow = vi.fn().mockResolvedValue(answer).mockImplementationOnce(async () => {
+    await new Promise(resolve => setTimeout(resolve, boundary ? 49 : 70));
+    return answer;
+  });
+  if (boundary) slow.mockRejectedValueOnce(deferred);
+  const f = await setup(provider(slow));
+  await f.add("a", "first");
+  await f.add("b", "second");
+  const get = f.kv.get.bind(f.kv);
+  const delayed = gate();
+  let verifying = false;
+  f.kv.get = async <T=unknown>(scope: string, key: string) => {
+    if (scope === KV.graphControl && key === "generation" && slow.mock.calls.length === (boundary ? 2 : 1) &&
+        !isKeyedLockHeld("graph:yield") && !verifying) {
+      verifying = true;
+      await delayed.ready;
+    }
+    return get<T>(scope, key);
+  };
+  let settled = false;
+  const build = f.handlers.get("mem::graph-build")!;
+  const pending = build({ budgetMs: 50 }).finally(() => { settled = true; });
+  await vi.advanceTimersByTimeAsync(boundary ? 52 : 80);
+  expect(verifying).toBe(true);
+  if (phase === "reset") await f.handlers.get("mem::graph-reset")!({});
+  if (phase === "stalled") {
+    await vi.advanceTimersByTimeAsync(60_051 - 80);
+    expect(settled).toBe(true);
+  }
+  delayed.release();
+  const result = await pending;
+  if (phase === "reset") expect(result).toMatchObject({ success: false, reset: true });
+  else if (phase === "stalled") expect(result).toMatchObject({ success: false });
+  else {
+    expect(result).toMatchObject({ success: true, batches: 1, cursor: "a", truncated: true, remainingSessions: 1 });
+    expect(await build({ cursor: result.cursor, cursorGeneration: result.cursorGeneration }))
+      .toMatchObject({ success: true, batches: 1, truncated: false });
+    expect(slow).toHaveBeenCalledTimes(boundary ? 3 : 2);
+  }
+});
+
 it.each(["initial", "sessions", "final", "expired final"])("bounds the %s build read and releases the busy flag", async phase => {
   const f = await setup(provider());
   const gateRead = gate();
@@ -1195,11 +1238,28 @@ it.each(["offline", "partial", "reused", "reset"])("retries expired graph cleanu
   const next=await setup(model,f.state);
   registerEvictFunction(next.sdk as never,f.kv,model);
   const resume=next.handlers.get("mem::evict")!;
+  if (reason === "reset") {
+    await f.kv.set(KV.config, "eviction", { maxObservationsPerProject: 1 });
+    await f.add("live", "low");
+    await f.add("other", "high");
+    await f.kv.update(KV.observations("other"), "high", [{ type: "set", path: "importance", value: 7 }]);
+    const markers = async () => (await f.kv.listKeys(KV.graphControl)).filter(key => key.startsWith("evict-cleanup:"));
+    expect(await markers()).toHaveLength(1);
+    expect.soft(await resume({ dryRun: true })).toMatchObject({ capEvictions: 1 });
+    expect(await markers()).toHaveLength(1);
+    expect.soft(await resume({})).toMatchObject({ capEvictions: 1 });
+    expect.soft(await f.kv.list(KV.observations("live"))).toHaveLength(0);
+    expect(await f.kv.list(KV.observations("other"))).toHaveLength(1);
+    expect.soft(await markers()).toHaveLength(0);
+    expect(await f.kv.list(scope)).toHaveLength(2);
+    expect(await resume({})).toMatchObject({ capEvictions: 0 });
+    return;
+  }
   const recover=reason==="partial"?1:reason==="offline"?2:0;
   if (reason!=="reused") {
     for(const dryRun of [true,false]) expect(await resume({dryRun})).toMatchObject({capEvictions:recover,staleSessions:0});
     expect(await resume({})).toMatchObject({capEvictions:0,staleSessions:0});
-    expect(await f.kv.list(scope)).toHaveLength(reason==="reset"?2:0);
+    expect(await f.kv.list(scope)).toHaveLength(0);
   } else {
     await f.kv.set(KV.config,"eviction",{maxObservationsPerProject:3});
     await f.add("other","c","d");

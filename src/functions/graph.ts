@@ -1131,8 +1131,10 @@ export function registerGraphFunction(
           ...(queued && { queued: true }),
           ...(llmFailed ? { llmFailed } : {}),
         };
-        // Grace belongs to a running batch, never a new storage wait.
-        if (generation !== (await withinDeadline(getGraphGeneration(state), deadline))) {
+        // Verification can cross the cutoff even when a batch committed just
+        // before it. Share the original grace only when there's progress.
+        const verificationDeadline = total.batches > 0 ? deadline + GRAPH_BATCH_GRACE_MS : deadline;
+        if (generation !== (await withinDeadline(getGraphGeneration(state), verificationDeadline))) {
           return { success: false, reset: true, error: error ?? "Graph reset during build. Restart without a cursor." };
         }
         return error === undefined ? { success: true, ...summary } : { success: false, error, ...summary };

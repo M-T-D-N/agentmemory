@@ -12,8 +12,8 @@ export const pageLimit = 65536;
 export const journalLimit = 8388608;
 export const allSources = () => getGraphProvenance() === "all";
 export const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-// Keep one extra window of displaced receipts for replay detection. A
-// repeated older batch must not promote a rotated ID on its second pass.
+// Bound active priority, not replay history. Each displaced source needs its
+// greatest clock until a newer addition wins, even across delayed batches.
 export function mergeAdditions(prior: Row, incoming: Pick<Row,"sourceAdditions" | "retiredSourceAdditions">,
   liveIds?: Iterable<string>, previous?: ReadonlySet<string>) {
   const combine = (field: "sourceAdditions" | "retiredSourceAdditions") => {
@@ -38,7 +38,7 @@ export function mergeAdditions(prior: Row, incoming: Pick<Row,"sourceAdditions" 
       if (live.size === wanted) break;
     }
   }
-  // Classify before applying either cap. Only a newer manual addition
+  // Classify before applying the cap. Only a newer manual addition
   // can supersede a retirement, even when the old ID reappears in a batch.
   for (const [key, at] of Object.entries(active)) {
     // Retirement describes the sender's window, not a retraction. Preserve
@@ -57,7 +57,7 @@ export function mergeAdditions(prior: Row, incoming: Pick<Row,"sourceAdditions" 
   for (const [key, at] of entries.slice(32)) retired[key] = at;
   return {
     sourceAdditions: Object.fromEntries(entries.slice(0,32)),
-    retiredSourceAdditions: Object.keys(retired).length ? Object.fromEntries(ranked(retired).slice(0,32)) : undefined,
+    retiredSourceAdditions: Object.keys(retired).length ? retired : undefined,
   };
 }
 export const sourceIsActive = (revisions: Row["sourceRevisions"], id: string) =>

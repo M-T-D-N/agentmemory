@@ -295,6 +295,49 @@ it.each(["ordinary","replayed","newer"])("protects a manual Mesh citation from r
   expect(await sync()).toMatchObject({nodesWritten:0,edgesWritten:0});
 });
 
+it.each(["delayed","identical"])("preserves manual slots after 33 retirements on %s Mesh replay",async variant=>{
+  const source=await fixture("project","bounded"), receiver=await fixture("project","bounded");
+  await source.apply(put(),"original");
+  const batch=await meshGraphDelta(source.kv,0,true,true);
+  const rows=[...batch.graphNodes,...batch.graphEdges];
+  const sync=()=>persistGraphRecords(receiver.kv,batch.graphNodes,batch.graphEdges,{mode:"lww",graphScope:"project"});
+  const slots=Array.from({length:32},(_,i)=>"live-"+i);
+  const replayed=digest("replayed");
+  const clock=variant==="delayed"?33:1;
+  const active=Object.fromEntries(slots.map((id,i)=>[digest(id),i?200:variant==="delayed"?1:0]));
+  const retired={ [replayed]:clock, [digest("newer")]:clock+4,
+    ...Object.fromEntries(Array.from({length:30},(_,i)=>[digest("older-"+i),clock+9])) };
+  for (const row of rows) {
+    row.updatedAt="2099-01-01";
+    row.sourceObservationIds=slots;
+    row.sourceAdditions=active;
+    row.retiredSourceAdditions=retired;
+  }
+  await sync();
+  for (const row of rows) {
+    row.updatedAt="2025-01-01";
+    row.sourceObservationIds=variant==="delayed"?[]:["replayed"];
+    row.sourceAdditions=variant==="delayed"?{}:{[replayed]:clock};
+    row.retiredSourceAdditions={ [digest("another")]:100 };
+  }
+  await sync();
+  if (variant==="delayed") for (const row of rows) {
+    row.sourceObservationIds=["replayed"];
+    row.sourceAdditions={[replayed]:clock};
+    delete row.retiredSourceAdditions;
+  }
+  expect.soft(await sync()).toMatchObject({nodesWritten:0,edgesWritten:0});
+  const {node,edge}=await receiver.read();
+  for (const row of [node!,edge!]) {
+    expect(row.sourceAdditions).toEqual(active);
+    expect(row.sourceObservationIds).toEqual(slots);
+    expect(row.retiredSourceAdditions).toEqual({...retired,[digest("another")]:100});
+  }
+  const relay=await meshGraphDelta(receiver.kv,0,true,true);
+  await expect(persistGraphRecords(receiver.kv,relay.graphNodes,relay.graphEdges,
+    {mode:"lww",graphScope:"project"})).resolves.toMatchObject({nodesWritten:0,edgesWritten:0});
+});
+
 it("rejects an exhausted citation clock before making any changes",async()=>{
   const peer = await fixture("project","bounded");
   await peer.apply({...put(),observationRefs:[ref("2")]},"original");
@@ -484,6 +527,9 @@ it("rejects malformed source revision records before updating a peer", async () 
   await expect(persistGraphRecords(kv, delta.graphNodes, delta.graphEdges,
     { mode: "lww", graphScope: "project" })).rejects.toThrow();
   delete delta.graphEdges[0].retiredSourceAdditions;
+  delta.graphEdges[0].sourceAdditions = Object.fromEntries(Array.from({length:33},(_,i)=>[digest(i),1]));
+  await expect(persistGraphRecords(kv, delta.graphNodes, delta.graphEdges,
+    { mode: "lww", graphScope: "project" })).rejects.toThrow();
   delta.graphEdges[0].sourceAdditions = { ["b".repeat(64)]: -1 };
   await expect(persistGraphRecords(kv, delta.graphNodes, delta.graphEdges,
     { mode: "lww", graphScope: "project" })).rejects.toThrow();
@@ -811,6 +857,29 @@ it.each([false,true])("recovers the original edit and audit after two project pu
     expect((await read()).node).toBeNull();
     expect(writes()).toEqual([]);
   } finally { vi.useRealTimers(); }
+});
+
+it("delivers the graph edit audit once after a lost acknowledgement", async()=>{
+  const { addAuditListener } = await import("../src/functions/audit.js");
+  const {prepare,edit,intercept,calls,writes,store}=await fixture();
+  const req=await prepare(put());
+  const received=vi.fn();
+  const unsubscribe=addAuditListener(received);
+  try {
+    intercept(async (id,p)=>{
+      if (id==="state::set" && p.value?.functionId==="mem::graph-edit") {
+        store.set(p.scope,new Map([[p.key,structuredClone(p.value)]]));
+        throw Error("reply lost");
+      }
+    });
+    await expect(edit(req)).rejects.toThrow("reply lost");
+    expect(received).toHaveBeenCalledTimes(1);
+    intercept();
+    calls.length=0;
+    expect(await edit(req)).toMatchObject({success:true});
+    expect(writes()).toEqual([]);
+    expect(received).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({operation:"graph_edit"}));
+  } finally { unsubscribe(); }
 });
 
 it("repairs an interrupted audit without committing the graph twice", async()=>{

@@ -5,6 +5,7 @@ import type { Memory, Session } from "../types.js";
 import { KV, generateId, jaccardSimilarity } from "../state/schema.js";
 import { StateKV, collectAll } from "../state/kv.js";
 import { guardForget } from "../state/graph-edit-barrier.js";
+import { projectCascadeEpoch } from "../state/graph-project.js";
 import { withKeyedLock, withReentrantKeyedLock } from "../state/keyed-mutex.js";
 import { removeSessionFromProjectIndex } from "../state/session-index.js";
 import { unindexObservationSession } from "../state/obs-index.js";
@@ -180,7 +181,9 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
         if (forgetAfter) memory.forgetAfter = forgetAfter;
 
         let expectedRevision: string | undefined;
+        let expectedProjectEpoch: string | undefined;
         if (supersededMemory) {
+          expectedProjectEpoch = await projectCascadeEpoch(kv, supersededMemory.project);
           expectedRevision = await writeSuccessor(kv, memory, supersededMemory, now);
           // The superseded version stays in KV (the viewer's version
           // chain reads it there) but leaves both search indexes:
@@ -203,7 +206,7 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
             error: err instanceof Error ? err.message : String(err),
           });
         }
-        return { memory, supersededId, nearMatch, expectedRevision };
+        return { memory, supersededId, nearMatch, expectedRevision, expectedProjectEpoch };
       });
     }, "mem:remember");
 
@@ -212,7 +215,7 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
     async (data: Parameters<typeof publish>[0]) => {
       const result = await publish(data);
       if (!("memory" in result) || !result.memory) return result;
-      const { memory, supersededId, nearMatch, expectedRevision } = result;
+      const { memory, supersededId, nearMatch, expectedRevision, expectedProjectEpoch } = result;
       await vectorIndexAddGuarded(
         memory.id,
         memory.sessionIds?.[0] ?? "memory",
@@ -240,7 +243,7 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
         await sdk.trigger({
           function_id: "mem::cascade-update",
           payload: {
-            supersededMemoryId: supersededId, expectedRevision,
+            supersededMemoryId: supersededId, expectedRevision, expectedProjectEpoch,
           },
           action: TriggerAction.Void(),
         });

@@ -65,7 +65,7 @@ function viewer() {
     help: () => "", relTime: () => "",
   };
   const ui = runInNewContext(`${functions}\n({${names.join(",")}})`, context);
-  return { ui, state, graphSim, apiGet, setRouteEntity, results, count, clear };
+  return { ui, state, graphSim, apiGet, setRouteEntity, results, count, clear, store: context.store };
 }
 
 describe("viewer evidence navigation", () => {
@@ -79,15 +79,32 @@ describe("viewer evidence navigation", () => {
     expect(body).toContain('href="#sessions/legacy?obs=obs_legacy"');
   });
 
+  it.each(["ses_A", "obs_A"])("keeps session %s alongside a colliding verified ID without inventing a session", id => {
+    const {ui,state,store} = viewer();
+    Object.assign(state,{lessons:{}});
+    if (id === "obs_A") Object.assign(store.entities.session, { [id]: {id} });
+    const lesson={id:"lesson_x",content:"lesson",sourceIds:[id],observationRefs:[{sessionId:"ses_B",observationId:id}]};
+    const derived={...lesson,derivedObservationIds:[id]};
+    const related=runInNewContext(functions + "\nsessionLessons",{
+      state, sortByTimeDesc:(rows:unknown[])=>rows, store,
+      entityList:(kind:string)=>kind==="lesson" ? [lesson,derived] : [],
+    });
+    expect.soft(ui.lessonDetailHtml(lesson)).toContain(`href="#sessions/${id}"`);
+    expect(ui.lessonDetailHtml(derived)).not.toContain(`href="#sessions/${id}"`);
+    expect(ui.lessonDetailHtml(derived)).toContain(`href="#sessions/ses_B?obs=${id}"`);
+    expect(related(id)).toEqual([lesson]);
+    expect(related("ses_B")).toEqual([lesson,derived]);
+  });
+
   it("opens verified lesson citations in the exact session even with duplicate IDs", () => {
-    const {ui,state} = viewer();
+    const {ui,state,store} = viewer();
     Object.assign(state,{lessons:{}});
     const lesson = {id:"lesson_x",content:"lesson",sourceIds:["obs_same","obs_legacy"],
       observationRefs:[{sessionId:"right/1",observationId:"obs_same"},{sessionId:"right 2",observationId:"obs_same"}]};
     const body = ui.lessonDetailHtml(lesson);
     expect(ui.lessonSources(lesson)).toHaveLength(3);
     const related = runInNewContext(functions + "\nsessionLessons", {
-      state, sortByTimeDesc: (rows: unknown[]) => rows,
+      state, store, sortByTimeDesc: (rows: unknown[]) => rows,
       entityList: (kind: string) => kind === "lesson" ? [lesson] : [],
     });
     expect(related("right/1")).toEqual([lesson]);

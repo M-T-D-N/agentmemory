@@ -119,6 +119,26 @@ it.each([false,true])("recognizes new verified evidence despite an existing labe
   expect((await call("lesson-save",next)).action).toBe("unchanged");
 });
 
+it.each(["external observation","x".repeat(201)])("accepts a verified imported ID but rejects it as an explicit label (%s)",async observationId=>{
+  const {kv,call}=await fixture();
+  await kv.set(KV.observations("s"),observationId,{id:observationId,sessionId:"s",title:"imported"});
+  const request={...input,observationRefs:[{sessionId:"s",observationId}]};
+  expect(await call("lesson-save",{...request,sourceIds:[observationId]})).toMatchObject({success:false});
+  expect(await call("lesson-save",request)).toMatchObject({success:true,lesson:{sourceIds:[observationId]}});
+  expect(await call("lesson-save",request)).toMatchObject({action:"unchanged"});
+});
+
+it("distinguishes an auto-derived observation ID from a later explicit session link",async()=>{
+  const {kv,call}=await fixture();
+  await kv.set(KV.observations("s"),"ses_A",{id:"ses_A",sessionId:"s",title:"imported"});
+  const request={...input,observationRefs:[{sessionId:"s",observationId:"ses_A"}]};
+  const first=await call("lesson-save",request);
+  expect(first.lesson).toMatchObject({sourceIds:["ses_A"],derivedObservationIds:["ses_A"]});
+  const linked=await call("lesson-save",{...request,sourceIds:["ses_A"]});
+  expect(linked.lesson.derivedObservationIds ?? []).toEqual([]);
+  expect((await call("lesson-save",request)).action).toBe("unchanged");
+});
+
 it("links observation-only lessons at creation and on additional evidence", async () => {
   const {call,kv}=await fixture();
   const {lesson}=await call("lesson-save",input);

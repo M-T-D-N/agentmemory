@@ -87,7 +87,7 @@ function valid(row: unknown, edge: boolean): row is GraphNode | GraphEdge {
   const value = row as Record<string, unknown>;
   for (const additions of [value.sourceAdditions, value.retiredSourceAdditions]) {
     if (additions !== undefined && (!additions || typeof additions !== "object" || Array.isArray(additions) ||
-        Object.keys(additions).length > 32 || Object.entries(additions).some(([key, at]) =>
+        (additions === value.sourceAdditions && Object.keys(additions).length > 32) || Object.entries(additions).some(([key, at]) =>
           !/^[a-f0-9]{64}$/.test(key) || !Number.isSafeInteger(at) || at < 0))) return false;
   }
   if (value.retiredSourceAdditions && (!value.sourceAdditions ||
@@ -204,8 +204,9 @@ export async function persistGraphRecords(
   options: GraphIngestionOptions = {},
 ): Promise<{ nodesWritten: number; edgesWritten: number; nodesSkipped: number; edgesSkipped: number }> {
   const mode = options.mode ?? "merge";
-  if (options.edit && (options.replace || nodes.length + edges.length > BATCH_SIZE)) throw Error("Invalid edit batch");
   if (!Array.isArray(nodes) || !Array.isArray(edges)) throw new Error("Graph nodes and edges must be arrays");
+  const atomic = !!options.edit || !!options.archiveEdges?.length;
+  if (atomic && (options.replace || nodes.length + edges.length > BATCH_SIZE)) throw Error("Invalid edit batch");
   if (mode !== "lww") validateGraphRecords(nodes, edges);
   const result = { nodesWritten: 0, edgesWritten: 0, nodesSkipped: 0, edgesSkipped: 0 };
   if (!options.replace && nodes.length === 0 && edges.length === 0) return result;
@@ -490,7 +491,7 @@ export async function persistGraphRecords(
         // Absolute writes make replay idempotent even if the engine committed a
         // write whose response was lost. The final snapshot clears the journal.
         if (Buffer.byteLength(JSON.stringify(pending), "utf8") > journalLimit) {
-          if (size > 1 && !options.edit) return null;
+          if (size > 1 && !atomic) return null;
           throw new Error("Graph reconciliation batch exceeds the 8 MiB state payload budget; reduce graph record size");
         }
         for (const publish of publications) await publish();
@@ -504,6 +505,7 @@ export async function persistGraphRecords(
         return next;
       });
       if (committed) { snapshot = committed; return; }
+      if (atomic) throw Error("Cannot split an atomic graph mutation");
       // Planning has not published a header. Retry the two smaller batches
       // against the last acknowledged snapshot and count each input once.
       Object.assign(result, counts);

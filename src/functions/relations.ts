@@ -1,5 +1,6 @@
 import { TriggerAction, type IIIClient } from "iii-sdk";
 import type { Memory, MemoryRelation } from "../types.js";
+import { projectCascadeEpoch } from "../state/graph-project.js";
 import { memoryToObservation, observationEmbedText, writeSuccessor } from "../state/memory-utils.js";
 import { memoryTitleFromContent } from "./remember.js";
 import {
@@ -198,6 +199,7 @@ export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
           isLatest: true,
         };
 
+        const expectedProjectEpoch = await projectCascadeEpoch(kv, existing.project);
         const expectedRevision = await writeSuccessor(kv, evolved, existing, now);
         try {
           getSearchIndex().remove(existing.id);
@@ -258,7 +260,7 @@ export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
         await sdk
           .trigger({
             function_id: "mem::cascade-update",
-            payload: { supersededMemoryId: existing.id, expectedRevision },
+            payload: { supersededMemoryId: existing.id, expectedRevision, expectedProjectEpoch },
             action: TriggerAction.Void(),
           })
           .catch(() => {});

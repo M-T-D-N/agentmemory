@@ -8037,7 +8037,19 @@
       }) : [];
       var linked = new Set(refs.map(function(r) { return r.observationId; }));
       var labels = Array.isArray(lesson.sourceIds) ? lesson.sourceIds : [];
-      return refs.concat(labels.filter(function(id) { return typeof id === 'string' && !linked.has(id); }));
+      var derived = new Set(Array.isArray(lesson.derivedObservationIds) ? lesson.derivedObservationIds : []);
+      var sources = refs.slice();
+      labels.forEach(function(id) {
+        if (typeof id !== 'string') return;
+        if (!linked.has(id)) { sources.push(id); return; }
+        if (derived.has(id)) return;
+        var kind = idKind(id);
+        // Imported session IDs can have an observation prefix. Keep an
+        // explicit session source separate from its namesake observation.
+        if (kind === 'observation' && Object.hasOwn(store.entities.session, id)) sources.push({sessionId: id});
+        else if (kind && kind !== 'observation') sources.push(id);
+      });
+      return sources;
     }
 
     function lessonRows() {
@@ -8118,6 +8130,7 @@
         var sourceList = function(items) {
           return '<ul class="src-list">' + items.map(function(item) {
             if (typeof item === 'string') return sourceItemHtml(item);
+            if (!item.observationId) return '<li><span class="kind-tag">session</span>' + idChip('session', item.sessionId) + '</li>';
             return '<li><span class="kind-tag">observation</span><span class="id-chip">' +
               anyIdLink(item.observationId, null, item.sessionId) + copyBtn(item.observationId, 'observation id') +
               '</span><span class="src-text">' + esc(item.sessionId) + '</span></li>';

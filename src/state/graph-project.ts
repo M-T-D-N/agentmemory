@@ -49,6 +49,20 @@ export async function pinProjectGraph(state: StateKV, project?: string): Promise
   return pinGraphStateGeneration(state, epoch ? base + "." + epoch : base);
 }
 
+const cascadeKey = (project: string) => "cascade-project:" + digest(project);
+
+// The physical root changes on ordinary replacements too. Keep one pointer
+// per project so a delayed cascade need not walk every intervening root.
+export async function projectCascadeEpoch(state: StateKV, project?: string) {
+  if (!projectScoped() || !isGraphProject(project)) return undefined;
+  const marker = await state.get<{base: string; previous: string}>(KV.graphControl, cascadeKey(project));
+  if (marker == null) return "initial";
+  if (!marker.base?.startsWith(partitionPrefix(project))) throw Error("Invalid cascade project marker");
+  const epoch = await state.get<string>(KV.graphControl, "epoch:" + marker.base) ?? marker.previous;
+  if (epoch !== "initial" && !/^[a-f0-9]{64}$/.test(epoch)) throw Error("Invalid cascade project epoch");
+  return epoch;
+}
+
 const PREVIOUS_EPOCH = "edit-previous-epoch";
 
 // Follow only published predecessors of this project in this root. A retry
@@ -83,6 +97,9 @@ export async function purgeProject(state: StateKV, project: string, receipt: {ke
   await fresh.set(KV.graphMembership, PREVIOUS_EPOCH, previous);
   await fresh.set(KV.graphMembership, receipt.key, receipt.input);
   await fenceProjectEpoch(state, base.slice(partitionPrefix(project).length), epoch);
+  // Until the epoch switch commits, even a restarted reader observes the
+  // last successful purge (possibly in a different root).
+  await state.set(KV.graphControl, cascadeKey(project), { base, previous: await projectCascadeEpoch(state, project) });
   const key = "epoch:" + base;
   try {
     await state.set(KV.graphControl, key, epoch);

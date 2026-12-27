@@ -1,5 +1,5 @@
 import { createGraphIndexReader, graphEdgeLookupKey, normalizeGraphIndexText } from "../state/graph-retrieval-index.js";
-import { allSources, earlierEnd, expandSources } from "../state/graph-provenance.js";
+import { allSources, digest, earlierEnd, expandSources, mergeAdditions } from "../state/graph-provenance.js";
 import { persistGraphRecords } from "../state/graph-ingestion.js";
 import { readIndexedEntity } from "./graph-index-temporal.js";
 import { projectGraph, projectScoped, writeGraph } from "../state/graph-project.js";
@@ -277,8 +277,17 @@ export function registerTemporalGraphFunctions(
             if (cursor || reader.exhausted || !await reader.finish()) throw new Error("Temporal edge reconciliation exceeded the graph read budget or changed revision");
             // A fresh edge ID supersedes the relationship, not its citation
             // decisions. Filter before applying the bounded source limit.
-            if (existingEdge?.sourceRevisions) edge.sourceRevisions = { ...existingEdge.sourceRevisions };
-            edge.sourceObservationIds = boundSources([], edge.sourceObservationIds ?? [], edge.sourceRevisions);
+            let corrected: string[] = [];
+            if (existingEdge?.sourceRevisions) {
+              const revisions = existingEdge.sourceRevisions;
+              edge.sourceRevisions = { ...revisions };
+              const prior = await expandSources(kv,existingEdge);
+              corrected = (prior.sourceObservationIds ?? []).filter(id => revisions[digest(id)] !== undefined);
+            }
+            edge.sourceObservationIds = boundSources(corrected, edge.sourceObservationIds ?? [], edge.sourceRevisions);
+            if (existingEdge?.sourceAdditions) {
+              Object.assign(edge,mergeAdditions(existingEdge,{},edge.sourceObservationIds));
+            }
             if (existingEdge) {
               const now = new Date().toISOString();
               const updatedOld = {

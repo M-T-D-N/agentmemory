@@ -516,7 +516,7 @@ export interface GraphSourceRef { tree?: true; address: string; generation: stri
 interface GraphSourceEdits {
   /** Recent manual additions by source digest. These do not pin extraction slots. */
   sourceAdditions?: Record<string, number>;
-  /** Bounded replay history for receipts displaced by live additions. */
+  /** Replay high-water mark for each displaced manual source digest. */
   retiredSourceAdditions?: Record<string, number>;
   /** Presence enables citation merging. Only replacements and retractions get entries.
    * Zero marks a first replacement. Odd removes a link, positive even explicitly restores it. */
@@ -648,6 +648,7 @@ export interface GraphRetrievalIndexRecord {
 export interface GraphCascadeProgress {
   schema: 1;
   generation: string | null;
+  projectEpoch?: string;
   sourceFingerprint: string;
   expectedRevision?: string;
   offset: number;
@@ -1107,6 +1108,8 @@ export interface Crystal {
 
 export interface Lesson {
   observationRefs?: ObservationRef[];
+  /** Labels copied from verified addresses, not independent record links. */
+  derivedObservationIds?: string[];
   id: string;
   content: string;
   context: string;

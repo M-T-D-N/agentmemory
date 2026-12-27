@@ -4,7 +4,7 @@ import { getGraphIndexStatus } from "../state/graph-retrieval-index.js";
 import { projectGraph, projectKey, projectScoped, writeGraph } from "../state/graph-project.js";
 import { allSources, boundedEvidence, expandSources, protectedSources, storeSources, planSources, sourceIsActive } from "../state/graph-provenance.js";
 import { backfillPromotedEdges, queryGraphIndex, type IndexedGraphQuery } from "./graph-index-query.js";
-import { isLegacyGraphState, pinGraphState, resetGraphGeneration } from "../state/graph-generation.js";
+import { generation, getGraphGeneration, isLegacyGraphState, pinGraphState, publishedGeneration, resetGraphGeneration } from "../state/graph-generation.js";
 import type { IIIClient } from "iii-sdk";
 import type {
   GraphNode,
@@ -494,6 +494,14 @@ export function extractGraphHeuristics(
   return { nodes, edges };
 }
 
+const PARTITION_CHANGED = "Graph partition changed during extraction. Retry the session on the published graph.";
+
+// A pinned view keeps resolving to its old generation after a purge. Compare
+// with the published control pointer while graph:persist excludes a switch.
+async function currentPartition(kv: StateKV) {
+  return publishedGeneration(kv, await getGraphGeneration(kv), await generation(kv));
+}
+
 export async function persistGraphDelta(
   kv: StateKV,
   rawNodes: GraphNode[],
@@ -513,7 +521,10 @@ export async function persistGraphDelta(
     return { newNodeCount: saved.nodesWritten, newEdgeCount: saved.edgesWritten };
   }
   return withKeyedLock("graph:persist", async () => {
-    if (projectScoped()) kv = await writeGraph(kv, nodes, edges);
+    if (projectScoped()) {
+      if (!await currentPartition(kv)) throw Error(PARTITION_CHANGED);
+      kv = await writeGraph(kv, nodes, edges);
+    }
     const snap = (await readSnapshotStrict(kv)) ?? emptySnapshot();
     const legacyResetAt = await isLegacyGraphState(kv) ? snap.resetAt : undefined;
     const capturedAt = new Date().toISOString();
@@ -801,6 +812,7 @@ export async function compactGraphProvenance(
 
 interface GraphExtractOptions {
   batchSize?: number;
+  onPartition?: (pin: string) => void;
   // After this time only the first batch starts, and not even that one when the
   // caller has made progress elsewhere (`mayStopFirst`).
   deadline?: number;
@@ -959,13 +971,13 @@ export function registerGraphFunction(
       if ((done > 0 || mayStopFirst) && deadline !== undefined && Date.now() >= deadline) break;
       try {
         const result = await extractBatch(kv, batch.observations, batch.prompt, hardDeadline);
+        await onStored?.(batch.observations, result.outcome);
         for (const key of ["nodes", "edges", "newNodes", "newEdges"] as const) total[key] += result[key];
         if (result.llmError) {
           failedBatches++;
           llmFailed ??= result.llmError;
         }
         refused ||= result.outcome === "unavailable";
-        await onStored?.(batch.observations, result.outcome);
       } catch (err) {
         error = err instanceof Error ? err.message : String(err);
         logger.error("Graph extraction failed", { error });
@@ -1000,12 +1012,25 @@ export function registerGraphFunction(
           ? await projectGraph(state, (await state.get<Session>(KV.sessions, sessionId))?.project)
           : await pinGraphState(state);
         const { known, pending, fresh } = await graphWork(kv, sessionId, llmPassEnabled());
+        if (known.size && options.onPartition && projectScoped()) {
+          const pin = await getGraphGeneration(kv);
+          if (pin) options.onPartition(pin);
+        }
         if (pending.length === 0) {
+          if (projectScoped() && !await withKeyedLock("graph:persist", () => currentPartition(kv)).catch(() => false)) {
+            return { success: false, error: PARTITION_CHANGED, nodesAdded: 0, edgesAdded: 0, llm: false,
+              batches: 0, failedBatches: 0, remaining: known.size };
+          }
           return { success: true, nodesAdded: 0, edgesAdded: 0, llm: llmPassEnabled(), batches: 0, failedBatches: 0, remaining: 0 };
         }
-        return await extractAll(kv, pending, { ...options, fresh }, (batch, outcome) =>
-          markGraphCoverage(kv, sessionId, known, batch, outcome),
-        );
+        return await extractAll(kv, pending, { ...options, fresh }, (batch, outcome) => {
+          const mark = () => markGraphCoverage(kv, sessionId, known, batch, outcome);
+          if (!projectScoped()) return mark();
+          return withKeyedLock("graph:persist", async () => {
+            if (!await currentPartition(kv)) throw Error(PARTITION_CHANGED);
+            await mark();
+          });
+        });
       } finally {
         extracting.delete(sessionId);
       }
@@ -1043,6 +1068,9 @@ export function registerGraphFunction(
         const first = after === undefined ? 0 : sessions.filter((id) => id <= after).length;
         let next = first;
         const total = { batches: 0, nodes: 0, edges: 0, failedBatches: 0, busySessions: 0 };
+        // A later provider call may outlive a purge of any earlier partition.
+        // Keep one resume point per non-empty generation, including covered rows.
+        const partitions = new Map<string,{ index:number; before:typeof total; llmFailed?:string }>();
         let llmFailed: string | undefined;
         let error: string | undefined;
         for (; next < sessions.length; next++) {
@@ -1054,6 +1082,9 @@ export function registerGraphFunction(
           }
           const result = await extractSession(sessionId, {
             batchSize: data?.batchSize, deadline, mayStopFirst: next > first,
+            onPartition(pin) {
+              if (!partitions.has(pin)) partitions.set(pin, {index:next,before:{...total},llmFailed});
+            },
           });
           total.batches += result.batches;
           total.nodes += result.nodesAdded;
@@ -1063,6 +1094,19 @@ export function registerGraphFunction(
           // Anything but a provider failure means that the store is in trouble.
           if (!result.success && result.error !== result.llmFailed) error = result.error;
           if (error !== undefined || result.remaining > 0) break;
+        }
+        if (partitions.size) {
+          await withKeyedLock("graph:persist",async () => {
+            const root = await generation(state).catch(() => undefined);
+            for (const [pin,resume] of partitions) {
+              if (root !== undefined && await publishedGeneration(state,pin,root).catch(() => false)) continue;
+              next = resume.index;
+              Object.assign(total,resume.before);
+              llmFailed = resume.llmFailed;
+              error = PARTITION_CHANGED;
+              break;
+            }
+          });
         }
         const truncated = next < sessions.length;
         const summary = {

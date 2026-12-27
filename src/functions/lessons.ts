@@ -176,8 +176,7 @@ export function registerLessonsFunctions(sdk: IIIClient, kv: StateKV): void {
       if (!labels) return { success: false, error: "invalid lesson sourceIds" };
       // Preserve explicit opaque labels. For an observation-only write the
       // verified addresses supply the links shown in the lesson viewer.
-      const sourceIds = labels.length ? labels : normalizeLessonSourceIds(data.observationRefs?.map(ref => ref.observationId));
-      if (!sourceIds) return { success: false, error: "invalid lesson sourceIds" };
+      const sourceIds = labels.length ? labels : data.observationRefs?.map(ref => ref.observationId) ?? [];
       const project = data.project || undefined;
       const context = typeof data.context === "string" ? data.context.trim() : "";
       const result = await withProjectLesson(kv, "direct", project, data.content, async (id, existing) => {
@@ -203,12 +202,22 @@ export function registerLessonsFunctions(sdk: IIIClient, kv: StateKV): void {
           // Lesson details link by label. A known observation may still
           // need its first visible link or one that aged out of the list.
           const missingLabel = sourceIds.some(id => !existing.sourceIds?.includes(id));
+          const derived = new Set(existing.derivedObservationIds);
+          const explicitLink = labels.some(id => derived.has(id));
           if (addedRefs.length) existing.observationRefs = [...refs, ...addedRefs];
-          if (repeated && !indexedTextChanged && !addedRefs.length && !missingLabel) {
+          if (repeated && !indexedTextChanged && !addedRefs.length && !missingLabel && !explicitLink) {
             return { success: true, action: "unchanged", lesson: existing };
           }
           if (indexedTextChanged) existing.context = context;
-          if (missingLabel) existing.sourceIds = mergeSourceIds(existing.sourceIds, sourceIds);
+          if (missingLabel || explicitLink) {
+            if (!labels.length) {
+              for (const id of sourceIds) if (!existing.sourceIds?.includes(id)) derived.add(id);
+            } else for (const id of labels) derived.delete(id);
+            if (missingLabel) existing.sourceIds = mergeSourceIds(existing.sourceIds, sourceIds);
+            const retained = existing.sourceIds.filter(id => derived.has(id));
+            if (retained.length) existing.derivedObservationIds = retained;
+            else delete existing.derivedObservationIds;
+          }
           if (repeated) {
             existing.updatedAt = new Date().toISOString();
           } else {
@@ -251,6 +260,7 @@ export function registerLessonsFunctions(sdk: IIIClient, kv: StateKV): void {
           reinforcements: 0,
           source: data.source || "manual",
           sourceIds,
+          ...(!labels.length && sourceIds.length && { derivedObservationIds: sourceIds }),
           ...(data.observationRefs && { observationRefs: data.observationRefs }),
           project,
           tags: data.tags || [],

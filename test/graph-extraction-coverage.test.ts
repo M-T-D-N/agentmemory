@@ -484,6 +484,19 @@ describe("mem::graph-extract", () => {
     expect(await kv.get(KV.graphNameIndex, "concept|A&amp;B")).toBe("old");
   });
 
+  it("preserves the Graphify marker when model evidence adds a source property", async () => {
+    const { kv, call, compress } = await setup();
+    const imported: GraphNode = { id: "imported", name: "parse", type: "function", createdAt: "2026-01-01",
+      properties: { source: "graphify" }, sourceObservationIds: [] };
+    await persistGraphRecords(kv, [imported], []);
+    compress.mockResolvedValueOnce(`<entities><entity type="function" name="parse" source_refs="1">
+      <property key="source">build log</property></entity></entities><relationships></relationships>`);
+    await call("mem::graph-extract", { observations: [observation("a", { files: [] })] });
+    expect(await kv.get(KV.graphNodes, imported.id)).toMatchObject({
+      properties: { source: "graphify" }, sourceObservationIds: ["a"],
+    });
+  });
+
   it("keeps an imported spelling when inline repair shares a stored observation", async () => {
     const { kv, call, compress, add } = await setup();
     const row = observation("old", { files: [], narrative: "Called parse<T>" });
@@ -530,7 +543,7 @@ describe("mem::graph-extract", () => {
     await kv.set(KV.observations("s1"), "a", observation("a", { files: [] }));
     const createdAt = "2026-10-02T00:00:00.000Z";
     const legacy: GraphNode = { id: "legacy", type: "function", name: "run&lt;A&amp;B&gt;", createdAt,
-      properties: { retained: "yes" }, sourceObservationIds: ["before", "a"] };
+      properties: { retained: "yes", source: "build log" }, sourceObservationIds: ["before", "a"] };
     const target: GraphNode = { ...legacy, id: "target", name: "next" };
     await persistGraphDelta(kv, [legacy, target], [{ id: "edge", type: "uses", sourceNodeId: legacy.id,
       targetNodeId: target.id, createdAt, weight: 0.5, sourceObservationIds: ["before"] }]);
@@ -731,15 +744,16 @@ describe("mem::graph-extract", () => {
     { text: "Compared parse&lt;T&gt; with parse<T>", llm: true, reuse: false },
     { text: "Called parse<T> with a string", llm: false, reuse: false },
     { text: "Outdated parse<T> example", llm: true, reuse: false, edited: true },
-    { text: "Imported parse<T> example", llm: true, reuse: false, imported: true },
-  ])("only reconciles XML spellings with matching prior model evidence ($text, llm=$llm)", async ({ text, llm, reuse, edited, imported }) => {
+    { text: "Imported parse<T> example", llm: true, reuse: false, source: "graphify" },
+    { text: "Called parse<T> in a model example", llm: true, reuse: true, source: "build log" },
+  ])("only reconciles XML spellings with matching prior model evidence ($text, llm=$llm)", async ({ text, llm, reuse, edited, source }) => {
     const { kv, call, compress, add } = await setup();
     const old = observation("old", { narrative: text, files: [] });
     await add(old.sessionId, [old]);
     await indexObservationSession(kv, old.id, old.sessionId);
     await markGraphCoverage(kv, old.sessionId, new Set([old.id]), [old], llm ? "llm" : "heuristic");
     if (edited) await add(old.sessionId, [{ ...old, title: "Changed after extraction" }]);
-    const attrs = { createdAt: old.timestamp, properties: imported ? { source: "graphify" } : {}, sourceObservationIds: [old.id] };
+    const attrs = { createdAt: old.timestamp, properties: source ? { source } : {}, sourceObservationIds: [old.id] };
     await persistGraphRecords(kv, [
       { ...attrs, id: "fn", name: "parse&lt;T&gt;", type: "function" },
       { ...attrs, id: "dep", name: "old.ts", type: "file" },

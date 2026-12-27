@@ -350,6 +350,17 @@ export class GraphQuery {
         const owners: string[] = [];
         const verified = new Set<string>();
         const inline = cursor.startsWith("~");
+        // Hybrid search has no external cursor consumer. Check the inline
+        // posting before a full provenance page can take every start slot.
+        const room = MAX_START_NODES - nodes.size;
+        const preview = paged && pages > 1 && !cursor && room > 1
+          ? await this.inlineOwners(reader, id, "", verified, room - 1)
+          : undefined;
+        if (preview) {
+          for (const owner of preview.ids) verified.add(owner);
+          if (verified.size) reserve = CHUNK_TRAVERSAL_RESERVE;
+          partial ||= preview.partial;
+        }
         if (!paged) {
           const page = await reader.posting("observation", id, { limit: MAX_START_NODES });
           if (page.cursor) this.truncated();
@@ -364,9 +375,9 @@ export class GraphQuery {
               if (reader.exhausted) throw Error("Source read interrupted");
               return row;
             },
-          }, { sourceKind: "observation", sourceId: id, sourceCursor: cursor }, build, MAX_START_NODES - nodes.size);
+          }, { sourceKind: "observation", sourceId: id, sourceCursor: cursor }, build, room - verified.size);
           this.controller.signal.throwIfAborted();
-          positions[i] = extra.sourceCursor ?? null;
+          positions[i] = extra.sourceCursor ?? preview?.cursor ?? null;
           partial ||= !!extra.partial;
           if (extra.partial || extra.sourceCursor) this.truncated();
           for (const owner of extra.sourceOwners ?? []) {
@@ -374,10 +385,10 @@ export class GraphQuery {
           }
           owners.push(...verified);
         }
-        // An edge-only page can hide an inline starting node. Probe one
+        // An unfinished page can hide an inline starting node. Probe one
         // posting page without replacing the outstanding provenance cursor.
-        const probe = !cursor && positions[i] !== null && owners.length === 0;
-        if (paged && (positions[i] === null || probe)) {
+        const probe = !cursor && positions[i] !== null && owners.length < room;
+        if (paged && !preview && (positions[i] === null || probe)) {
           const start = inline ? decodeURIComponent(cursor.slice(1)) : "";
           const remaining = MAX_START_NODES - nodes.size - owners.length;
           const page = await this.inlineOwners(reader, id, start, verified, remaining, probe ? MAX_START_NODES : MAX_CANDIDATES);

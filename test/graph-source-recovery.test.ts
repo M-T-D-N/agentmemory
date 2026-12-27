@@ -523,6 +523,27 @@ it("R24 returns inline evidence to hybrid search on the first page of an edge-on
   expect(next.map(hit => hit.obsId)).toContain("obs_2");
 });
 
+it.each([1, 25])("hybrid recall keeps inline and paged links after a hit from %i paged nodes", async size => {
+  const { kv } = await mixedSourceGraph(size);
+  await kv.set(KV.observations("s"), "obs_z", { id: "obs_z", sessionId: "s", title: "paged" });
+  await persistGraphRecords(kv, [node(["obs_z"], "other"), node([], "x"), node([], "y")], [{
+    id: "direct", sourceNodeId: "paged-obs_1", targetNodeId: "other", type: "uses", weight: 1,
+    sourceObservationIds: ["obs_z"], createdAt: "2026-01-01",
+  }, ...seq(129).map(id => ({
+    id, type: "uses" as const, weight: 1, createdAt: "2026-01-01",
+    sourceNodeId: "x", targetNodeId: "y", sourceObservationIds: ["obs_x"],
+  }))]);
+  const { HybridSearch } = await import("../src/state/hybrid-search.js");
+  const index = { search: () => [], layerOf: () => "observation", sessionOf: () => "s" };
+  const vector = { size: 1, search: () => [{ obsId: "obs_x", sessionId: "s", score: 1 }] };
+  const hybrid = new HybridSearch(index as never, vector as never, { embed: async () => [1] } as never, kv, 0.4, 0.6, 0.3, false);
+  vi.stubEnv("AGENTMEMORY_GRAPH_BUDGET_MS", "5000");
+  const ranked = await hybrid.search("topic");
+  for (const id of ["obs_z", "obs_y"]) {
+    expect(ranked.find(hit => hit.observation.id === id)?.graphScore, id).toBeGreaterThan(0);
+  }
+});
+
 async function mixedSourceGraph(size: number) {
   const { kv, intercept } = createGraphIndexState();
   await initializeGraphIndex(kv, { status: "ready" });

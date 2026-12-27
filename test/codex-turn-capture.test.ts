@@ -1014,6 +1014,32 @@ it("separates cleanup for delimiters in imported session and observation IDs", a
   expect(await kv.list(KV.turnPageCleanup)).toHaveLength(0);
 });
 
+it.each(["disabled", "offline"])("retires stale vectors on keyword-only recovery (%s)", async mode => {
+  const { kv, sdk, send } = retained();
+  const id = (await send("stale-vector", "stop", "keywordfixture")).observationId!;
+  const row = (await kv.get<CompressedObservation>(KV.observations("s"), id))!;
+  const key = KV.turnText("s", id);
+  await kv.set(KV.turnPageCleanup, key, { sessionId: "s", obsId: id, reindex: [row.turnText!.gen] });
+  const previous = getVectorIndex(), provider = getEmbeddingProvider();
+  const vectors = new VectorIndex();
+  const removeWhileDisabled = vi.fn();
+  try {
+    if (mode === "offline") vectors.add(id, "s", new Float32Array([1, 0]));
+    setVectorIndex(mode === "offline" ? vectors : null);
+    setEmbeddingProvider(null);
+    search.setIndexPersistence({ removeWhileDisabled, scheduleSave: vi.fn(), save: async () => {} });
+    await registerCaptureFunctions(sdk as never, kv as never, { durableAfterMs: 0 }).prune();
+    if (mode === "disabled") expect(removeWhileDisabled).toHaveBeenCalledWith(id);
+    expect(vectors.has(id)).toBe(false);
+    expect(await kv.get(KV.turnPageCleanup, key)).toBeNull();
+    expect(getSearchIndex().search("keywordfixture").map(hit => hit.obsId)).toContain(id);
+  } finally {
+    search.setIndexPersistence(null);
+    setEmbeddingProvider(provider);
+    setVectorIndex(previous);
+  }
+});
+
 it.each(["prune", "skip"])("keeps a working vector and retries failed embedding on %s", async mode => {
   const { kv, sdk, send } = retained();
   const id = (await send("lost-vector", "stop", "vectorfixture")).observationId!;

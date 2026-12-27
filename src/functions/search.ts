@@ -439,9 +439,13 @@ export async function repairRetainedIndex(kv: StateKV, obs: CompressedObservatio
   idx.remove(obs.id)
   await indexObservationSession(kv, obs.id, obs.sessionId)
   if (!stillIndexed(await indexRetained(idx, kv, obs))) throw new Error("Retained turn changed during recovery")
+  // Keyword-only recovery cannot replace a stale embedding. Invalidate
+  // persisted copies too, before acknowledging the repaired generation.
+  const canEmbed = vectorIndex && currentEmbeddingProvider
+  if (!canEmbed) vectorIndexRemove(obs.id)
   scheduleIndexSave()
 
-  if (!vectorIndex || !currentEmbeddingProvider) return
+  if (!canEmbed) return
   const revision = idx.watchRevision(obs.id)
   // Keep a working vector until its guarded replacement is ready.
   return async () => {

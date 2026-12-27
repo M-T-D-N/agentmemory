@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { logger } from "../logger.js";
 import { KV } from "../state/schema.js";
 import type { StateKV } from "../state/kv.js";
+import type { CompressedObservation } from "../types.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 
 // Scope a historical write to its event inside the in-process exclusion guard.
@@ -67,11 +68,21 @@ export async function clearTurnPages(
   }
 }
 
-export async function deferTurnPageCleanup(kv: StateKV, sessionId: string, obsId: string, required = false) {
-  const entry = { sessionId, obsId, failedAt: new Date().toISOString() };
+export async function deferTurnPageCleanup(
+  kv: StateKV, sessionId: string, obsId: string, publication?: { staged: string; previous?: string }, required = false,
+) {
+  const key = KV.turnText(sessionId, obsId);
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      await kv.set(KV.turnPageCleanup, `${sessionId}:${obsId}`, entry);
+      const pending = await kv.get<CleanupEntry>(KV.turnPageCleanup, key);
+      if (pending && !publication) return;
+      // Either the new generation or a previous uncertain write can still be live.
+      const reindex = publication ? [publication.staged] : [];
+      const previous = publication?.previous;
+      if (previous && pending?.reindex?.includes(previous)) reindex.push(previous);
+      await kv.set(KV.turnPageCleanup, key, {
+        sessionId, obsId, failedAt: new Date().toISOString(), ...(reindex.length ? { reindex } : {}),
+      });
       return;
     } catch (error) {
       if (attempt && required) throw error;
@@ -90,7 +101,7 @@ export async function markCaptureEventDeleted(
   // tombstone or owner deletion. A failed delete keeps its live pages on replay.
   if (observation.turnText) {
     if (!observation.sessionId) throw Error("Missing retained observation session");
-    await deferTurnPageCleanup(kv, observation.sessionId, observation.id, true);
+    await deferTurnPageCleanup(kv, observation.sessionId, observation.id, undefined, true);
   }
   if (!isCaptureKey(key)) return;
   const scope = captureEventScope(key);
@@ -112,17 +123,29 @@ export async function markCaptureEventDeleted(
   await kv.set(scope, key, marker);
 }
 
-type CleanupEntry = { sessionId: string; obsId: string; failedAt: string };
+type CleanupEntry = { sessionId: string; obsId: string; failedAt: string; reindex?: string[] };
+type RepairIndex = (kv: StateKV, row: CompressedObservation) => Promise<void>;
+
+// Before scoped keys, a colon in either field could alias another marker.
+async function legacyMarker(kv: StateKV, sessionId: string, obsId: string) {
+  const key = sessionId + ":" + obsId;
+  const entry = await kv.get<CleanupEntry>(KV.turnPageCleanup, key);
+  return entry?.sessionId === sessionId && entry.obsId === obsId ? key : undefined;
+}
 
 export async function clearDeletedTurnPages(
   kv: StateKV, sessionId: string, id: string, manifest?: unknown, options?: { rethrow?: boolean; missingOwner?: boolean },
 ) {
-  const key = `${sessionId}:${id}`;
+  let key = KV.turnText(sessionId, id);
   try {
     if (!manifest && !id.startsWith("obs_turn_")) {
       if (!options?.missingOwner) return;
       const pending = await kv.get<CleanupEntry>(KV.turnPageCleanup, key);
-      if (pending?.sessionId !== sessionId || pending.obsId !== id) return;
+      if (!pending) {
+        const legacy = await legacyMarker(kv, sessionId, id);
+        if (!legacy) return;
+        key = legacy;
+      } else if (pending.sessionId !== sessionId || pending.obsId !== id) return;
     }
     await clearTurnPages(kv, sessionId, id);
     await kv.delete(KV.turnPageCleanup, key).catch(() => {});
@@ -133,29 +156,44 @@ export async function clearDeletedTurnPages(
   }
 }
 
+// The caller holds the observation lock. Re-read the marker after taking
+// it so an old cleanup pass cannot clear a newer generation's recovery work.
+export async function reconcileTurnPages(kv: StateKV, session: string, obsId: string, repair?: RepairIndex) {
+  let key = KV.turnText(session, obsId);
+  const pending = await kv.get<CleanupEntry>(KV.turnPageCleanup, key);
+  if (!pending) {
+    const legacy = await legacyMarker(kv, session, obsId);
+    if (!legacy) return;
+    key = legacy;
+  } else if (pending.sessionId !== session || pending.obsId !== obsId) return;
+  const live = await kv.get<CompressedObservation>(KV.observations(session), obsId);
+  if (live === null || (live && live.turnText === undefined)) {
+    await clearTurnPages(kv, session, obsId);
+  } else if (!live?.turnText || typeof live.turnText !== "object") {
+    throw new Error("Cannot determine retained page ownership");
+  } else if (live.turnText.gen !== undefined) {
+    const gen = live.turnText.gen;
+    if (typeof gen !== "string" || !/^[0-9a-f]{1,32}$/i.test(gen)) throw new Error("Invalid turn text generation");
+    if (pending?.reindex?.includes(gen)) {
+      if (live.id !== obsId || live.sessionId !== session) throw new Error("Mismatched retained turn identity");
+      if (!repair) return;
+      await repair(kv, live);
+    }
+    await clearTurnPages(kv, session, obsId, page => !page.startsWith(gen + ":"));
+  } else {
+    // Legacy live rows still own their unprefixed numeric pages.
+    await clearTurnPages(kv, session, obsId, page => /^[0-9a-f]{1,32}:\d+$/i.test(page));
+  }
+  await kv.delete(KV.turnPageCleanup, key);
+}
+
 // A caller filtering by session already holds its observation lock.
-export async function drainDeletedTurnPages(kv: StateKV, sessionId?: string) {
+export async function drainDeletedTurnPages(kv: StateKV, sessionId?: string, repair?: RepairIndex) {
   const failures: Array<{ sessionId: string; obsId: string; error: unknown }> = [];
   for (const entry of await kv.list<CleanupEntry>(KV.turnPageCleanup)) {
     if (sessionId !== undefined && entry.sessionId !== sessionId) continue;
     const { sessionId: session, obsId } = entry;
-    const drain = async () => {
-      // An import may have restored this observation since the cleanup failed.
-      const live = await kv.get<{ turnText?: { gen?: string } }>(KV.observations(session), obsId);
-      if (live === null || (live && live.turnText === undefined)) {
-        await clearTurnPages(kv, session, obsId);
-      } else if (!live?.turnText || typeof live.turnText !== "object") {
-        throw new Error("Cannot determine retained page ownership");
-      } else if (live.turnText.gen !== undefined) {
-        const gen = live.turnText.gen;
-        if (typeof gen !== "string" || !/^[0-9a-f]{1,32}$/i.test(gen)) throw new Error("Invalid turn text generation");
-        await clearTurnPages(kv, session, obsId, key => !key.startsWith(gen + ":"));
-      } else {
-        // Legacy live rows still own their unprefixed numeric pages.
-        await clearTurnPages(kv, session, obsId, key => /^[0-9a-f]{1,32}:\d+$/i.test(key));
-      }
-      await kv.delete(KV.turnPageCleanup, `${session}:${obsId}`);
-    };
+    const drain = () => reconcileTurnPages(kv, session, obsId, repair);
     try {
       if (sessionId !== undefined) await drain();
       else await withKeyedLock(`obs:${session}`, drain);

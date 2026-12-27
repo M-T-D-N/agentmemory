@@ -226,7 +226,7 @@ async function reclaimPages(kv: StateKV, row: TurnRow, gen: string, committed: b
   try {
     await clearTurnPages(kv, row.sessionId, row.id, key => key.startsWith(gen + ":") !== committed);
     // A staging rollback only cleans its own prefix, so it cannot discharge older cleanup requests.
-    if (committed) await kv.delete(KV.turnPageCleanup, row.sessionId + ":" + row.id).catch(() => {});
+    if (committed) await kv.delete(KV.turnPageCleanup, KV.turnText(row.sessionId, row.id)).catch(() => {});
   } catch {
     await deferTurnPageCleanup(kv, row.sessionId, row.id);
   }
@@ -290,7 +290,7 @@ export async function restoreObservation(
     if (committed !== undefined) await reclaimPages(kv, staged, ref.gen, committed?.turnText?.gen === ref.gen);
     else {
       hooks?.onUnknown?.(staged);
-      await deferTurnPageCleanup(kv, row.sessionId, row.id);
+      await deferTurnPageCleanup(kv, row.sessionId, row.id, { staged: ref.gen, previous: previous?.turnText?.gen });
     }
     if (committed && committed.turnText?.gen === ref.gen) await hooks?.onLostAck?.(committed);
     throw error;

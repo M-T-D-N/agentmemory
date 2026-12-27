@@ -322,7 +322,7 @@ function hookAuthHeaders(endpoint) {
 }
 //#endregion
 //#region src/functions/privacy.ts
-const PRIVATE_TAG_TOKEN_RE = /<private(?=\s|>)[^>]*>|<\/private\s*>/gi;
+const PRIVATE_TAG_TOKEN_RE = /<private(?=\s|>)|<\/private\s*>/gi;
 function redactPrivateBlocks(input) {
 	const tokens = new RegExp(PRIVATE_TAG_TOKEN_RE.source, PRIVATE_TAG_TOKEN_RE.flags);
 	let out = "";
@@ -330,6 +330,11 @@ function redactPrivateBlocks(input) {
 	let depth = 0;
 	for (let match = tokens.exec(input); match; match = tokens.exec(input)) {
 		const closing = match[0].startsWith("</");
+		if (!closing) {
+			const end = input.indexOf(">", tokens.lastIndex);
+			if (end === -1) break;
+			tokens.lastIndex = end + 1;
+		}
 		if (depth === 0) {
 			if (closing) continue;
 			out += input.slice(cursor, match.index);
@@ -370,14 +375,24 @@ function stripPrivateData(input) {
 function stripSecrets(input) {
 	return redactSecrets(input, false);
 }
-function redactSecrets(input, importing) {
-	let result = input.replace(new RegExp(PRIVATE_KEY_BLOCK_RE.source, PRIVATE_KEY_BLOCK_RE.flags), "[REDACTED_SECRET]");
-	result = result.replace(new RegExp(URL_CREDENTIALS_RE.source, URL_CREDENTIALS_RE.flags), "[REDACTED_SECRET]@");
-	result = result.replace(JSON_CREDENTIAL_RE, "$1[REDACTED_SECRET]\"");
-	if (importing) result = result.replace(/\b(?:[\w-]{1,64}[_-])?(?:password|passwd|api[_-]?key|token|secret|credential|auth(?:orization)?)[ \t]*[:=][ \t]*(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|(?:Bearer|Basic)\s+[^\s,;]+|[^\s,;]+)/gi, "[REDACTED_SECRET]").replace(/\b(?:Bearer|Basic)\s+[a-z0-9._~+\/=-]{8,}/gi, "[REDACTED_SECRET]");
+function redactSecrets(input, importing, classify = false) {
+	let text = input;
+	for (let pass = 0; pass < 4; pass++) {
+		const clean = redactPass(text, importing, classify);
+		if (clean === text) return clean;
+		text = clean;
+	}
+	return "[REDACTED_SECRET]";
+}
+function redactPass(input, importing, classify) {
+	const standard = classify ? "[REDACTED_SECRET\0s]" : "[REDACTED_SECRET]";
+	let result = input.replace(new RegExp(PRIVATE_KEY_BLOCK_RE.source, PRIVATE_KEY_BLOCK_RE.flags), standard);
+	result = result.replace(new RegExp(URL_CREDENTIALS_RE.source, URL_CREDENTIALS_RE.flags), standard + "@");
+	result = result.replace(JSON_CREDENTIAL_RE, "$1" + standard + "\"");
+	if (importing) result = result.replace(/\b([\w-]{1,64}[_-])?(?:password|passwd|api[_-]?key|token|secret|credential|auth(?:orization)?)[ \t]*[:=][ \t]*(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|(?:Bearer|Basic)\s+[^\s,;]+|[^\s,;]+)/gi, (_match, qualifier) => classify ? qualifier ? "[REDACTED_SECRET\0q]" : "[REDACTED_SECRET\0b]" : "[REDACTED_SECRET]").replace(/\b(?:Bearer|Basic)\s+[a-z0-9._~+\/=-]{8,}/gi, classify ? "[REDACTED_SECRET\0b]" : "[REDACTED_SECRET]");
 	for (const source of SECRET_PATTERN_SOURCES) {
 		const pattern = new RegExp(source.source, source.flags);
-		result = result.replace(pattern, "[REDACTED_SECRET]");
+		result = result.replace(pattern, standard);
 	}
 	return result;
 }
@@ -426,6 +441,7 @@ function sendOutcome(status, body) {
 const DEFAULT_MAX_BYTES = 5 * 1024 * 1024;
 const MIN_MAX_BYTES = 64 * 1024;
 const MAX_RECORD_BYTES = 256 * 1024;
+const MAX_RETAINED_RECORD_BYTES = 25 * 1024 * 1024;
 const DEFAULT_MAX_AGE_HOURS = 168;
 const LOCK_STALE_MS = 1e4;
 const DRAIN_LOCK_STALE_MS = 12e4;
@@ -454,13 +470,14 @@ function positiveInt(raw, fallback) {
 	return n > 0 ? n : fallback;
 }
 function spoolPolicy(env = process.env) {
-	const maxBytes = Math.max(MIN_MAX_BYTES, positiveInt(env["AGENTMEMORY_CAPTURE_SPOOL_MAX_BYTES"], DEFAULT_MAX_BYTES));
+	const retained = (env.AGENTMEMORY_RETAIN_TURN_TEXT ?? (env === process.env ? readEnvFileValue("AGENTMEMORY_RETAIN_TURN_TEXT") : "")) === "true";
+	const maxBytes = Math.max(MIN_MAX_BYTES, positiveInt(env["AGENTMEMORY_CAPTURE_SPOOL_MAX_BYTES"], retained ? 100 * 1024 * 1024 : DEFAULT_MAX_BYTES));
 	const maxAgeHours = positiveInt(env["AGENTMEMORY_CAPTURE_SPOOL_MAX_AGE_HOURS"], DEFAULT_MAX_AGE_HOURS);
 	return {
 		enabled: env["AGENTMEMORY_CAPTURE_SPOOL"] !== "false",
 		maxBytes,
 		maxAgeMs: maxAgeHours * 36e5,
-		maxRecordBytes: Math.min(MAX_RECORD_BYTES, Math.floor(maxBytes / 4))
+		maxRecordBytes: retained ? Math.min(MAX_RETAINED_RECORD_BYTES, maxBytes) : Math.min(MAX_RECORD_BYTES, Math.floor(maxBytes / 4))
 	};
 }
 function spoolDir(env = process.env) {
@@ -844,9 +861,10 @@ function saveRecoveryCopy(paths, copy, mark, policy, now, replacement) {
 		}) + "\n";
 		return withLock(paths.lock, (locked) => {
 			if (!locked || replacement && !replacement.valid()) return "failed";
-			const available = Math.min(policy.maxRecordBytes, policy.maxBytes - heldBytes(paths));
-			const limit = Math.max(available, replacement?.bytes ?? 0);
-			const line = Buffer.byteLength(full) <= available ? full : copy.compact;
+			const available = policy.maxBytes - heldBytes(paths);
+			const credit = replacement?.bytes ?? 0;
+			const limit = Math.max(credit, Math.min(policy.maxRecordBytes, available + credit));
+			const line = Buffer.byteLength(full) <= Math.min(policy.maxRecordBytes, limit) ? full : copy.compact;
 			if (Buffer.byteLength(line) > limit) return "failed";
 			const fd = openSync(file, "a", 384);
 			try {
@@ -964,6 +982,22 @@ function ownsFile(file, ttl) {
 		}
 	};
 }
+async function waitForDrainLock(paths) {
+	const waiter = paths.drainLock + ".next";
+	const end = Date.now() + DRAIN_LOCK_STALE_MS + 1e3;
+	const reserve = () => tryLock(waiter, DRAIN_LOCK_STALE_MS + 2e3);
+	if (!reserve() && (existsSync(waiter) || !reserve())) return false;
+	const ownsWait = ownsFile(waiter);
+	try {
+		while (Date.now() < end && ownsWait() && fileSize(paths.file) > 0) {
+			if (tryLock(paths.drainLock, DRAIN_LOCK_STALE_MS)) return true;
+			await new Promise((resolve) => setTimeout(resolve, 150));
+		}
+		return false;
+	} finally {
+		if (ownsWait()) releaseLock(waiter);
+	}
+}
 async function drainSpool(url, send, options = {}) {
 	const policy = options.policy ?? spoolPolicy();
 	const result = {
@@ -987,11 +1021,11 @@ async function drainSpool(url, send, options = {}) {
 	try {
 		ensureDir(paths.dir);
 	} catch {}
-	const deadline = Date.now() + Math.min(options.deadlineMs || DRAIN_SEND_WINDOW_MS, DRAIN_SEND_WINDOW_MS);
-	if (!tryLock(paths.drainLock, DRAIN_LOCK_STALE_MS)) return {
+	if (!tryLock(paths.drainLock, DRAIN_LOCK_STALE_MS) && !(options.waitForDrain && await waitForDrainLock(paths))) return {
 		...result,
 		skipped: "locked"
 	};
+	const deadline = Date.now() + Math.min(options.deadlineMs || DRAIN_SEND_WINDOW_MS, DRAIN_SEND_WINDOW_MS);
 	const ownsDrain = ownsFile(paths.drainLock, DRAIN_LOCK_STALE_MS);
 	try {
 		if (options.replayRetained && !sameFile) reconcileSent(url, null, {
@@ -1065,7 +1099,7 @@ async function drainSpool(url, send, options = {}) {
 			let outcome;
 			try {
 				const replacement = {
-					bytes: sameFile ? Math.min(bytes, MAX_RECORD_BYTES) : 0,
+					bytes: sameFile ? Math.min(bytes, MAX_RETAINED_RECORD_BYTES) : 0,
 					valid: () => ownsDrain() && valid()
 				};
 				let limit = policy.maxRecordBytes;
@@ -1237,16 +1271,20 @@ function withEventId(body, host, content, options = {}) {
 		eventId: deriveEventId(body.hookType, body.sessionId, source, content ?? body.data)
 	};
 }
-async function post(body, timeoutMs) {
+function largeTurn(body, encoded) {
+	return Boolean(body.data?.turn_id) && Buffer.byteLength(encoded) > 256 * 1024;
+}
+async function post(body, timeoutMs, encoded = JSON.stringify(body)) {
 	if (transportBlocked()) throw new Error("insecure transport");
 	const res = await fetch(`${REST_URL}/agentmemory/observe`, {
 		redirect: "error",
 		method: "POST",
 		headers: authHeaders(),
-		body: JSON.stringify(body),
-		signal: AbortSignal.timeout(timeoutMs)
+		body: encoded,
+		signal: AbortSignal.timeout(isDrainChild() && largeTurn(body, encoded) ? 25e3 : timeoutMs)
 	});
 	const text = await res.text().catch(() => "");
+	if ((res.status === 413 || text.includes("turn_text_too_large")) && String(body.eventId).startsWith("evc_")) process.stderr.write("[agentmemory] Codex turn omitted: input exceeds the capture limit.\n");
 	const outcome = sendOutcome(res.status, text);
 	let mark = null;
 	if (outcome === "delivered" || outcome === "duplicate") try {
@@ -1272,9 +1310,9 @@ function keepUntilDurable(eventId, body, mark, deadline) {
 	}
 	return requeued;
 }
-function startDrainChild() {
+function startDrainChild(followUp = false) {
 	if (process.env[DRAIN_CHILD_ENV] === "1") return;
-	if (!process.argv[1] || drainInProgress(REST_URL)) return;
+	if (!process.argv[1] || !followUp && drainInProgress(REST_URL)) return;
 	try {
 		const child = spawn(process.execPath, [process.argv[1]], {
 			detached: true,
@@ -1298,11 +1336,22 @@ async function captureObservation(body, timeoutMs) {
 		eventId,
 		...agentId ? { agentId } : {}
 	};
-	const queue = (reason) => appendSpool(REST_URL, eventId, payload, reason).spooled ? "spooled" : "dropped";
+	const queue = (reason) => {
+		if (appendSpool(REST_URL, eventId, payload, reason).spooled) return "spooled";
+		if (eventId.startsWith("evc_")) process.stderr.write("[agentmemory] Codex turn was not delivered or spooled.\n");
+		return "dropped";
+	};
+	const encoded = JSON.stringify(payload);
+	if (largeTurn(payload, encoded) && spoolPolicy().enabled) {
+		if (appendSpool(REST_URL, eventId, payload, "large-turn").spooled) {
+			startDrainChild(true);
+			return "spooled";
+		}
+	}
 	const deadline = Date.now() + timeoutMs;
 	let result;
 	try {
-		result = await post(payload, timeoutMs);
+		result = await post(payload, timeoutMs, encoded);
 	} catch (err) {
 		const name = err instanceof Error ? err.name : "";
 		return queue(name === "TimeoutError" || name === "AbortError" ? "timeout" : "unreachable");
@@ -1324,7 +1373,8 @@ async function runDrainChild() {
 		dir,
 		recovery: { url: REST_URL },
 		maxRecords: DRAIN_MAX_RECORDS,
-		deadlineMs: DRAIN_DEADLINE_MS
+		deadlineMs: DRAIN_DEADLINE_MS,
+		waitForDrain: true
 	}).catch(() => void 0);
 }
 //#endregion

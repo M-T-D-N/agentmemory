@@ -60,16 +60,23 @@ export function withEventId(
   };
 }
 
-async function post(body: Record<string, unknown>, timeoutMs: number): Promise<{ outcome: SendOutcome; mark: SentMark | null; status: number }> {
+function largeTurn(body: Record<string, unknown>, encoded: string): boolean {
+  return Boolean((body.data as { turn_id?: string })?.turn_id) && Buffer.byteLength(encoded) > 256 * 1024;
+}
+
+async function post(body: Record<string, unknown>, timeoutMs: number, encoded = JSON.stringify(body)): Promise<{ outcome: SendOutcome; mark: SentMark | null; status: number }> {
   if (transportBlocked()) throw new Error("insecure transport");
   const res = await fetch(`${REST_URL}/agentmemory/observe`, {
     redirect: "error",
     method: "POST",
     headers: authHeaders(),
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(timeoutMs),
+    body: encoded,
+    signal: AbortSignal.timeout(isDrainChild() && largeTurn(body, encoded) ? 25_000 : timeoutMs),
   });
   const text = await res.text().catch(() => "");
+  if ((res.status === 413 || text.includes("turn_text_too_large")) && String(body.eventId).startsWith("evc_")) {
+    process.stderr.write("[agentmemory] Codex turn omitted: input exceeds the capture limit.\n");
+  }
   const outcome = sendOutcome(res.status, text);
   let mark: SentMark | null = null;
   if (outcome === "delivered" || outcome === "duplicate") {
@@ -95,9 +102,9 @@ function keepUntilDurable(eventId: string, body: Record<string, unknown>, mark: 
   return requeued;
 }
 
-function startDrainChild(): void {
+function startDrainChild(followUp = false): void {
   if (process.env[DRAIN_CHILD_ENV] === "1") return;
-  if (!process.argv[1] || drainInProgress(REST_URL)) return;
+  if (!process.argv[1] || (!followUp && drainInProgress(REST_URL))) return;
   try {
     const child = spawn(process.execPath, [process.argv[1]], {
       detached: true,
@@ -115,11 +122,24 @@ export async function captureObservation(body: ObserveBody, timeoutMs: number): 
   const eventId = body.eventId ?? deriveEventId(body.hookType, body.sessionId, null, body.data);
   const agentId = hookAgentId();
   const payload = { ...body, eventId, ...(agentId ? { agentId } : {}) } as unknown as Record<string, unknown>;
-  const queue = (reason: string): CaptureOutcome => appendSpool(REST_URL, eventId, payload, reason).spooled ? "spooled" : "dropped";
+  const queue = (reason: string): CaptureOutcome => {
+    if (appendSpool(REST_URL, eventId, payload, reason).spooled) return "spooled";
+    if (eventId.startsWith("evc_")) process.stderr.write("[agentmemory] Codex turn was not delivered or spooled.\n");
+    return "dropped";
+  };
+  const encoded = JSON.stringify(payload);
+  if (largeTurn(payload, encoded) && spoolPolicy().enabled) {
+    if (appendSpool(REST_URL, eventId, payload, "large-turn").spooled) {
+      // The current drainer may have claimed its last batch before this append.
+      startDrainChild(true);
+      return "spooled";
+    }
+    // A full spool (or its smaller non-retained limit) need not mean the daemon is down.
+  }
   const deadline = Date.now() + timeoutMs;
   let result: Awaited<ReturnType<typeof post>>;
   try {
-    result = await post(payload, timeoutMs);
+    result = await post(payload, timeoutMs, encoded);
   } catch (err) {
     const name = err instanceof Error ? err.name : "";
     return queue(name === "TimeoutError" || name === "AbortError" ? "timeout" : "unreachable");
@@ -141,7 +161,7 @@ export async function runDrainChild(): Promise<void> {
     await drainSpool(
       REST_URL,
       (record: SpoolRecord) => post({ ...record.body, eventId: record.eventId }, DRAIN_REQUEST_TIMEOUT_MS),
-      { dir, recovery: { url: REST_URL }, maxRecords: DRAIN_MAX_RECORDS, deadlineMs: DRAIN_DEADLINE_MS },
+      { dir, recovery: { url: REST_URL }, maxRecords: DRAIN_MAX_RECORDS, deadlineMs: DRAIN_DEADLINE_MS, waitForDrain: true },
     ).catch(() => undefined);
   }
 }

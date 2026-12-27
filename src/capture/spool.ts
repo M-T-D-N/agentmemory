@@ -17,6 +17,7 @@ import {
   writeSync,
 } from "node:fs";
 import { basename, join, resolve } from "node:path";
+import { readEnvFileValue } from "../secret-store.js";
 import { resolveDataDir } from "../cli-data-dir.js";
 import { scrubRecord } from "../functions/privacy.js";
 
@@ -129,6 +130,7 @@ export interface DrainResult {
 const DEFAULT_MAX_BYTES = 5 * 1024 * 1024;
 const MIN_MAX_BYTES = 64 * 1024;
 const MAX_RECORD_BYTES = 256 * 1024;
+const MAX_RETAINED_RECORD_BYTES = 25 * 1024 * 1024;
 const DEFAULT_MAX_AGE_HOURS = 168;
 const LOCK_STALE_MS = 10_000;
 const DRAIN_LOCK_STALE_MS = 120_000;
@@ -154,13 +156,17 @@ function positiveInt(raw: string | undefined, fallback: number): number {
 }
 
 export function spoolPolicy(env: NodeJS.ProcessEnv = process.env): SpoolPolicy {
-  const maxBytes = Math.max(MIN_MAX_BYTES, positiveInt(env["AGENTMEMORY_CAPTURE_SPOOL_MAX_BYTES"], DEFAULT_MAX_BYTES));
+  const retained = (env.AGENTMEMORY_RETAIN_TURN_TEXT ??
+    (env === process.env ? readEnvFileValue("AGENTMEMORY_RETAIN_TURN_TEXT") : "")) === "true";
+  // A 24 MiB encoded request also needs the spool envelope and a retained delivery copy.
+  const maxBytes = Math.max(MIN_MAX_BYTES, positiveInt(env["AGENTMEMORY_CAPTURE_SPOOL_MAX_BYTES"],
+    retained ? 100 * 1024 * 1024 : DEFAULT_MAX_BYTES));
   const maxAgeHours = positiveInt(env["AGENTMEMORY_CAPTURE_SPOOL_MAX_AGE_HOURS"], DEFAULT_MAX_AGE_HOURS);
   return {
     enabled: env["AGENTMEMORY_CAPTURE_SPOOL"] !== "false",
     maxBytes,
     maxAgeMs: maxAgeHours * 3600_000,
-    maxRecordBytes: Math.min(MAX_RECORD_BYTES, Math.floor(maxBytes / 4)),
+    maxRecordBytes: retained ? Math.min(MAX_RETAINED_RECORD_BYTES, maxBytes) : Math.min(MAX_RECORD_BYTES, Math.floor(maxBytes / 4)),
   };
 }
 
@@ -569,10 +575,11 @@ function saveRecoveryCopy(
     return withLock(paths.lock, (locked) => {
       if (!locked || (replacement && !replacement.valid())) return "failed";
       // A replay may replace its own admitted line. Fresh writes count every claim.
-      const available = Math.min(policy.maxRecordBytes, policy.maxBytes - heldBytes(paths));
-      const limit = Math.max(available, replacement?.bytes ?? 0);
+      const available = policy.maxBytes - heldBytes(paths);
+      const credit = replacement?.bytes ?? 0;
+      const limit = Math.max(credit, Math.min(policy.maxRecordBytes, available + credit));
       // The segment name carries the boot ID even when the line cannot fit it.
-      const line = Buffer.byteLength(full) <= available ? full : copy.compact;
+      const line = Buffer.byteLength(full) <= Math.min(policy.maxRecordBytes, limit) ? full : copy.compact;
       if (Buffer.byteLength(line) > limit) return "failed";
       const fd = openSync(file, "a", 0o600);
       try {
@@ -719,6 +726,26 @@ function ownsFile(file: string, ttl?: number): () => boolean {
   };
 }
 
+// Only detached hooks wait. Coalesce the waiters and release their lock
+// before the next claim, so a later append can always schedule its own turn.
+async function waitForDrainLock(paths: SpoolPaths): Promise<boolean> {
+  const waiter = paths.drainLock + ".next";
+  const end = Date.now() + DRAIN_LOCK_STALE_MS + 1_000;
+  // tryLock removes expired files. Retry acquisition only for that case.
+  const reserve = () => tryLock(waiter, DRAIN_LOCK_STALE_MS + 2_000);
+  if (!reserve() && (existsSync(waiter) || !reserve())) return false;
+  const ownsWait = ownsFile(waiter);
+  try {
+    while (Date.now() < end && ownsWait() && fileSize(paths.file) > 0) {
+      if (tryLock(paths.drainLock, DRAIN_LOCK_STALE_MS)) return true;
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    return false;
+  } finally {
+    if (ownsWait()) releaseLock(waiter);
+  }
+}
+
 export async function drainSpool(
   url: string,
   send: (record: SpoolRecord) => Promise<DrainOutcome | Delivery>,
@@ -727,6 +754,7 @@ export async function drainSpool(
     dir?: string;
     maxRecords?: number;
     deadlineMs?: number;
+    waitForDrain?: boolean;
     replayRetained?: boolean;
     recovery?: { url: string; dir?: string };
     readCaptureStatus?: () => Promise<unknown>;
@@ -745,8 +773,10 @@ export async function drainSpool(
   try {
     ensureDir(paths.dir);
   } catch {}
+  if (!tryLock(paths.drainLock, DRAIN_LOCK_STALE_MS) && !(options.waitForDrain && await waitForDrainLock(paths))) {
+    return { ...result, skipped: "locked" };
+  }
   const deadline = Date.now() + Math.min(options.deadlineMs || DRAIN_SEND_WINDOW_MS, DRAIN_SEND_WINDOW_MS);
-  if (!tryLock(paths.drainLock, DRAIN_LOCK_STALE_MS)) return { ...result, skipped: "locked" };
   const ownsDrain = ownsFile(paths.drainLock, DRAIN_LOCK_STALE_MS);
   try {
     // An HTTP upgrade on the same port shares a queue with the destination's new acknowledgements.
@@ -805,7 +835,11 @@ export async function drainSpool(
       if (!ownsDrain() || !valid()) return changedClaim();
       let outcome: DrainOutcome;
       try {
-        const replacement = { bytes: sameFile ? Math.min(bytes, MAX_RECORD_BYTES) : 0, valid: () => ownsDrain() && valid() };
+        // A smaller current budget must still allow replay of an older admitted line.
+        const replacement = {
+          bytes: sameFile ? Math.min(bytes, MAX_RETAINED_RECORD_BYTES) : 0,
+          valid: () => ownsDrain() && valid(),
+        };
         let limit = policy.maxRecordBytes;
         if (!sameFile) limit = Math.min(limit, policy.maxBytes - heldBytes(target));
         else if (migrating) limit = Math.min(limit, replacement.bytes);

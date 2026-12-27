@@ -552,6 +552,16 @@ export class IndexPersistence {
     });
   }
 
+  // A retained turn must keep its repair marker if its tombstone failed.
+  // Other sessions can still acknowledge their own successful removals.
+  async confirmVectorRemoval(id: string): Promise<void> {
+    await this.logChains.get(id);
+    const pending = this.pendingLog.get(id);
+    if (this.failedOfflineRemovals.has(id) || (pending !== undefined && this.acknowledgedLog.get(id) !== pending)) {
+      throw new Error("Vector removal pending");
+    }
+  }
+
   async flushPendingLog(): Promise<void> {
     await Promise.all([...this.logChains.values()]);
   }

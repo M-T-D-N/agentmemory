@@ -180,8 +180,10 @@ export function registerLessonsFunctions(sdk: IIIClient, kv: StateKV): void {
         const refs = existing?.observationRefs ?? [];
         const addedRefs = data.observationRefs?.filter(ref => !refs.some(old =>
           old.sessionId === ref.sessionId && old.observationId === ref.observationId)) ?? [];
-        const repeated = (sourceIds.length > 0 || !!data.observationRefs?.length) &&
-          !addedRefs.length && sourceIds.every((id) => existing?.sourceIds?.includes(id));
+        // Verifying a known batch adds addresses, not another reinforcement.
+        const repeated = sourceIds.length > 0
+          ? sourceIds.every(id => existing?.sourceIds?.includes(id))
+          : !!data.observationRefs?.length && !addedRefs.length;
         if (existing?.deleted && repeated) {
           return { success: true, action: "unchanged", deleted: true };
         }
@@ -189,7 +191,7 @@ export function registerLessonsFunctions(sdk: IIIClient, kv: StateKV): void {
         if (existing && !existing.deleted) {
           const indexedTextChanged = !!context && !existing.context;
           if (addedRefs.length) existing.observationRefs = [...refs, ...addedRefs];
-          if (repeated && !indexedTextChanged) {
+          if (repeated && !indexedTextChanged && !addedRefs.length) {
             return { success: true, action: "unchanged", lesson: existing };
           }
           if (indexedTextChanged) existing.context = context;

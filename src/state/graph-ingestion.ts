@@ -3,7 +3,7 @@ import type { StateKV } from "./kv.js";
 import { KV } from "./schema.js";
 import { pinGraphState, replaceGraphGeneration } from "./graph-generation.js";
 import { isKeyedLockHeld, withKeyedLock } from "./keyed-mutex.js";
-import { allSources, earlierEnd, expandSources, journalLimit, protectedSources, planSources, validateFullSources } from "./graph-provenance.js";
+import { allSources, digest, earlierEnd, expandSources, journalLimit, protectedSources, planSources, validateFullSources } from "./graph-provenance.js";
 import { hasProtectedPartition, projectKey, projectScoped, validateProject, writeGraph } from "./graph-project.js";
 import { withoutGraphRecovery } from "./graph-consistency.js";
 
@@ -85,6 +85,10 @@ function emptySnapshot(): GraphSnapshot {
 function valid(row: unknown, edge: boolean): row is GraphNode | GraphEdge {
   if (!row || typeof row !== "object") return false;
   const value = row as Record<string, unknown>;
+  const revisions = value.sourceRevisions;
+  if (revisions !== undefined && (!revisions || typeof revisions !== "object" || Array.isArray(revisions) ||
+      Object.entries(revisions).some(([key, version]) => !/^[a-f0-9]{64}$/.test(key) ||
+        !Number.isSafeInteger(version) || version < 1))) return false;
   if (edge && value.closedAt !== undefined && !validStamp(value.closedAt)) return false;
   if (edge && value.validityBound !== undefined && !validStamp(value.validityBound)) return false;
   if (edge && value.legacyClosureOrder !== undefined) {
@@ -282,6 +286,19 @@ export async function persistGraphRecords(
           const oldTs = old?.updatedAt || old?.createdAt;
           const oldParsed = Date.parse(oldTs ?? ""), inParsed = Date.parse(timestamp);
           const full = allSources();
+          // Corrections commute independently of timestamps and metadata. Keep
+          // peer-only evidence, but never union a retracted source back in.
+          const corrected = !!(old?.sourceRevisions || incoming.sourceRevisions);
+          const revisions = corrected ? { ...old?.sourceRevisions } : undefined;
+          let changedRevision = false;
+          if (revisions) {
+            for (const [id, version] of Object.entries(incoming.sourceRevisions ?? {})) {
+              if (version <= (revisions[id] ?? 0)) continue;
+              revisions[id] = version;
+              changedRevision = true;
+            }
+          }
+          const keepSource = (id: string) => !revisions || (revisions[digest(id)] ?? 0) % 2 === 0;
           const priorClosed = item.edge && (old as GraphEdge | null)?.isLatest === false;
           const incomingClosed = item.edge && (incoming as GraphEdge).isLatest === false;
           const newerClosure = incomingClosed && (!priorClosed || closureWins(incoming as GraphEdge, old as GraphEdge));
@@ -292,7 +309,7 @@ export async function persistGraphRecords(
           const closingLww = mode === "lww" && !!old && (newerClosure || tighterBound);
           // Independently reinforced edges can carry new sources without an evidence clock.
           const evidenceOnly = mode === "lww" && !!old && oldParsed >= inParsed &&
-            ((full && item.edge) || (!!incoming.evidenceUpdatedAt && (full || item.edge)));
+            (corrected || (full && item.edge) || (!!incoming.evidenceUpdatedAt && (full || item.edge)));
           if ((mode === "skip" && old) || (mode === "lww" && old && !evidenceOnly && !closingLww && oldParsed >= inParsed)) {
             result[`${count}Skipped`] += 1;
             continue;
@@ -302,13 +319,15 @@ export async function persistGraphRecords(
           if ((options.preserveHistory || options.graphScope === "project") && !allSources() && needsFullHistory(incoming)) {
             throw Error(protectedError);
           }
-          let row = bounded(incoming);
+          const combine = old && !options.edit && (mode === "merge" || mode === "lww") && (full || item.edge || corrected);
+          let row = bounded(revisions && !combine ? { ...incoming, sourceRevisions: revisions,
+            sourceObservationIds: (incoming.sourceObservationIds ?? []).filter(keepSource) } : incoming);
           if (!old && incomingClosed && bound) {
             row = { ...row };
             applyClosure(row as GraphEdge, incoming as GraphEdge, bound);
           }
           let previousIds: string[] | undefined;
-          if (old && !options.edit && (mode === "merge" || mode === "lww") && (full || item.edge)) {
+          if (old && combine) {
             const priorRow = await expandSources(target, old);
             previousIds = priorRow.sourceObservationIds ?? [];
             const expanded = await expandSources(target, incoming);
@@ -327,10 +346,12 @@ export async function persistGraphRecords(
               : refresh ? [...previousIds.filter(id => !refresh.has(id)), ...refresh]
               : [...new Set([...previousIds, ...incomingIds])];
             const base = keepMetadata ? priorRow : expanded;
-            row = bounded({ ...base, sourceObservationIds: ids });
+            row = bounded({ ...base, ...(revisions && { sourceRevisions: revisions }),
+              sourceObservationIds: revisions ? ids.filter(keepSource) : ids });
             // A backup can add evidence after a mesh checkpoint without
             // superseding the receiving peer's newer metadata.
-            const added = full ? ids.length > previous.size : row.sourceObservationIds.some(id => !previous.has(id));
+            const added = changedRevision || (full && !corrected ? ids.length > previous.size :
+              row.sourceObservationIds.some(id => !previous.has(id)));
             if (evidenceOnly && !closingLww && !added) { result[`${count}Skipped`]++; continue; }
             const updatedAt = mode === "lww" ? base.updatedAt : inParsed > oldParsed ? timestamp
               : oldParsed > inParsed ? oldTs : incoming.updatedAt ?? old.updatedAt;

@@ -4,6 +4,7 @@ import { registerGraphFunction } from "../src/functions/graph.js";
 import { registerRememberFunction } from "../src/functions/remember.js";
 import { meshGraphDelta, projectGraph } from "../src/state/graph-project.js";
 import { expandSources } from "../src/state/graph-provenance.js";
+import { persistGraphRecords } from "../src/state/graph-ingestion.js";
 import { KV } from "../src/state/schema.js";
 import type { GraphNode, GraphEdge } from "../src/types.js";
 
@@ -71,6 +72,56 @@ it.each(["bounded", "all"])("includes existing graph rows in mesh after manual e
   } finally {
     vi.useRealTimers();
   }
+});
+
+it.each(["all", "bounded"])("keeps corrected sources across stale peers and explicit reversals in %s", async mode => {
+  const a = await fixture("project", mode);
+  const b = await fixture("project", mode);
+  const sync = async (peer: typeof a, delta: Awaited<ReturnType<typeof meshGraphDelta>>) =>
+    persistGraphRecords(peer.kv, delta.graphNodes, delta.graphEdges, { mode: "lww", graphScope: "project" });
+  await a.apply(put(), "seed");
+  const stale = await meshGraphDelta(a.kv, 0, true, true);
+  await sync(b, stale);
+  const edgeFix = { ...fix, targetKind: "edge", targetId: "e" };
+  await a.apply(fix, "node-fix");
+  await a.apply(edgeFix, "edge-fix");
+  const corrected = await meshGraphDelta(a.kv, 0, true, true);
+  await sync(b, corrected);
+  expect(await sync(b, corrected)).toMatchObject({ nodesWritten: 0, edgesWritten: 0 });
+  await sync(a, await meshGraphDelta(b.kv, 0, true, true));
+  for (const row of [...stale.graphNodes, ...stale.graphEdges]) {
+    row.updatedAt = "2099-01-01";
+    row.sourceObservationIds.push("peer-only");
+  }
+  await sync(b, stale);
+  for (const peer of [a, b]) {
+    const { node, edge } = await peer.read();
+    for (const row of [node, edge]) {
+      expect(row?.sourceObservationIds).not.toContain("2");
+      expect(row?.sourceObservationIds).toContain("4");
+      if (peer === b) expect(row?.sourceObservationIds).toContain("peer-only");
+    }
+  }
+  await a.apply({ ...fix, from: fix.to, to: fix.from }, "undo-node");
+  await a.apply({ ...edgeFix, from: fix.to, to: fix.from }, "undo-edge");
+  await sync(b, await meshGraphDelta(a.kv, 0, true, true));
+  await sync(b, corrected);
+  const { node, edge } = await b.read();
+  for (const row of [node, edge]) {
+    expect(row?.sourceObservationIds).not.toContain("4");
+    expect(row?.sourceObservationIds).toEqual(expect.arrayContaining(["2", "peer-only"]));
+  }
+});
+
+it("rejects malformed source revision records before updating a peer", async () => {
+  const { kv, apply, read } = await fixture();
+  await apply(put(), "seed");
+  const before = await read();
+  const delta = await meshGraphDelta(kv, 0, true, true);
+  delta.graphEdges[0].sourceRevisions = { ["a".repeat(64)]: -1 };
+  await expect(persistGraphRecords(kv, delta.graphNodes, delta.graphEdges,
+    { mode: "lww", graphScope: "project" })).rejects.toThrow();
+  expect(await read()).toEqual(before);
 });
 
 it.each(["bounded","all"])("isolates edit, correction and project purge in %s",async mode=>{

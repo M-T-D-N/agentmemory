@@ -513,7 +513,11 @@ export type GraphNodeType =
 
 export interface GraphSourcePage { ids: string[]; next: string }
 export interface GraphSourceRef { tree?: true; address: string; generation: string; total: number; pages: number; hash: string }
-export interface GraphNode {
+interface GraphSourceEdits {
+  /** Per-source digest counters. Odd removes a link, even explicitly restores it. */
+  sourceRevisions?: Record<string, number>;
+}
+export interface GraphNode extends GraphSourceEdits {
   /** Discovery time for additional evidence, independent of node revisions. */
   evidenceUpdatedAt?: string;
   sourceRef?: GraphSourceRef;
@@ -547,7 +551,7 @@ export type GraphEdgeType =
   | "located_in"
   | "succeeded_by";
 
-export interface GraphEdge {
+export interface GraphEdge extends GraphSourceEdits {
   updatedAt?: string;
   /** Discovery time for additional evidence, never used to order edge revisions. */
   evidenceUpdatedAt?: string;

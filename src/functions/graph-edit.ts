@@ -91,6 +91,13 @@ async function plan(kv: StateKV, data: GraphEdit, refs: ObservationRef[]) {
     if ("name" in row && !allSources()) row.updatedAt = createdAt;
     row.evidenceUpdatedAt = createdAt;
   }
+  function setRemoved(row: Row, id: string, removed: boolean) {
+    const key = digest(id);
+    const revision = row.sourceRevisions?.[key] ?? 0;
+    if ((revision % 2 === 1) === removed) return;
+    if (!Number.isSafeInteger(revision + 1)) throw Error("Source revision limit reached");
+    row.sourceRevisions = { ...row.sourceRevisions, [key]: revision + 1 };
+  }
   if (operation === "reconcile-source") {
     const target = await read<Row>(data.targetKind === "node" ? KV.graphNodes : KV.graphEdges,data.targetId!);
     if (target?.id !== data.targetId || target?.sourceRef && !allSources()) return null;
@@ -99,6 +106,8 @@ async function plan(kv: StateKV, data: GraphEdit, refs: ObservationRef[]) {
     const ids = row.sourceObservationIds;
     if (!ids.includes(refs[0].observationId) || ids.includes(refs[1].observationId)) return null;
     row.sourceObservationIds = ids.map(v=>v===refs[0].observationId ? refs[1].observationId : v);
+    setRemoved(row, refs[0].observationId, true);
+    setRemoved(row, refs[1].observationId, false);
     markEvidenceChange(row);
     if ("name" in row) nodes.push(row);
     else edges.push(row);
@@ -131,6 +140,7 @@ async function plan(kv: StateKV, data: GraphEdit, refs: ObservationRef[]) {
           ("isLatest" in old && old.isLatest===false))) return null;
       const next = old ? await expandSources(kv,old) : row;
       if (old && ids.some(id => !next.sourceObservationIds.includes(id))) markEvidenceChange(next);
+      if (next.sourceRevisions) for (const id of ids) setRemoved(next, id, false);
       next.sourceObservationIds = [...new Set([...next.sourceObservationIds,...ids])];
       // A manual addition must never silently evict another source.
       if (!allSources() && next.sourceObservationIds.length > 32) return null;

@@ -88,6 +88,24 @@ it("takes the consolidation publication lock before reading a locked session", a
   expect(ownership).not.toContain(false);
 });
 
+it.each([true, false])("updates verification without strengthening the same source IDs (deleted: %s)", async deleted => {
+  const { call, kv } = await fixture();
+  const args = { content: input.content, project: input.project, sourceIds: ["o"] };
+  const { lesson } = await call("lesson-save", args);
+  if (deleted) await call("lesson-delete", { lessonId: lesson.id });
+  const result = await call("lesson-save", { ...args, ...input });
+  if (deleted) {
+    expect(result).toMatchObject({ action: "unchanged", deleted: true });
+    expect(await kv.get(KV.lessons, lesson.id)).toMatchObject({ deleted: true });
+  } else {
+    expect(result).toMatchObject({ action: "updated", lesson: {
+      observationRefs: [address], confidence: lesson.confidence, reinforcements: 0,
+    } });
+    expect(await kv.get(KV.lessons, lesson.id)).toMatchObject({ observationRefs: [address] });
+    expect((await call("lesson-save", { ...args, ...input })).action).toBe("unchanged");
+  }
+});
+
 it("does not strengthen or revive a lesson on an observation-only retry", async () => {
   const { call } = await fixture();
   const { lesson } = await call("lesson-save", input);

@@ -698,20 +698,27 @@ async function confirmsModelSpelling(kv: StateKV, prior: GraphNode, name: string
 
 async function reconcileModelSpellings(kv: StateKV, nodes: GraphNode[], resetAt?: string) {
   const functions = new Set(nodes.filter(n => n.type === "function").map(n => n.name));
-  const renamed: GraphNode[] = [];
+  let renamed = 0;
   for (const name of functions) {
     const encoded = escapeXml(name);
-    if (encoded === name || functions.has(encoded)) continue;
-    if (await kv.get(KV.graphNameIndex, nameIndexKey("function", name))) continue;
-    const id = await kv.get<string>(KV.graphNameIndex, nameIndexKey("function", encoded));
-    if (!id) continue;
-    const prior = await kv.get<GraphNode>(KV.graphNodes, id);
-    if (!prior || prior.id !== id || prior.type !== "function" || prior.name !== encoded || prior.stale ||
-        prior.literalName || prior.properties?.source || (resetAt && prior.createdAt < resetAt)) continue;
-    if (await confirmsModelSpelling(kv, prior, name)) renamed.push({ ...prior, name });
+    if (encoded === name || await resolveGraphName(kv, "function", name, resetAt)) continue;
+    // XML attributes may leave the quote that is not the delimiter unescaped.
+    // Consider each spelling once and never choose between distinct owners.
+    const spellings = new Set([encoded, encoded.replaceAll("&apos;", "'"), encoded.replaceAll("&quot;", '"')]);
+    spellings.delete(name);
+    const candidates: GraphNode[] = [];
+    for (const spelling of spellings) {
+      if (functions.has(spelling)) continue;
+      const prior = await resolveGraphName(kv, "function", spelling, resetAt);
+      if (prior && !prior.literalName && !prior.properties?.source) candidates.push(prior);
+    }
+    const prior = candidates[0];
+    if (candidates.length !== 1 || !prior || !await confirmsModelSpelling(kv, prior, name)) continue;
+    // Each rename gets a single-overview journal and an incremental Mesh revision.
+    await persistGraphRecords(kv, [{ ...prior, name, updatedAt: new Date().toISOString() }], []);
+    renamed++;
   }
-  if (renamed.length) await persistGraphRecords(kv, renamed, []);
-  return renamed.length;
+  return renamed;
 }
 
 export async function persistGraphDelta(

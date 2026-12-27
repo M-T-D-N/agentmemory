@@ -176,6 +176,33 @@ describe("mem::graph-extract", () => {
     }
   });
 
+  it.each(["batch", "clock", "apostrophe"])("preserves historical function identity during repair (%s)", async mode => {
+    const { kv, add } = await setup();
+    const names = mode === "batch" ? ["parse<T>", "read<T>"] : [mode === "apostrophe" ? "parse<'T>" : "parse<T>"];
+    const old = observation("old", { narrative: names.join(" "), files: [] });
+    await add(old.sessionId, [old]);
+    await indexObservationSession(kv, old.id, old.sessionId);
+    await markGraphCoverage(kv, old.sessionId, new Set([old.id]), [old], "llm");
+    const legacy: GraphNode[] = names.map((name, i) => ({
+      id: "old" + i, type: "function", name: name.replace("<", "&lt;").replace(">", "&gt;"),
+      sourceObservationIds: [old.id], properties: {}, createdAt: "2025-01-01T00:00:00Z",
+    }));
+    const padding = mode === "batch" ? "x".repeat(5 * 1024 * 1024) : "";
+    await persistGraphDelta(kv, [...legacy, { ...legacy[0], id: "other", name: "other", properties: { padding } }], []);
+    const incoming = names.map((name, i) => ({ ...legacy[i], name, id: "fresh" + i,
+      sourceObservationIds: mode === "apostrophe" ? ["new"] : [old.id] }));
+    await persistGraphDelta(kv, incoming, [], { fromModel: true });
+    for (const [i, name] of names.entries()) {
+      const row = await kv.get<GraphNode>(KV.graphNodes, legacy[i].id);
+      expect(row?.name).toBe(name);
+      expect(await kv.get(KV.graphNameIndex, "function|" + name)).toBe(legacy[i].id);
+      expect(await kv.get(KV.graphNameIndex, "function|" + legacy[i].name)).toBeNull();
+      if (mode === "clock") expect(Date.parse(row!.updatedAt ?? "")).toBeGreaterThan(Date.parse("2025-01-02"));
+    }
+    const snap = await kv.get<GraphSnapshot>(KV.graphSnapshot, "current");
+    expect(snap?.topNodes.find(n => n.id === "other")?.properties.padding === padding).toBe(true);
+  }, 30000);
+
   it.each([5, 9])("R12 repairs one name alongside a %i MiB overview without losing its sample", async mib => {
     const { kv, call, compress, intercept } = await setup();
     await kv.set(KV.observations("s1"), "a", observation("a", { files: [] }));

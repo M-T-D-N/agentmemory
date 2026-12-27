@@ -6,6 +6,7 @@ import {
   clearTurnPages,
   isCaptureKey,
   markCaptureEventDeleted,
+  turnVault,
   type CompletedEvent,
 } from "../capture/event-record.js";
 import { KV } from "../state/schema.js";
@@ -141,6 +142,7 @@ async function preview(kv: StateKV, input: ForgetInput): Promise<Plan> {
           throw Error("archive_conflict");
         const images = [...new Set([obs.imageData, obs.imageRef].filter((x): x is string => !!x))];
         const keys = manifest.rows.map(vault);
+        if (obs.turnText) keys.push(turnVault(session, row.id));
         const hashes: string[] = [];
         for (const key of keys) hashes.push(digest(await kv.get(KV.archiveRows, key)));
         for (const image of images) {
@@ -344,6 +346,13 @@ async function commitForget(
   const decision = { project, session, op, generation: fingerprint };
   for (const k of markers) await kv.set(KV.lifecycle, k, decision);
   const { decrementImageRef, forgetImageHold } = await import("./image-refs.js");
+  if (!whole && targets.some(t => t.kind === "observation")) {
+    const key = sessionVault(project, session);
+    const held = await kv.get<ObservationVault>(KV.archiveRows, key);
+    if (held && !held.metadataInvalidated) {
+      await kv.set(KV.archiveRows, key, { ...held, metadataInvalidated: true });
+    }
+  }
   for (const t of targets) {
     if (t.kind === "observation") {
       if (!whole) await (await forgetInSession(kv, session, t.id)).remove();
@@ -456,7 +465,7 @@ export function guardedForget(
       // The header and archive decision may already be gone after an
       // interrupted delete. Recover the operation before choosing a path.
       const pending = !data.dryRun ? await kv.get<Receipt>(KV.lifecycle, op) : null;
-      const hasArchives = owner && !data.observationIds && !data.memoryId &&
+      const hasArchives = owner && !data.memoryId &&
         await kv.get(KV.archiveRows, sessionVault(owner.project, session));
       if (
         !hasArchives && (!pending || pending.result) &&

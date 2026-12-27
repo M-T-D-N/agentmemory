@@ -939,6 +939,70 @@ function archiveFixture() {
   return { ...tools, move };
 }
 
+it.each(["observation","session"])("keeps retained pages through a legacy missing-ID deletion during %s archive", async kind => {
+  const { kv, move, post, call } = archiveFixture();
+  vi.stubEnv("AGENTMEMORY_REPLAY_GUARD","false");
+  vi.stubEnv("AGENTMEMORY_RETAIN_TURN_TEXT","true");
+  const { observationId: id } = await post();
+  await kv.set(KV.sessions,"s",session);
+  const target = kind === "session" ? "s" : id;
+  const saved = await move(kind,target);
+  expect(saved.success).toBe(true);
+  const keys = await kv.listKeys(KV.turnText("s",id));
+  expect(keys.length).toBeGreaterThan(0);
+  await call("forget",{sessionId:"s",observationIds:[id]});
+  expect(await kv.listKeys(KV.turnText("s",id))).toEqual(keys);
+  const {drainDeletedTurnPages} = await import("../src/capture/event-record.js");
+  await kv.set(KV.turnPageCleanup,"s:"+id,{sessionId:"s",obsId:id});
+  await drainDeletedTurnPages(kv as never);
+  expect(await kv.listKeys(KV.turnText("s",id))).toEqual(keys);
+  expect(await move(kind,target,saved.fingerprint)).toMatchObject({success:true});
+  expect(await kv.listKeys(KV.archiveRows)).toHaveLength(0);
+  await drainDeletedTurnPages(kv as never);
+  expect(await kv.listKeys(KV.turnText("s",id))).toEqual(keys);
+  expect(await kv.listKeys(KV.turnPageCleanup)).toHaveLength(0);
+});
+
+it.each(["true","false"])("never restores forgotten prompt metadata (guard %s)", async guard => {
+  const { kv, move, call } = archiveFixture();
+  vi.stubEnv("AGENTMEMORY_REPLAY_GUARD",guard);
+  await kv.set(KV.sessions,"s",{...session,observationCount:2,title:"forgotten",firstPrompt:"forgotten",summary:"forgotten"});
+  await kv.set(KV.summaries,"s",{sessionId:"s",project:"p",title:"forgotten"});
+  for (const id of ["a","b"]) await kv.set(scope,id,{id,sessionId:"s",title:id==="b"?"forgotten":"safe"});
+  const hidden = await move("observation","a");
+  expect(await call("forget",{sessionId:"s",observationIds:["b"]})).toMatchObject({success:true,deleted:1});
+  expect(await move("observation","a",hidden.fingerprint)).toMatchObject({success:true});
+  expect(JSON.stringify(await kv.get(KV.sessions,"s"))).not.toContain('"forgotten"');
+  expect(await kv.get(KV.summaries,"s")).toBeNull();
+});
+
+it("imports independent summaries with their project and honors a held session", async () => {
+  const { kv, move } = archiveFixture();
+  const { allowsArchive } = await import("../src/functions/lifecycle.js");
+  await kv.set(KV.sessions,"s",session);
+  expect(await move("session","s")).toMatchObject({success:true});
+  const check = (sessionId:string,project:string) => allowsArchive(kv as never, {summaries:[{
+    sessionId, project, createdAt:"2026-01-01", title:"summary", narrative:"text", keyDecisions:[],
+    filesModified:[], concepts:[], observationCount:1,
+  }]});
+  expect(await check("unrelated","p")).toBe(true);
+  expect(await check("s","p")).toBe(false);
+  await kv.set(KV.sessions,"live",{...session,id:"live"});
+  expect(await check("live","different")).toBe(false);
+});
+
+it("rejects an archived relationship when a reimport owns its canonical key", async () => {
+  const { kv, move } = await graphFixture();
+  const { persistGraphRecords } = await import("../src/state/graph-ingestion.js");
+  const edge = await kv.get<import("../src/types.js").GraphEdge>(KV.graphEdges,"e");
+  const hidden = await move("e");
+  expect(hidden.success).toBe(true);
+  await persistGraphRecords(kv,[],[{...edge!,id:"replacement"}]);
+  expect(await move("e",hidden.fingerprint)).toMatchObject({success:false});
+  expect(await kv.get(KV.graphEdges,"e")).toBeNull();
+  expect(await kv.get(KV.graphEdgeKey,"a|b|uses")).toBe("replacement");
+});
+
 it.each(["archive", "forget-plan", "forget"])("PR4-FIX-1 rejects unknown %s fields before dispatch", async route => {
   const { sdk, kv } = setup();
   registerApiTriggers(sdk as never, kv as never);

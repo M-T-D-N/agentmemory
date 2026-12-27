@@ -19,6 +19,7 @@ import { recordAudit } from "./audit.js";
 import { checkArchiveRow, persistGraphRecords } from "../state/graph-ingestion.js";
 import { address, digest, lifecycle, lifecycleLocks, eventAddresses, graphOwnerProject,
   sessionVault, imageVault, type ObservationVault } from "./lifecycle.js";
+import { turnVault } from "../capture/event-record.js";
 import { flushIndexSave, getSearchIndex, indexRecords, vectorIndexRemove } from "./search.js";
 import { readTurnText } from "./observation-source.js";
 
@@ -322,6 +323,15 @@ async function transition(root: StateKV, d: Input, sid: string) {
     for (const item of items) {
       if (item.row.scope !== KV.graphEdges && item.row.scope !== KV.graphEdgeHistory) continue;
       const edge = item.value as GraphEdge;
+      if (item.row.scope === KV.graphEdges && !edge.stale && edge.isLatest !== false) {
+        const keys = [`${edge.sourceNodeId}|${edge.targetNodeId}|${edge.type}`];
+        if (edge.type === "related_to") keys.push(`${edge.targetNodeId}|${edge.sourceNodeId}|${edge.type}`);
+        for (const key of keys) {
+          const canonical = await kv.get<string>(KV.graphEdgeKey, key);
+          const members = await kv.get<{ids:string[]}>(KV.graphMembership, JSON.stringify([KV.graphEdgeKey, key]));
+          if ((canonical && canonical !== edge.id) || members?.ids.some(other => other !== edge.id)) return conflict();
+        }
+      }
       for (const end of [edge.sourceNodeId, edge.targetNodeId]) {
         if (!end) continue;
         const expected = item.row.endpoints?.find(node => node.id === end);
@@ -400,6 +410,9 @@ async function transition(root: StateKV, d: Input, sid: string) {
     for (const { row, value } of items) {
       await kv.set(KV.archiveRows, vault(row), value);
       if (digest(await kv.get(KV.archiveRows, vault(row))) !== row.hash) return conflict();
+      if (row.scope === bucket && (value as CompressedObservation).turnText) {
+        await kv.set(KV.archiveRows, turnVault(sid, row.id), vault(row));
+      }
     }
   }
   if (graph) await applyGraph(false);
@@ -416,7 +429,8 @@ async function transition(root: StateKV, d: Input, sid: string) {
         for (const field of maskedFields) delete next[field];
       } else if (shared) {
         const summary = await kv.get(KV.summaries, sid);
-        if (last && digest(metadata(current)) === digest({}) &&
+        if (last && !shared.metadataInvalidated && current.forgottenAt === shared.header.forgottenAt &&
+            digest(metadata(current)) === digest({}) &&
             (!summary || digest(summary) === digest(shared.summary))) {
           if (!summary && shared.summary) await kv.set(KV.summaries, sid, shared.summary);
           next = { ...current, ...metadata(shared.header) };
@@ -439,6 +453,7 @@ async function transition(root: StateKV, d: Input, sid: string) {
       getSearchIndex().remove(row.id);
       vectorIndexRemove(row.id);
       if (row.scope === bucket) {
+        if (restoring && (value as CompressedObservation).turnText) ownerKeys.push(turnVault(sid, row.id));
         const { imageRefsOf, moveImageOwner } = await import("./image-refs.js");
         for (const ref of imageRefsOf(value as CompressedObservation)) {
           const key = imageVault(vault(row), ref);

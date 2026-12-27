@@ -81,6 +81,7 @@ export interface ObservationVault {
   header: Session;
   summary: unknown;
   holders: string[];
+  metadataInvalidated?: boolean;
 }
 
 export const sessionVault = (project: string, sid: string) => address(project, "metadata", sid);
@@ -108,8 +109,10 @@ export async function allowsArchive(kv: StateKV, data: Partial<ExportData>) {
     }
   }
   for (const summary of data.summaries ?? []) {
-    const p = await owner(summary.sessionId);
-    if (p === undefined || (await blocked(kv, p, summary.sessionId))) return false;
+    const project = await owner(summary.sessionId);
+    const p = summary.project ?? project;
+    if (typeof p !== "string" || (project !== undefined && p !== project) ||
+        await blocked(kv, p, summary.sessionId)) return false;
   }
   for (const [kind, rows] of [
     ["memory", data.memories],

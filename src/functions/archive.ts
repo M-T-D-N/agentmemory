@@ -520,6 +520,12 @@ async function transition(root: StateKV, d: Input, sid: string) {
       const count = (await kv.listKeys(bucket)).length;
       let next = current;
       if (!restoring) {
+        // A resumed session may have new visible metadata after an interrupted
+        // mask. Keep the immutable row copy and refresh only the shared header.
+        if (shared?.holders.includes(id) && !shared.metadataInvalidated &&
+            current.forgottenAt === shared.header.forgottenAt && digest(metadata(current)) !== digest({})) {
+          await kv.set(KV.archiveRows, sharedKey, { ...shared, header: mergeMaskedHeader(shared.header, current) });
+        }
         next = { ...current };
         for (const field of maskedFields) delete next[field];
       } else if (shared) {

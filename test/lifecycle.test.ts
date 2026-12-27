@@ -1382,7 +1382,8 @@ it("R3 masks only private fields when retrying an interrupted observation archiv
   });
   expect(await move("observation", "a")).toMatchObject({ success: false });
   vi.mocked(kv.set).mockImplementation(set);
-  const updated = { ...header, commitShas: ["before", "after"] };
+  const updated = { ...header, commitShas: ["before", "after"],
+    title: "resumed", firstPrompt: "resumed prompt", summary: "current summary" };
   await kv.set(KV.sessions, "s", updated);
   const archived = await move("observation", "a");
   expect(archived).toMatchObject({ success: true });

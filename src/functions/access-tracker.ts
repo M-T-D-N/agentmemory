@@ -4,6 +4,7 @@ import { withKeyedLock } from "../state/keyed-mutex.js";
 import { createHash } from "node:crypto";
 import type { ArchiveManifest, Memory } from "../types.js";
 import { logger } from "../logger.js";
+import { matchesPredecessor } from "../state/memory-utils.js";
 
 const RECENT_CAP = 20;
 
@@ -20,6 +21,14 @@ export async function accessHold(kv: StateKV, id: string) {
 
 export function blocksAccess(hold: ArchiveManifest | null, live?: Memory | null) {
   return !!hold && (hold.phase !== "hidden" || !live || (live.project || "global") === hold.project);
+}
+
+// A pre-binding "global" tag can refer to a memory that was subsequently
+// assigned to a project and archived. Never repair that link onto a new
+// unscoped row occupying the same ID.
+export async function livePredecessor(kv: StateKV, prior: Memory, next: Memory) {
+  return matchesPredecessor(prior, next) &&
+    (next.supersededProjects?.[prior.id] !== "global" || !(await accessHold(kv, prior.id)));
 }
 
 export async function memoryHeld(kv: StateKV, id: string, memory?: Memory) {

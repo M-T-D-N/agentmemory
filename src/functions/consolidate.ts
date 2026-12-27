@@ -11,7 +11,8 @@ import { scanSessionObservations } from "../state/observation-scan.js";
 import { safeAudit } from "./audit.js";
 import { withKeyedLocks } from "../state/keyed-mutex.js";
 import { stableStringify } from "../capture/event-id.js";
-import { bindMemoryLinks, matchesPredecessor, predecessorProjects, supersededAt } from "../state/memory-utils.js";
+import { bindMemoryLinks, linkScope, matchesPredecessor, predecessorProjects, sameMemoryOwner, sharesMemoryScope, supersededAt } from "../state/memory-utils.js";
+import { accessHold, livePredecessor } from "./access-tracker.js";
 import { flushIndexSave, indexMemory, unindexMemory } from "./search.js";
 
 const CONSOLIDATION_SYSTEM = `You are a memory consolidation engine. Given a set of related observations from coding sessions, synthesize them into a single long-term memory.
@@ -86,6 +87,26 @@ function consolidationKey(sources: Source[]): string {
 function sameIds(left: string[] | undefined, right: string[]): boolean {
   const ids = new Set(left);
   return ids.size === right.length && right.every((id) => ids.has(id));
+}
+
+// Unscoped consolidation may change projects. Resolve legacy links against
+// the same locked inventory used to select the head, before that change can
+// make an unrelated occupant of an old ID look like a same-project ancestor.
+async function consolidationChain(kv: StateKV, previous: Memory, memories: Memory[]) {
+  const tags = new Map(Object.entries(predecessorProjects(previous).supersededProjects ?? {}));
+  const supersedes = [previous.id];
+  let byId: Map<string, Memory> | undefined;
+  for (const id of previous.supersedes ?? []) {
+    if (!tags.has(id)) {
+      byId ??= new Map(memories.map(m => [m.id, m]));
+      const old = byId.get(id);
+      if (!old || old.isLatest !== false || await accessHold(kv, id)) continue;
+      if (!sameMemoryOwner(old, previous) && !(previous.parentId === id && sharesMemoryScope(old, previous))) continue;
+      tags.set(id, linkScope(old));
+    }
+    supersedes.push(id);
+  }
+  return { supersedes, supersededProjects: Object.fromEntries(tags) };
 }
 
 export function registerConsolidateFunction(
@@ -206,6 +227,7 @@ export function registerConsolidateFunction(
               const successors = children.get(parent.id)?.filter(child => matchesPredecessor(parent, child));
               if (successors?.length !== 1) continue;
               const child = successors[0];
+              if (!await livePredecessor(kv, parent, child)) continue;
               if (child.title.toLowerCase() !== parent.title.toLowerCase() ||
                   child.version !== (parent.version || 1) + 1 ||
                   !child.supersedes?.includes(parent.id)) continue;
@@ -249,8 +271,7 @@ export function registerConsolidateFunction(
                 recurrence: (previous.recurrence ?? 1) +
                   (obsIds.some((id) => !(previous.sourceObservationIds ?? []).includes(id)) ? 1 : 0),
                 parentId: previous.id,
-                supersedes: [previous.id, ...(previous.supersedes || [])],
-                ...predecessorProjects(previous),
+                ...await consolidationChain(kv, previous, memories),
               }),
               ...(scopedProject !== undefined && { project: scopedProject }),
             };

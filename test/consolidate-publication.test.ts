@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { registerConsolidateFunction } from "../src/functions/consolidate.js";
+import { registerRelationsFunction } from "../src/functions/relations.js";
+import { accessVault } from "../src/functions/access-tracker.js";
 import { KV } from "../src/state/schema.js";
 import { withKeyedLock } from "../src/state/keyed-mutex.js";
 import { safeAudit } from "../src/functions/audit.js";
@@ -28,7 +30,7 @@ function fixture() {
   registerConsolidateFunction(sdk as never, kv as never, { compress } as unknown as MemoryProvider);
   const run = (project = "app", minObservations = 1) => functions.get("mem::consolidate")!({ project, minObservations });
   const memories = () => kv.list<Memory>(KV.memories);
-  return { kv, compress, run, memories };
+  return { kv, compress, run, memories, sdk, functions };
 }
 
 function xml(title: string) {
@@ -59,6 +61,33 @@ function memory(id: string, extra: Partial<Memory> = {}): Memory {
 afterEach(() => vi.useRealTimers());
 
 describe("consolidation publication", () => {
+  it.each(["app", undefined])("preserves a legacy %s ancestor across unscoped consolidation without adopting reused IDs", async project => {
+    const f = fixture();
+    registerRelationsFunction(f.sdk as never, f.kv as never);
+    await seed(f);
+    await f.kv.set(KV.memories, "old", memory("old", { project, isLatest: false }));
+    await f.kv.set(KV.memories, "reused", memory("reused", { project:"other", isLatest:false }));
+    await f.kv.set(KV.memories, "tagged", memory("tagged", { isLatest:false }));
+    await f.kv.set(KV.memories, "held", memory("held", { isLatest: false }));
+    await f.kv.set(KV.archiveRows, accessVault("held"), "arch:f");
+    await f.kv.set(KV.lifecycle, "arch", { fingerprint: "f", project: "other", phase: "hidden" });
+    await f.kv.set(KV.memories, "current", memory("current", {
+      version: 5, parentId: "old", supersedes: ["old", "reused", "tagged", "held"], supersededProjects: { tagged: "other" },
+    }));
+    expect(await f.run("")).toMatchObject({ consolidated: 1 });
+    const latest = (await f.memories()).find(m => m.isLatest)!;
+    expect(latest.project).toBeUndefined();
+    expect(latest.supersededProjects).toMatchObject({ tagged: "other" });
+    expect(latest.supersedes).not.toContain("held");
+    const related = async () => {
+      const result = await f.functions.get("mem::get-related")!({memoryId:latest.id, maxHops:1}) as {results:{memory:Memory}[]};
+      return result.results.map(hit => hit.memory.id).sort();
+    };
+    expect(await related()).toEqual(["current", "old"]);
+    await f.kv.set(KV.memories, "old", memory("old", { project, content: "replacement" }));
+    expect(await related()).toEqual(["current"]);
+  });
+
   it("does not finish an interrupted publication over a restored ID from another project", async () => {
     const f = fixture();
     await seed(f);

@@ -7,6 +7,7 @@ import { addSessionToProjectIndex } from "../state/session-index.js";
 import { indexObservationSession } from "../state/obs-index.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { accessHold } from "./access-tracker.js";
+import { linkScope } from "../state/memory-utils.js";
 import type {
   Memory,
   Session,
@@ -82,7 +83,7 @@ export async function inferMemoryProjects(
             await accessHold(kv, memory.id)) return false;
         // Publish the original namespace and the inferred project together.
         // References in archives must stay valid without rewriting their hashes.
-        await kv.set(KV.memories, memory.id, { ...live, linkScope: live.linkScope || generateId("link"), project: topProject });
+        await kv.set(KV.memories, memory.id, { ...live, linkScope: linkScope(live), project: topProject });
         return true;
       });
       if (!assigned) { skipped++; continue; }

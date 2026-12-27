@@ -11,11 +11,11 @@ import { getSearchResultLayer, isSearchLayer, matchesSearchLayer, type SearchLay
 import { SearchIndex, type SearchIndexRevision } from '../state/search-index.js'
 import { VectorIndex } from '../state/vector-index.js'
 import type { EmbeddingProvider } from '../types.js'
-import { interruptedVersionPaths, matchesPredecessor, memoryToObservation, observationEmbedText, sameMemoryOwner, supersededAt } from '../state/memory-utils.js'
+import { interruptedVersionPaths, memoryToObservation, observationEmbedText, sameMemoryOwner, supersededAt } from '../state/memory-utils.js'
 import { LINK_WINDOW, memoryQuestion, rankLinkedMemories } from "./linked-memories.js";
 import { buildRecallResponse, MAX_RECALL_LIMIT, type RecallFormat } from "./recall-response.js";
 import { buildEvidenceResponse, EVIDENCE_BUDGET_ERROR, invalidEvidenceBudget } from "./recall-evidence.js";
-import { recordAccessBatch } from './access-tracker.js'
+import { accessHold, livePredecessor, recordAccessBatch } from './access-tracker.js'
 import { logger } from "../logger.js";
 import { withoutObservationSource } from "./observation-source.js";
 import { withKeyedLocks, withReentrantKeyedLock } from "../state/keyed-mutex.js";
@@ -687,7 +687,7 @@ async function demoteInterruptedSupersedes(kv: StateKV, paths: Memory[][]): Prom
       for (const expected of path.slice(1)) {
         const next = await kv.get<Memory>(KV.memories, expected.id)
         if (!next?.supersedes?.includes(prior.id) || !sameMemoryOwner(next, expected) ||
-            !matchesPredecessor(prior, next)) return current
+            !await livePredecessor(kv, prior, next)) return current
         prior = next
       }
       if (prior.isLatest === false) return current
@@ -702,8 +702,21 @@ async function demoteInterruptedSupersedes(kv: StateKV, paths: Memory[][]): Prom
   await recordAudit(kv, "heal", "mem::rebuild-keyword-index", demoted, { reason: "interrupted_supersede" }).catch(() => {})
 }
 
-function setAsideInterruptedSupersedes(kv: StateKV, memories: Memory[]): Set<string> {
-  const interrupted = interruptedVersionPaths(memories)
+async function setAsideInterruptedSupersedes(kv: StateKV, memories: Memory[], current = () => true): Promise<Set<string>> {
+  // Exclude ambiguous global links before following any path. Another
+  // successor can still identify the retained version unambiguously.
+  const legacy = new Set<string>()
+  for (const row of memories) {
+    if (!row.supersededProjects || !Array.isArray(row.supersedes)) continue
+    for (const id of row.supersedes) if (row.supersededProjects[id] === "global") legacy.add(id)
+  }
+  const held = new Set<string>()
+  for (const id of legacy) {
+    if (!current()) return new Set()
+    if (await accessHold(kv, id)) held.add(id)
+  }
+  const interrupted = interruptedVersionPaths(memories, held)
+  if (!current()) return new Set()
   const ids = new Set(interrupted.map(path => path[0].id))
   for (const id of ids) unindexMemory(id)
   if (interrupted.length > 0) void demoteInterruptedSupersedes(kv, interrupted)
@@ -759,7 +772,7 @@ async function runKeywordRebuild(
     keywordRetry.memories = true
   } else {
     memoriesLoaded = true
-    const interruptedIds = setAsideInterruptedSupersedes(kv, memories)
+    const interruptedIds = await setAsideInterruptedSupersedes(kv, memories)
     for (const memory of memories) {
       if (memory.isLatest === false || interruptedIds.has(memory.id)) continue
       if (!memory.title || !memory.content) continue
@@ -929,7 +942,8 @@ async function retryKeywordRebuild(kv: StateKV, generation: number): Promise<voi
       const memories = await collectAll<Memory>(kv, KV.memories).catch(() => null)
       if (!current()) return
       if (memories) {
-        const interruptedIds = setAsideInterruptedSupersedes(kv, memories)
+        const interruptedIds = await setAsideInterruptedSupersedes(kv, memories, current)
+        if (!current()) return
         for (const memory of memories) {
           if (memory.isLatest === false || interruptedIds.has(memory.id)) continue
           if (!memory.title || !memory.content || idx.has(memory.id)) continue

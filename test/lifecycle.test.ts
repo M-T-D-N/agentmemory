@@ -1597,6 +1597,117 @@ it.each(["prior","next"])("traverses pre-upgrade scoped adoption with an unscope
   expect(read.results).toContainEqual(expect.objectContaining({memory:expect.objectContaining({id:"m"})}));
 });
 
+it.each([undefined, "p"].flatMap(project => ["same", "different owner", "reused id", "different agent"]
+  .map(scenario => ({ project, scenario }))))(
+  "links a skipped version only to the original copy ($project, $scenario)", async ({ project, scenario }) => {
+    const source = archiveFixture(), target = archiveFixture();
+    for (const f of [source, target]) registerRelationsFunction(f.sdk as never, f.kv as never);
+    const time = "2026-01-01T00:00:00Z";
+    const original = {id:"m", project, title:"Original", content:"first version", type:"fact", version:1,
+      createdAt:time, updatedAt:time, sessionIds:[], concepts:[], files:[], strength:2, isLatest:true};
+    await source.kv.set(KV.memories, "m", {...original});
+    const next = await source.call("evolve", {memoryId:"m", newContent:"second version"});
+    expect(next.success).toBe(true);
+    const retained = {...original, updatedAt:"2026-01-02T00:00:00Z",
+      ...(scenario === "different owner" && {project:"q"}),
+      ...(scenario === "reused id" && {content:"new occupant"}),
+      ...(scenario === "different agent" && {agentId:"unrelated"})};
+    await target.kv.set(KV.memories, "m", retained);
+    const result = await createImporter(target.kv as never)({strategy:"skip", exportData:{
+      version:VERSION, sessions:[], summaries:[], observations:{},
+      memories:await source.kv.list(KV.memories),
+    } as never});
+    expect(result).toMatchObject({success:true});
+    expect(await target.kv.get(KV.memories, "m")).toEqual(retained);
+    const related = await target.call("get-related", {memoryId:next.memory.id, maxHops:1});
+    expect.soft(related.results.map((hit:{memory:{id:string}}) => hit.memory.id)).toEqual(scenario === "same" ? ["m"] : []);
+    await rebuildKeywordIndex(target.kv as never);
+    const {withKeyedLock} = await import("../src/state/keyed-mutex.js");
+    await withKeyedLock("mem:remember", async () => {});
+    expect(await target.kv.get(KV.memories, "m")).toMatchObject({isLatest:scenario !== "same"});
+  },
+);
+
+it("keeps scoped links across edits but not a same-project ID replacement on merge", async () => {
+  const {kv, sdk, call} = archiveFixture();
+  registerRelationsFunction(sdk as never, kv as never);
+  const stamp = "2026-01-01T00:00:00Z";
+  const original = {id:"m", project:"p", title:"Original", content:"first", type:"fact", version:1,
+    createdAt:stamp, updatedAt:stamp, sessionIds:[], concepts:[], files:[], strength:2, isLatest:true};
+  await kv.set(KV.memories, "m", original);
+  await kv.set(KV.memories, "b", {...original, id:"b"});
+  expect(await call("relate", {sourceId:"m", targetId:"b", type:"related"})).toMatchObject({success:true});
+  const next = await call("evolve", {memoryId:"m", newContent:"second"});
+  const linked = async (memoryId:string, other:string) =>
+    (await call("get-related", {memoryId,maxHops:1})).results.some((hit:{memory:{id:string}}) => hit.memory.id === other);
+  const merge = (content:string) => createImporter(kv as never)({strategy:"merge", exportData:{
+    version:VERSION, sessions:[], summaries:[], observations:{}, memories:[{...original,content}],
+  } as never});
+  for (const content of ["first", "replacement"]) {
+    expect(await merge(content)).toMatchObject({success:true});
+    for (const id of ["b", next.memory.id]) {
+      expect.soft(await linked(id, "m")).toBe(content === "first");
+      expect.soft(await linked("m", id)).toBe(content === "first");
+    }
+    expect(await linked(next.memory.id, "b")).toBe(true);
+    await rebuildKeywordIndex(kv as never);
+    const {withKeyedLock} = await import("../src/state/keyed-mutex.js");
+    await withKeyedLock("mem:remember", async () => {});
+    expect.soft(await kv.get(KV.memories, "m")).toMatchObject({isLatest:content !== "first"});
+  }
+});
+
+it.each(["p", "global", undefined])("reads and repairs legacy project-name tags for %s after links become version-specific", async project => {
+  const {kv, sdk, call} = archiveFixture();
+  registerRelationsFunction(sdk as never, kv as never);
+  const stamp = "2026-01-01T00:00:00Z";
+  const row = {project:"p", title:"Existing", content:"first", type:"fact", version:1,
+    createdAt:stamp, updatedAt:stamp, sessionIds:[], concepts:[], files:[], strength:2, isLatest:true};
+  await kv.set(KV.memories, "m", {...row, project, id:"m"});
+  await kv.set(KV.memories, "n", {...row, id:"n", version:2, content:"second",
+    parentId:"m", supersedes:["m"], supersededProjects:{m:project ?? "global"}});
+  expect((await call("get-related", {memoryId:"n",maxHops:1})).results).toMatchObject([{memory:{id:"m"}}]);
+  await rebuildKeywordIndex(kv as never);
+  const {withKeyedLock} = await import("../src/state/keyed-mutex.js");
+  await withKeyedLock("mem:remember", async () => {});
+  expect(await kv.get(KV.memories, "m")).toMatchObject({isLatest:false});
+});
+
+it.each(["heal","rebuild"])("keeps a legacy global tag from demoting a reused unscoped ID via %s",async repair=>{
+  const {kv,sdk,call,move}=archiveFixture();
+  registerRelationsFunction(sdk as never,kv as never);
+  registerDiagnosticsFunction(sdk as never,kv as never);
+  const stamp="2026-01-01T00:00:00Z";
+  const row={title:"Prior",type:"fact",version:1,createdAt:stamp,updatedAt:stamp,
+    sessionIds:[],concepts:[],files:[],strength:2,isLatest:true};
+  await kv.set(KV.memories,"m",{...row,id:"m",project:"p",content:"inferred first",isLatest:false});
+  await kv.set(KV.memories,"n",{...row,id:"n",project:"p",content:"next",version:2,parentId:"m",
+    supersedes:["m"],supersededProjects:{m:"global"}});
+  expect((await move("memory","m")).success).toBe(true);
+  await kv.set(KV.memories,"m",{...row,id:"m",content:"independent"});
+  if (repair==="heal") await call("heal",{categories:["memories"]});
+  else {
+    await rebuildKeywordIndex(kv as never);
+    const {withKeyedLock}=await import("../src/state/keyed-mutex.js");
+    await withKeyedLock("mem:remember",async()=>{});
+  }
+  expect(await kv.get(KV.memories,"m")).toMatchObject({isLatest:true,content:"independent"});
+  expect((await call("get-related",{memoryId:"n",maxHops:1})).results).toEqual([]);
+  // A skip import may retain the unbound copy and add its real successor.
+  // The historical occupant's tag must not hide that second, valid path.
+  const {linkScope}=await import("../src/state/memory-utils.js");
+  const current=await kv.get<import("../src/types.js").Memory>(KV.memories,"m");
+  await kv.set(KV.memories,"z",{...row,id:"z",content:"independent next",version:2,parentId:"m",
+    supersedes:["m"],supersededProjects:{m:linkScope(current!)}});
+  if (repair==="heal") await call("heal",{categories:["memories"]});
+  else {
+    await rebuildKeywordIndex(kv as never);
+    const {withKeyedLock}=await import("../src/state/keyed-mutex.js");
+    await withKeyedLock("mem:remember",async()=>{});
+  }
+  expect(await kv.get(KV.memories,"m")).toMatchObject({isLatest:false,content:"independent"});
+});
+
 it("does not traverse a legacy adoption through a different archived owner", async () => {
   const {kv,sdk,call,move} = archiveFixture();
   registerRelationsFunction(sdk as never,kv as never);

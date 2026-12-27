@@ -1,6 +1,6 @@
 import type { CompressedObservation, Lesson, Memory } from "../types.js";
 import type { StateKV } from "./kv.js";
-import { generateId, KV } from "./schema.js";
+import { fingerprintId, KV } from "./schema.js";
 import { withReentrantKeyedLock } from "./keyed-mutex.js";
 
 const MAX_DATE_MS = 8.64e15;
@@ -57,7 +57,23 @@ export function sameMemoryOwner(a: Memory, b: Memory): boolean {
 }
 
 export function linkScope(memory: Memory): string {
-  return memory.linkScope || memory.project || "global";
+  if (memory.linkScope) return memory.linkScope;
+  // A skip import can retain an independent copy made before the first
+  // link. Identify that version without mutable fields such as isLatest,
+  // updatedAt, imported origin, access counts or cached relationships.
+  // Preserve the unscoped digest when a project is inferred later.
+  return fingerprintId("link", JSON.stringify([
+    memory.id, memory.createdAt, memory.version, memory.parentId, memory.agentId,
+    memory.type, memory.content, memory.sessionIds ?? [],
+    ...(memory.project && memory.project !== "global" ? [memory.project] : []),
+  ]));
+}
+
+export function matchesLinkScope(memory: Memory, tag?: string): boolean {
+  // Older scoped links contain only the project name. An inferred project
+  // must not adopt those links from an unrelated occupant of the same ID.
+  return tag === linkScope(memory) ||
+    (!memory.linkScope && tag === (memory.project || "global"));
 }
 
 // The global namespace isn't a permanent owner. A later project inference
@@ -65,7 +81,7 @@ export function linkScope(memory: Memory): string {
 // Bind before publishing the first reference, under mem:remember.
 export async function bindMemoryLinks<T extends Memory>(kv: StateKV, row: T): Promise<T> {
   if (row.linkScope || (row.project && row.project !== "global")) return row;
-  const bound = { ...row, linkScope: generateId("link") };
+  const bound = { ...row, linkScope: linkScope(row) };
   await kv.set(KV.memories, row.id, bound);
   return bound;
 }
@@ -73,7 +89,7 @@ export async function bindMemoryLinks<T extends Memory>(kv: StateKV, row: T): Pr
 export function matchesPredecessor(prior: Memory, next: Memory): boolean {
   if (!next.supersededProjects || !Object.hasOwn(next.supersededProjects, prior.id))
     return sameMemoryOwner(prior, next);
-  return next.supersededProjects[prior.id] === linkScope(prior) &&
+  return matchesLinkScope(prior, next.supersededProjects[prior.id]) &&
     (prior.agentId || undefined) === (next.agentId || undefined);
 }
 
@@ -81,7 +97,7 @@ export function predecessorProjects(prior: Memory, inherit = true): Pick<Memory,
   const entries: Array<[string, string]> = [[prior.id, linkScope(prior)]];
   if (inherit) {
     for (const id of prior.supersedes ?? []) {
-      // A legacy ancestor never owned its descendant's binding.
+      // A legacy ancestor need not belong to its descendant's project.
       if (prior.supersededProjects && Object.hasOwn(prior.supersededProjects, id))
         entries.push([id, prior.supersededProjects[id]]);
     }
@@ -89,12 +105,13 @@ export function predecessorProjects(prior: Memory, inherit = true): Pick<Memory,
   return { supersededProjects: Object.fromEntries(entries) };
 }
 
-export function interruptedVersionPaths(memories: Memory[]): Memory[][] {
+export function interruptedVersionPaths(memories: Memory[], heldGlobal?: ReadonlySet<string>): Memory[][] {
   const byId = new Map(memories.map(memory => [memory.id, memory]));
   const successors = new Map<string, Memory[]>();
   for (const memory of memories) {
     for (const id of Array.isArray(memory.supersedes) ? memory.supersedes : []) {
       const prior = byId.get(id);
+      if (heldGlobal?.has(id) && memory.supersededProjects?.[id] === "global") continue;
       if (!prior || !matchesPredecessor(prior, memory)) continue;
       const list = successors.get(id);
       if (list) list.push(memory);

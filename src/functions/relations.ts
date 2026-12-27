@@ -1,6 +1,6 @@
 import { TriggerAction, type IIIClient } from "iii-sdk";
 import type { Memory, MemoryRelation } from "../types.js";
-import { bindMemoryLinks, linkScope, memoryToObservation, observationEmbedText, predecessorProjects, sameMemoryOwner, sharesMemoryScope, writeSuccessor } from "../state/memory-utils.js";
+import { bindMemoryLinks, linkScope, matchesLinkScope, memoryToObservation, observationEmbedText, predecessorProjects, sameMemoryOwner, sharesMemoryScope, writeSuccessor } from "../state/memory-utils.js";
 import { memoryTitleFromContent } from "./remember.js";
 import {
   getSearchIndex,
@@ -65,8 +65,8 @@ async function forWrite(kv: StateKV, id: string) {
 function ownsLink({row, reused}: LiveEndpoint, tag?: string): boolean {
   // Before link bindings, unscoped relationships were tagged "global".
   // That alias can only be trusted while the original ID is unambiguous.
-  if (tag === "global") return !reused && (!!row.linkScope || linkScope(row) === "global");
-  return tag === linkScope(row);
+  if (tag === "global") return !reused && (!!row.linkScope || !row.project || row.project === "global");
+  return matchesLinkScope(row, tag);
 }
 
 function ownsVersion(prior: LiveEndpoint, next: LiveEndpoint): boolean {
@@ -235,8 +235,8 @@ export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
           ...predecessorProjects(existing),
           isLatest: true,
         };
-        if (!evolved.project || evolved.project === "global") evolved.linkScope = generateId("link");
-        else delete evolved.linkScope;
+        delete evolved.linkScope;
+        if (!evolved.project || evolved.project === "global") evolved.linkScope = linkScope(evolved);
 
         await writeSuccessor(kv, evolved, existing, now);
         try {

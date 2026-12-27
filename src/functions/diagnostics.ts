@@ -2,7 +2,8 @@ import type { IIIClient } from "iii-sdk";
 import type { StateKV } from "../state/kv.js";
 import { KV } from "../state/schema.js";
 import { withKeyedLock, withKeyedLocks } from "../state/keyed-mutex.js";
-import { matchesPredecessor, sameMemoryOwner } from "../state/memory-utils.js";
+import { sameMemoryOwner } from "../state/memory-utils.js";
+import { livePredecessor } from "./access-tracker.js";
 import { getSearchIndex, vectorIndexRemove, flushIndexSave } from "./search.js";
 import { recordAudit } from "./audit.js";
 import { findOrphanFacets, isFacetStillOrphan } from "./facets.js";
@@ -356,7 +357,7 @@ export function registerDiagnosticsFunction(sdk: IIIClient, kv: StateKV): void {
                 });
                 memoryIssues++;
               }
-              if (prior && matchesPredecessor(prior, memory)) supersededBy.set(sid, memory.id);
+              if (prior && await livePredecessor(kv, prior, memory)) supersededBy.set(sid, memory.id);
             }
           }
         }
@@ -1068,7 +1069,7 @@ export function registerDiagnosticsFunction(sdk: IIIClient, kv: StateKV): void {
           if (memory.supersedes && memory.supersedes.length > 0) {
             for (const sid of memory.supersedes) {
               const prior = byId.get(sid);
-              if (prior && matchesPredecessor(prior, memory)) supersededBy.set(sid, memory.id);
+              if (prior && await livePredecessor(kv, prior, memory)) supersededBy.set(sid, memory.id);
             }
           }
         }
@@ -1090,7 +1091,7 @@ export function registerDiagnosticsFunction(sdk: IIIClient, kv: StateKV): void {
                 const successor = await kv.get<Memory>(KV.memories, successorId);
                 if (!fresh?.isLatest || !successor?.supersedes?.includes(memory.id) ||
                     !sameMemoryOwner(fresh, memory) || !sameMemoryOwner(successor, byId.get(successorId)!) ||
-                    !matchesPredecessor(fresh, successor)) return false;
+                    !await livePredecessor(kv, fresh, successor)) return false;
                 fresh.isLatest = false;
                 fresh.updatedAt = new Date().toISOString();
                 await kv.set(KV.memories, fresh.id, fresh);

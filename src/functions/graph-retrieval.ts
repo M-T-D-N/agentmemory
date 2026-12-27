@@ -1,5 +1,7 @@
 import type { CompressedObservation, GraphNode, GraphEdge, Memory } from "../types.js";
 import { matchesSearchLayer, type SearchLayer, type SearchLayerResolver, type SearchResultLayer } from "../state/search-layer.js";
+import { projectGraph, projectScoped } from "../state/graph-project.js";
+import { querySourcePage, protectedSources, digest } from "../state/graph-provenance.js";
 import { KV } from "../state/schema.js";
 import type { StateKV } from "../state/kv.js";
 import { lookupObservationSession } from "../state/obs-index.js";
@@ -20,7 +22,7 @@ export type GraphObservationAuthorization = (
   read: GraphIndexReader["read"],
 ) => boolean | Promise<boolean>;
 
-export type GraphQueryDiagnostic = { status: string; truncated: boolean; reason?: string };
+export type GraphQueryDiagnostic = { sourceCursor?: string; partial?: boolean; status: string; truncated: boolean; reason?: string };
 
 type Evidence = { observation: CompressedObservation; layer: SearchResultLayer };
 type Path = Array<{ node: GraphNode; edge?: GraphEdge }>;
@@ -32,6 +34,8 @@ const MAX_EVIDENCE = 256;
 const MAX_OPERATIONS = 32;
 const MAX_RESULTS = 32;
 const FINAL_EVIDENCE_READS = 64;
+// Leave space for loading verified owners and the first adjacency scan after discovery.
+const CHUNK_TRAVERSAL_RESERVE = FINAL_EVIDENCE_READS + MAX_START_NODES + MAX_CANDIDATES + 16;
 
 function compareText(a: string, b: string): number { return a === b ? 0 : a < b ? -1 : 1; }
 function nodeNames(node: GraphNode): string[] {
@@ -45,8 +49,8 @@ export class GraphRetrieval {
     private sessionOf?: (id: string) => string | undefined,
   ) {}
 
-  createQuery(authorize?: GraphObservationAuthorization): GraphQuery {
-    return new GraphQuery(this.kv, this.resolveLayer, this.sessionOf, authorize);
+  createQuery(authorize?: GraphObservationAuthorization, project?: string): GraphQuery {
+    return new GraphQuery(this.kv, this.resolveLayer, this.sessionOf, authorize, project);
   }
 
   searchByEntities(...args: Parameters<GraphQuery["searchByEntities"]>): Promise<GraphRetrievalResult[]> {
@@ -68,6 +72,7 @@ export class GraphQuery {
   private states = 0;
   private edges = 0;
   private examinedEvidence = 0;
+  private failedEvidence = new Set<string>();
   private diagnostic: GraphQueryDiagnostic = { status: "idle", truncated: false };
 
   constructor(
@@ -75,12 +80,20 @@ export class GraphQuery {
     private resolveLayer?: SearchLayerResolver,
     private sessionOf?: (id: string) => string | undefined,
     private authorize?: GraphObservationAuthorization,
+    private project?: string,
   ) {}
 
   cancel(): void { this.controller.abort(); this.diagnostic = { ...this.diagnostic, status: "cancelled", truncated: true }; }
   diagnostics(): GraphQueryDiagnostic { return { ...this.diagnostic }; }
 
   private async load(): Promise<GraphIndexReader | null> {
+    if (!this.reader && projectScoped()) {
+      if (!this.project) {
+        this.diagnostic = { status: "missing-project", truncated: true };
+        return null;
+      }
+      this.kv = await projectGraph(this.kv, this.project);
+    }
     this.reader ??= createGraphIndexReader(this.kv, { signal: this.controller.signal }).then(async (reader) => {
       this.controller.signal.throwIfAborted();
       if (!reader) {
@@ -131,8 +144,10 @@ export class GraphQuery {
       let sessionId = this.sessionOf?.(id);
       const layer = this.resolveLayer?.(id, sessionId ?? "");
       if (layer === "lesson" || layer === "insight") return null;
+      let lookupFailed = false;
       if (layer !== "memory") {
-        sessionId ??= await lookupObservationSession({ get: read } as StateKV, id) ?? undefined;
+        sessionId ??= await lookupObservationSession({ get: read } as StateKV, id, { strict: true })
+          .catch(() => { lookupFailed = true; return null; }) ?? undefined;
         if (sessionId) {
           const obs = await read<CompressedObservation>(KV.observations(sessionId), id);
           if (obs?.id === id && obs.sessionId === sessionId) {
@@ -143,11 +158,17 @@ export class GraphQuery {
         }
       }
       const memory = await read<Memory>(KV.memories, id);
-      if (!memory || memory.id !== id || memory.isLatest === false) return null;
+      if (!memory || memory.id !== id || memory.isLatest === false) {
+        if (lookupFailed) this.failedEvidence.add(id);
+        return null;
+      }
       const observation = memoryToObservation(memory);
       if (this.authorize && !await this.authorize(memory, observation.sessionId, read)) return null;
       return { observation, layer: "memory" as const };
-    })().catch(() => null);
+    })().catch(() => {
+      this.failedEvidence.add(id);
+      return null;
+    });
     this.evidence.set(id, pending);
     return pending;
   }
@@ -250,30 +271,165 @@ export class GraphQuery {
     });
   }
 
-  async expandFromChunks(obsIds: string[], maxDepth = 1, maxResults = 10, targetLayer: SearchLayer = "all"): Promise<GraphRetrievalResult[]> {
+  // Paged and pre-cutover owners share the retrieval posting. Once the
+  // provenance pages end, resume the posting independently, skipping paged
+  // nodes so they cannot displace the older inline evidence on every retry.
+  private async inlineOwners(
+    reader: GraphIndexReader, id: string, start: string, skip: (id: string) => boolean | Promise<boolean>, capacity: number,
+    scanLimit = MAX_CANDIDATES, rowLimit = scanLimit,
+  ) {
+    const ids: string[] = [];
+    let cursor = start;
+    const resume = (partial: boolean) => ({ ids, cursor: "~" + encodeURIComponent(cursor), partial });
+    for (let seen = 0; seen < scanLimit && ids.length < capacity;) {
+      // Reserve projections only for the owners already selected. Each
+      // additional match can cost a posting entry, a raw row and a projection.
+      const room = capacity - ids.length;
+      const reserve = CHUNK_TRAVERSAL_RESERVE - room;
+      const available = Math.floor((reader.remainingReads - reserve - 1) / 3);
+      const limit = Math.min(room, scanLimit - seen, rowLimit, available);
+      if (limit <= 0) break;
+      const page = await reader.posting("observation", id, { limit, cursor: cursor || null });
+      if (reader.exhausted) return resume(true);
+      const batch: string[] = [];
+      for (const candidate of page.ids) {
+        // A slot and its page may cost two extra reads before the raw row.
+        if (reader.remainingReads <= reserve + 3) return resume(false);
+        if (await skip(candidate)) continue;
+        rowLimit--;
+        const raw = await reader.read<GraphNode>(KV.graphNodes, candidate).catch(() => undefined);
+        if (raw === undefined || reader.exhausted) {
+          this.controller.signal.throwIfAborted();
+          return resume(true);
+        }
+        if (raw && !raw.sourceRef && raw.sourceObservationIds.includes(id)) batch.push(candidate);
+      }
+      ids.push(...batch);
+      if (!page.cursor) return { ids, cursor: null, partial: false };
+      if (!page.ids.length) break;
+      seen += page.ids.length;
+      cursor = page.cursor;
+    }
+    return resume(false);
+  }
+
+  async expandFromChunks(
+    obsIds: string[], maxDepth = 1, maxResults = 10, targetLayer: SearchLayer = "all", sourceCursor?: string, pageBudget = 1,
+  ): Promise<GraphRetrievalResult[]> {
     if (!obsIds.length || maxResults <= 0) return [];
     const ids = [...new Set(obsIds.slice(0, MAX_START_NODES))];
-    return this.run(JSON.stringify(["chunks", ids, maxDepth, maxResults, targetLayer]), async () => {
+    const pages = Math.min(pageBudget, 3);
+    return this.run(JSON.stringify(["chunks", ids, maxDepth, maxResults, targetLayer, sourceCursor, pages]), async () => {
       const reader = await this.load();
       if (!reader) return [];
       const nodes = new Map<string, GraphNode>();
-      for (const id of ids) {
-        if (!await this.source(reader, id)) continue;
-        const page = await reader.posting("observation", id, { limit: MAX_START_NODES });
-        if (page.cursor) this.truncated();
-        for (const nodeId of page.ids) {
+      const paged = await protectedSources(this.kv);
+      const build = reader.status.buildId + ":" + reader.status.revision;
+      const stamp = () => digest([build, ids]);
+      // null means complete, "" starts an observation, "~" resumes its inline posting.
+      let positions: (string | null)[] = ids.map(() => "");
+      if (sourceCursor) {
+        const [prefix, ...parts] = sourceCursor.split(":");
+        if (stamp() !== prefix || parts.length !== ids.length || (!paged && parts.some(part => part !== "" && part !== "-"))) {
+          throw Error("Invalid chunk source cursor");
+        }
+        positions = parts.map(part => part === "-" ? null : part);
+      }
+      let partial = false;
+      for (const [i, id] of ids.entries()) {
+        const cursor = positions[i];
+        if (cursor === null) continue;
+        let reserve = nodes.size ? CHUNK_TRAVERSAL_RESERVE : FINAL_EVIDENCE_READS;
+        if (reader.remainingReads <= reserve) {
+          partial = true;
+          this.truncated();
+          break;
+        }
+        if (!await this.source(reader, id)) {
+          if (this.failedEvidence.has(id) || reader.exhausted) { partial = true; this.truncated(); }
+          else positions[i] = null;
+          continue;
+        }
+        positions[i] = null;
+        const owners: string[] = [];
+        const verified = new Set<string>();
+        const inline = cursor.startsWith("~");
+        const room = MAX_START_NODES - nodes.size;
+        let previewed = false;
+        if (!paged) {
+          const page = await reader.posting("observation", id, { limit: MAX_START_NODES });
+          if (page.cursor) this.truncated();
+          owners.push(...page.ids);
+        } else if (!inline) {
+          const extra = await querySourcePage({
+            // Skip likely paged rows in the hybrid preview only. An interrupted
+            // publication can leave a stale posting, so the normal scan below
+            // must still check canonical rows before advancing its cursor.
+            reserveInline: pages > 1 && room > 1 ? async likelyPaged => {
+              previewed = true;
+              // A later page can own the entire preview window. Cap raw
+              // lookups separately from the cheaper posting scan.
+              const preview = await this.inlineOwners(reader, id, "", candidate => likelyPaged(candidate).catch(() => {
+                this.controller.signal.throwIfAborted();
+                return false;
+              }), room - 1, MAX_CANDIDATES, MAX_START_NODES);
+              for (const owner of preview.ids) verified.add(owner);
+              if (verified.size) reserve = CHUNK_TRAVERSAL_RESERVE;
+              partial ||= preview.partial;
+              return verified.size;
+            } : undefined,
+            // Reserve traversal reads as soon as this page verifies a start, even mid-page.
+            onVerifiedNode: () => { reserve = CHUNK_TRAVERSAL_RESERVE; },
+            get: async <T>(scope: string, key: string) => {
+              if (reader.remainingReads <= reserve) throw Error("Source read budget reached");
+              const row = await reader.read<T>(scope, key);
+              if (reader.exhausted) throw Error("Source read interrupted");
+              return row;
+            },
+          }, { sourceKind: "observation", sourceId: id, sourceCursor: cursor }, build, room);
+          this.controller.signal.throwIfAborted();
+          positions[i] = extra.sourceCursor ?? null;
+          partial ||= !!extra.partial;
+          if (extra.partial || extra.sourceCursor) this.truncated();
+          for (const owner of extra.sourceOwners ?? []) {
+            if (owner.kind === "node") verified.add(owner.id);
+          }
+          owners.push(...verified);
+        }
+        // An unfinished page can hide an inline starting node. Probe one
+        // posting page without replacing the outstanding provenance cursor.
+        const probe = !previewed && !cursor && positions[i] !== null && owners.length < room;
+        if (paged && (positions[i] === null || probe)) {
+          const start = inline ? decodeURIComponent(cursor.slice(1)) : "";
+          const page = await this.inlineOwners(reader, id, start, candidate => verified.has(candidate), room - owners.length, probe ? MAX_START_NODES : MAX_CANDIDATES);
+          owners.push(...page.ids);
+          if (!probe) positions[i] = page.cursor;
+          partial ||= page.partial;
+          if (page.cursor) this.truncated();
+        }
+        for (const nodeId of owners) {
           const node = await reader.getNode(nodeId);
-          if (node && !node.stale && await this.backed(reader, node)) nodes.set(nodeId, node);
+          if (node && !node.stale && (verified.has(nodeId) || await this.backed(reader, node))) nodes.set(nodeId, node);
           if (nodes.size >= MAX_START_NODES) { this.truncated(); break; }
         }
         if (nodes.size >= MAX_START_NODES) break;
       }
+      const next = (paged || partial || sourceCursor) && positions.some(value => value !== null)
+        ? [stamp(), ...positions.map(value => value ?? "-")].join(":") : undefined;
+      this.diagnostic.sourceCursor = next;
+      this.diagnostic.partial = partial;
       const results = new Map<string, GraphRetrievalResult>();
       const excluded = new Set(ids);
       for (const node of [...nodes.values()].sort((a, b) => compareText(a.id, b.id))) {
         for (const path of await this.traverse(reader, node, maxDepth)) {
           await this.append(reader, path[path.length - 1].node, results, excluded, 0.5 / (path.length + 1), path.length, targetLayer);
         }
+      }
+      // Hybrid recall has no external cursor consumer. Follow empty pages on
+      // this same reader, sharing its read, byte, traversal and time budgets.
+      if (!results.size && pages > 1 && next && next !== sourceCursor && !partial &&
+          !reader.exhausted && reader.remainingReads > CHUNK_TRAVERSAL_RESERVE) {
+        return this.expandFromChunks(ids, maxDepth, maxResults, targetLayer, next, pages - 1);
       }
       const ranked = [...results.values()].sort((a, b) => b.score - a.score);
       return this.finish(reader, ranked.slice(0, maxResults));

@@ -4,11 +4,12 @@ import type { StateKV } from "./kv.js";
 import { KV } from "./schema.js";
 import { afterKeyedLock } from "./keyed-mutex.js";
 import { initializeGraphIndex } from "./graph-retrieval-index.js";
+import { withoutGraphRecovery } from "./graph-consistency.js";
 
 const CONTROL_SCOPE = KV.graphControl;
 const CONTROL_KEY = "generation";
 const GRAPH_SCOPES = new Set<string>([
-  KV.graphNodes, KV.graphEdges, KV.graphEdgeHistory, KV.graphSnapshot,
+  KV.graphSources, KV.graphNodes, KV.graphEdges, KV.graphEdgeHistory, KV.graphSnapshot,
   KV.graphNameIndex, KV.graphEdgeKey, KV.graphNodeDegree, KV.graphMembership, KV.graphCoverage,
   KV.graphRetrievalControl, KV.graphRetrievalData, KV.graphIndexMigration, KV.graphIndexManifest,
 ]);
@@ -17,6 +18,29 @@ const isGraphScope = (scope: string): boolean => GRAPH_SCOPES.has(scope) ||
   (scope.startsWith(KV.graphRetrievalData) && DATA_SHARD_SUFFIX.test(scope.slice(KV.graphRetrievalData.length)));
 const pinned = new AsyncLocalStorage<{ kv: StateKV; generation: string | null }>();
 const views = new WeakMap<StateKV, { target: StateKV; id: string | null }>();
+// Staging releases graph:persist while the importer restores memory owners.
+// A completion on the outgoing graph cannot retire a shared checkpoint yet.
+const replacements = new WeakMap<StateKV, Set<string>>();
+export function graphReplacementPending(kv: StateKV): boolean {
+  return !!replacements.get(views.get(kv)?.target ?? kv)?.size;
+}
+
+// Reset starts a new invalidation boundary. An ordinary replacement inherits
+// that boundary with the graph, independently of the archived rows.
+const resetKey = (root: string) => "cascade-reset:" + root;
+export async function cascadeReset(root: StateKV): Promise<string | undefined> {
+  const generationId = await getGraphGeneration(root);
+  if (generationId === null) return undefined;
+  const reset = await root.get<string>(CONTROL_SCOPE, resetKey(generationId));
+  if (reset == null) return undefined;
+  if (typeof reset !== "string" || !reset) throw new Error("Invalid cascade reset boundary");
+  return reset;
+}
+// Nested project partitions and retrieval indexes create their own views.
+// Track only the namespaces of this unpublished replacement, not its rows.
+const staging = new AsyncLocalStorage<{
+  target: StateKV; root: string; scopes: Set<string>; controlKeys: Set<string>;
+}>();
 type GraphChange = "reset" | "snapshot" | "nodes" | "edges";
 let onGraphChange: ((kind: GraphChange) => Promise<void>) | null = null;
 
@@ -38,7 +62,7 @@ export async function notifyGraphGenerationChange(kv: StateKV, scope: string, ke
   if (afterKeyedLock("graph:viewer-events", () => notifyGraphGenerationChange(kv, scope, key), scope)) return;
   try {
     const current = await generation(kv);
-    if (kind !== "reset" && !scope.endsWith(`:generation:${current}`)) return;
+    if (kind !== "reset" && !generationMatches(scope.slice(scope.lastIndexOf(":generation:") + 12), current)) return;
     await pinned.exit(() => onGraphChange!(kind));
   } catch {
     // Viewer delivery must not turn a committed state write into a failed mutation.
@@ -54,6 +78,10 @@ export async function getGraphGeneration(kv: StateKV): Promise<string | null> {
   if (view) return view.id;
   const context = pinned.getStore();
   return context?.kv === kv ? context.generation : generation(kv);
+}
+
+export function generationMatches(pinned: string | null, root: string | null): boolean {
+  return pinned?.startsWith("project-") ? pinned.endsWith("-" + (root ?? "legacy")) : pinned === root;
 }
 
 export function pinGraphStateGeneration(kv: StateKV, id: string | null): StateKV {
@@ -108,10 +136,20 @@ function graphView(kv: StateKV, id: string | null): StateKV {
           };
         };
       }
-      return (scope: string, ...args: unknown[]) => pinned.run(
-        ctx,
-        () => value.call(target, physicalScope(scope, id), ...args),
-      );
+      return (scope: string, ...args: unknown[]) => {
+        const physical = physicalScope(scope, id);
+        if (property === "set" || property === "update") {
+          const stage = staging.getStore();
+          if (stage?.target === target && generationMatches(id, stage.root)) {
+            if (physical !== scope) stage.scopes.add(physical);
+            const key = args[0];
+            if (scope === CONTROL_SCOPE && typeof key === "string" && key.startsWith("partition:" + stage.root + ":")) {
+              stage.controlKeys.add(key);
+            }
+          }
+        }
+        return pinned.run(ctx, () => value.call(target, physical, ...args));
+      };
     },
   });
   views.set(view, { target: kv, id });
@@ -123,19 +161,76 @@ export async function resetGraphGeneration(kv: StateKV, snapshot: unknown): Prom
   const id = randomUUID();
   await kv.set(physicalScope(KV.graphSnapshot, id), "current", snapshot);
   await initializeGraphIndex(graphView(kv, id), { status: "ready" });
+  await kv.set(CONTROL_SCOPE, resetKey(id), id);
   await kv.set(CONTROL_SCOPE, CONTROL_KEY, id);
 }
 
-export async function replaceGraphGeneration<T>(kv: StateKV, initialize: (fresh: StateKV) => Promise<T>): Promise<T> {
+/** Build an isolated replacement without holding the graph lock across owner writes. */
+export async function prepareGraphGeneration<T>(kv: StateKV, initialize: (fresh: StateKV) => Promise<T>) {
   const pinnedState = await pinGraphState(kv);
   const { target, id: previous } = views.get(pinnedState)!;
   const id = randomUUID();
   const fresh = graphView(target, id);
-  await initializeGraphIndex(fresh, { status: "ready" });
-  const result = await initialize(fresh);
-  // A delayed import cannot replace a reset that happened after it was pinned.
-  if (await generation(target) === previous) {
-    await target.set(CONTROL_SCOPE, CONTROL_KEY, id);
+  const stage = { target, root: id, scopes: new Set<string>(), controlKeys: new Set<string>() };
+  const pending = replacements.get(target) ?? new Set<string>();
+  replacements.set(target, pending);
+  pending.add(id);
+  let finished = false;
+  let discarding = false;
+  async function discard() {
+    pending.delete(id);
+    if (finished) return;
+    // A partial cleanup is retryable, but this generation can never be published.
+    discarding = true;
+    // Drop retrieval controls first so deleting canonical rows cannot
+    // regenerate posting lists in the generation being discarded.
+    const control = (scope: string) => Number(scope.startsWith(KV.graphRetrievalControl + ":generation:"));
+    await withoutGraphRecovery(async () => {
+      for (const scope of [...stage.scopes].sort((a, b) => control(b) - control(a))) {
+        for (const key of await target.listKeys(scope)) await target.delete(scope, key);
+      }
+      for (const key of stage.controlKeys) await target.delete(CONTROL_SCOPE, key);
+    });
+    finished = true;
   }
-  return result;
+  const result = await staging.run(stage, async () => {
+    try {
+      const reset = await cascadeReset(pinnedState);
+      if (reset) {
+        stage.controlKeys.add(resetKey(id));
+        await fresh.set(CONTROL_SCOPE, resetKey(id), reset);
+      }
+      await initializeGraphIndex(fresh, { status: "ready" });
+      return await initialize(fresh);
+    } catch (error) {
+      await discard();
+      throw error;
+    }
+  });
+  const current = async () => await generation(target) === previous;
+  return {
+    result, current, discard,
+    async publish() {
+      // A delayed import cannot replace a reset that happened after it was pinned.
+      if (!await current() || finished || discarding) return false;
+      // A lost acknowledgement may mean the pointer is already live.
+      finished = true;
+      try {
+        await target.set(CONTROL_SCOPE, CONTROL_KEY, id);
+      } finally {
+        pending.delete(id);
+      }
+      return true;
+    },
+  };
+}
+
+export async function replaceGraphGeneration<T>(kv: StateKV, initialize: (fresh: StateKV) => Promise<T>): Promise<T> {
+  const staged = await prepareGraphGeneration(kv, initialize);
+  try {
+    await staged.publish();
+    return staged.result;
+  } finally {
+    await staged.discard();
+  }
 }

@@ -1,10 +1,14 @@
-import { pinGraphState } from "../state/graph-generation.js";
-import { persistGraphRecords, validateGraphRecords } from "../state/graph-ingestion.js";
+import { archiveGraphKey, collectGraphRows, projectScoped } from "../state/graph-project.js";
+import { allSources, protectedSources, exportGraphSources } from "../state/graph-provenance.js";
+import { pinGraphState, prepareGraphGeneration } from "../state/graph-generation.js";
+import { persistGraphRecords, validateGraphImport } from "../state/graph-ingestion.js";
 import { loadAgentScope, MAX_IMPORT_OBS_PER_SESSION } from "../config.js";
 import type { IIIClient } from "iii-sdk";
 import { markCaptureEventDeleted } from "../capture/event-record.js";
 import type {
   Session,
+  GraphNode,
+  GraphEdge,
   CompressedObservation,
   Memory,
   SessionSummary,
@@ -219,9 +223,30 @@ export function registerExportImportFunction(sdk: IIIClient, state: StateKV): vo
 
       const partial = collectionLimit !== undefined || selection !== undefined;
       const collections: Partial<ExportData> = {};
+      const endpoints = new Set<string>();
+      const scopedPage = projectScoped() && collectionLimit !== undefined && isSelected("graphNodes") && isSelected("graphEdges");
+      if (scopedPage) {
+        const edges = await collectGraphRows<GraphEdge>(kv, KV.graphEdges, rows => sliceCollection("graphEdges", rows));
+        for (const edge of edges) {
+          if ("globalGraph" in edge && edge.globalGraph) continue;
+          endpoints.add(archiveGraphKey({ project: edge.project, id: edge.sourceNodeId }));
+          endpoints.add(archiveGraphKey({ project: edge.project, id: edge.targetNodeId }));
+        }
+        if (!budget.fits(edges, "graphEdges")) return refuse("graphEdges");
+        if (edges.length) collections.graphEdges = edges;
+      }
       for (const [field, scope] of EXPORT_COLLECTIONS) {
-        const rows = await collectAll<unknown>(kv, scope);
-        const items = sliceCollection(field, rows);
+        if (scopedPage && field === "graphEdges") continue;
+        const items = field === "graphNodes" || field === "graphEdges"
+          ? await collectGraphRows<GraphNode | GraphEdge>(kv, scope, rows => {
+            const selected = sliceCollection(field, rows);
+            if (!endpoints.size || field !== "graphNodes") return selected;
+            const page = new Set(selected);
+            for (const row of rows) if (endpoints.has(archiveGraphKey(row))) page.add(row);
+            return [...page];
+          })
+          : sliceCollection(field, await collectAll<unknown>(kv, scope));
+        if (field === "graphNodes" || field === "graphEdges") await exportGraphSources(kv, items);
         if (items.length === 0) continue;
         if (!budget.fits(items, field)) return refuse(field);
         (collections as Record<string, unknown>)[field] = items;
@@ -254,6 +279,9 @@ export function registerExportImportFunction(sdk: IIIClient, state: StateKV): vo
         memories,
         summaries,
         profiles: profiles.length > 0 ? profiles : undefined,
+        ...([...(collections.graphNodes ?? []), ...(collections.graphEdges ?? [])].some(row => row.sourceObservationIds?.length > 32)
+          ? { graphProvenance: "all" as const } : {}),
+        ...(projectScoped() && (collections.graphNodes || collections.graphEdges) ? { graphScope: "project" as const } : {}),
         ...collections,
       };
 
@@ -328,7 +356,7 @@ function findUnsaved(
   saved: ExportData,
   live: Partial<Record<keyof ExportData, readonly SavedRow[]>>,
   observations: ReadonlyArray<{ session: Session; obs: CompressedObservation[] }>,
-  graph: { graphNodes: string[]; graphEdges: string[] },
+  graph?: { graphNodes: string[]; graphEdges: string[] },
 ): string | null {
   const keyOf = (row: SavedRow) => row.id ?? row.sessionId ?? row.project;
   const revisionOf = (row: SavedRow) => row.compressedAt ?? row.updatedAt ?? row.createdAt;
@@ -340,9 +368,10 @@ function findUnsaved(
     if (!holdsAll((saved[name as keyof ExportData] ?? []) as SavedRow[], rows)) return name;
   }
   if (!observations.every(({ session, obs }) => holdsAll(saved.observations[session.id] ?? [], obs))) return "observations";
+  if (!graph) return null;
   // A graph row changes whenever something mentions it again, so only new ones count.
   for (const name of ["graphNodes", "graphEdges"] as const) {
-    const held = new Set(saved[name]?.map(({ id }) => id));
+    const held = new Set(saved[name]?.map(archiveGraphKey));
     if (graph[name].some((id) => !held.has(id))) return name;
   }
   return null;
@@ -356,7 +385,12 @@ function findUnsaved(
 // adds the memories and observations that it deletes to `removed`.
 export function createImporter(
   state: StateKV,
-  snapshot?: { checkOnly?: boolean; undo?: ExportData; removed?: Array<Memory | CompressedObservation> },
+  snapshot?: {
+    checkOnly?: boolean;
+    undo?: ExportData;
+    removed?: Array<Memory | CompressedObservation>;
+    stageProjectState?: (root: StateKV) => Promise<void>;
+  },
 ) {
   const ceiling = (max: number) => (snapshot ? Infinity : max);
   return (
@@ -483,8 +517,17 @@ export function createImporter(
           error: `Too many total observations (max ${MAX_TOTAL_OBSERVATIONS})`,
         };
       }
+      const graphOptions = {
+        mode: strategy === "skip" ? "skip" : "merge",
+        graphScope: importData.graphScope,
+        replace: strategy === "replace",
+        preserveHistory: !!snapshot || importData.graphProvenance === "all",
+      } as const;
       try {
-        validateGraphRecords(importData.graphNodes ?? [], importData.graphEdges ?? []);
+        if (strategy === "replace" && ((projectScoped() && (!snapshot || importData.graphScope !== "project")) || await protectedSources(kv) && !allSources())) {
+          return { success: false, error: "Global replace cannot shrink protected graph provenance" };
+        }
+        await validateGraphImport(kv, importData.graphNodes ?? [], importData.graphEdges ?? [], graphOptions);
       } catch (error) {
         return { success: false, error: error instanceof Error ? error.message : String(error) };
       }
@@ -524,6 +567,11 @@ export function createImporter(
         }
         return { success: true };
       }
+
+      const nodes = importData.graphNodes ?? [];
+      const edges = importData.graphEdges ?? [];
+      let publishGraph = () => persistGraphRecords(kv, nodes, edges, graphOptions);
+      let discardGraph: (() => Promise<void>) | undefined;
 
       const writtenSessions: string[] = [];
       const stats = {
@@ -616,7 +664,37 @@ export function createImporter(
               obs: await collectAll<CompressedObservation>(kv, KV.observations(session.id)),
             })))));
           }
+          const revision = kv.memoryRevision;
           const memories = await collectAll<Memory>(kv, KV.memories);
+          const refuse = (collection: string) => ({
+            success: false as const,
+            error: `records (${collection}) were saved or changed while the restore was starting. Nothing was changed. End the active sessions, then try again.`,
+          });
+          const owners = snapshot?.undo && findUnsaved(snapshot.undo, { sessions: existing, memories }, obsBySession);
+          if (owners) return refuse(owners);
+
+          let graphCurrent: (() => Promise<boolean>) | undefined;
+          const stageProjectState = snapshot?.stageProjectState;
+          if (graphOptions.graphScope === "project" && stageProjectState) {
+            // Check the locked owners before allocating a generation. Read
+            // the other stores after staging to catch concurrent additions.
+            try {
+              const staged = await prepareGraphGeneration(kv, async fresh => {
+                const counts = await persistGraphRecords(fresh, nodes, edges, { ...graphOptions, replace: false });
+                await stageProjectState(fresh);
+                return counts;
+              });
+              discardGraph = staged.discard;
+              graphCurrent = staged.current;
+              publishGraph = () => withKeyedLock("graph:persist", async () => {
+                if (!await staged.publish()) throw Error("Graph generation changed during snapshot replacement");
+                return staged.result;
+              });
+            } catch (error) {
+              return { success: false as const, error: error instanceof Error ? error.message : String(error) };
+            }
+          }
+
           const summaries = await collectAll<SessionSummary>(kv, KV.summaries);
           const actions = await kv.list<Action>(KV.actions);
           const actionEdges = await kv.list<ActionEdge>(KV.actionEdges);
@@ -634,17 +712,19 @@ export function createImporter(
           const profiles = await kv.list<ProjectProfile>(KV.profiles);
           const accessLogs = await kv.list<AccessLogExport>(KV.accessLog);
           const unsaved = snapshot?.undo && findUnsaved(snapshot.undo, {
-            sessions: existing, memories, summaries, actions, actionEdges, routines, signals, checkpoints,
+            summaries, actions, actionEdges, routines, signals, checkpoints,
             sentinels, sketches, crystals, facets, lessons, insights,
             semanticMemories: semanticRows, proceduralMemories: proceduralRows, profiles,
-          }, obsBySession, {
-            graphNodes: await kv.listKeys(KV.graphNodes), graphEdges: await kv.listKeys(KV.graphEdges),
+          }, [], {
+            graphNodes: projectScoped() ? (await collectGraphRows<{ id: string }>(kv, KV.graphNodes)).map(archiveGraphKey) : await kv.listKeys(KV.graphNodes),
+            graphEdges: projectScoped() ? (await collectGraphRows<{ id: string }>(kv, KV.graphEdges)).map(archiveGraphKey) : await kv.listKeys(KV.graphEdges),
           });
-          if (unsaved) {
-            return {
-              success: false as const,
-              error: `records (${unsaved}) were saved or changed while the restore was starting. Nothing was changed. End the active sessions, then try again.`,
-            };
+          if (unsaved) return refuse(unsaved);
+          if (graphCurrent) {
+            if (!await graphCurrent()) {
+              return { success: false as const, error: "Graph generation changed during snapshot preparation. Nothing was replaced." };
+            }
+            if ("memoryRevision" in kv && (revision === undefined || revision !== kv.memoryRevision)) return refuse("memories");
           }
           for (const rows of [memories, ...obsBySession.map(({ obs }) => obs)]) {
             for (const row of rows) snapshot?.removed?.push(row);
@@ -794,10 +874,7 @@ export function createImporter(
         );
 
         if (strategy === "replace" || importData.graphNodes || importData.graphEdges) {
-          const graph = await persistGraphRecords(kv, importData.graphNodes ?? [], importData.graphEdges ?? [], {
-            mode: strategy === "skip" ? "skip" : "merge",
-            replace: strategy === "replace",
-          });
+          const graph = await publishGraph();
           stats.skipped += graph.nodesSkipped + graph.edgesSkipped;
         }
         if (importData.semanticMemories) {
@@ -929,6 +1006,9 @@ export function createImporter(
           });
         }
       } finally {
+        await discardGraph?.().catch(error => {
+          logger.warn("Could not fully discard an unpublished graph", { error: String(error) });
+        });
         // Keep slow embeddings behind all restore writes. runChunked settles
         // siblings before throwing, so these lists contain only committed rows.
         if (indexObs.length || indexMems.size) {

@@ -3870,6 +3870,7 @@
       var g = state.graph;
       g.resetSeq++;
       g.rebuildCursor = undefined;
+      g.rebuildGeneration = undefined;
       g.flowHistory = [];
       g.tracePending = false;
       g.requestSeq++;
@@ -5554,8 +5555,13 @@
         // The server works for a limited time per call and continues where it stopped.
         // Short calls keep the number of sessions left up to date.
         do {
-          result = await apiPost('graph/build', Object.assign({ timeBudgetMs: 15000 }, cursor ? { cursor: cursor } : {}), { readErrorBody: true });
-          if (g.resetSeq !== resetSeq) {
+          var request = { timeBudgetMs: 15000 };
+          if (cursor) request.cursor = cursor;
+          if (cursor && g.rebuildGeneration) request.cursorGeneration = g.rebuildGeneration;
+          result = await apiPost('graph/build', request, { readErrorBody: true });
+          if (g.resetSeq !== resetSeq || (result && result.reset)) {
+            g.rebuildCursor = undefined;
+            g.rebuildGeneration = undefined;
             g.rebuildResult = 'The graph was reset. Rebuild to start again.';
             return;
           }
@@ -5566,6 +5572,7 @@
           llmFailed = llmFailed || !!result.llmFailed;
           cursor = result.cursor;
           g.rebuildCursor = cursor;
+          g.rebuildGeneration = result.cursorGeneration;
           if (result.deferred || result.queued) break;
           if (result.truncated) {
             g.rebuildResult = 'Building: ' + result.remainingSessions + ' of ' + result.sessions + ' sessions left…';

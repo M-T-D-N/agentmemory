@@ -1,4 +1,5 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
+import { KV } from "../src/state/schema.js";
 import { readFileSync } from "node:fs";
 import { registerApiTriggers } from "../src/triggers/api.js";
 import { mockKV, mockSdk } from "./helpers/mocks.js";
@@ -12,9 +13,29 @@ describe("api::session::end → event::session::stopped", () => {
     );
   });
 
+  it("pins cooperative stop admission to the session being ended", async () => {
+    vi.stubEnv("GRAPH_EXTRACTION_ENABLED", "true");
+    vi.stubEnv("AGENTMEMORY_GRAPH_YIELD", "true");
+    try {
+      const sdk = mockSdk({ looseTrigger: true });
+      const kv = mockKV();
+      await kv.set(KV.sessions, "a", { id: "a", status: "active" });
+      const send = vi.spyOn(sdk, "trigger");
+      registerApiTriggers(sdk as never, kv as never);
+      await sdk.fns.get("api::session::end")!({ body: { sessionId: "a" }, headers: {}, query_params: {} });
+      const owner = (await kv.get<{ graphInstanceId?: string }>(KV.sessions, "a"))?.graphInstanceId;
+      expect(owner).toBeTruthy();
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({
+        function_id: "event::session::stopped", payload: { sessionId: "a", graphInstanceId: owner },
+      }));
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("event::session::stopped trigger payload includes sessionId", () => {
     expect(api).toMatch(
-      /function_id:\s*"event::session::stopped",\s*payload:\s*\{\s*sessionId\s*\}/,
+      /function_id:\s*"event::session::stopped",\s*payload:\s*\{\s*sessionId,\s*\.\.\.endResult\s*\}/,
     );
   });
 
@@ -47,10 +68,17 @@ describe("graph build cursor over REST", () => {
     sdk.fns.set("mem::graph-build", async (payload: unknown) => { payloads.push(payload); return { success: true }; });
     const post = async (body: object) => (await sdk.fns.get("api::graph-build")!({ body, headers: {}, query_params: {} }) as { status_code: number }).status_code;
     expect(await post({ cursor: "s2" })).toBe(200);
+    expect(await post({ cursor: "s2", cursorGeneration: "legacy" })).toBe(200);
     expect(await post({})).toBe(200);
-    expect(payloads).toEqual([expect.objectContaining({ cursor: "s2" }), expect.not.objectContaining({ cursor: expect.anything() })]);
+    expect(payloads).toEqual([
+      expect.objectContaining({ cursor: "s2" }),
+      expect.objectContaining({ cursor: "s2", cursorGeneration: "legacy" }),
+      expect.not.objectContaining({ cursor: expect.anything() }),
+    ]);
     for (const cursor of [2, "", null]) expect(await post({ cursor })).toBe(400);
-    expect(payloads).toHaveLength(2);
+    for (const cursorGeneration of [2, "", null]) expect(await post({ cursor: "s2", cursorGeneration })).toBe(400);
+    expect(await post({ cursorGeneration: "legacy" })).toBe(400);
+    expect(payloads).toHaveLength(3);
   });
 });
 
@@ -66,6 +94,7 @@ describe("graph build answers over REST", () => {
 
   it("tells a running build, a failed one and one that gave no answer apart", async () => {
     expect((await build(async () => ({ success: false, busy: true }))).status_code).toBe(409);
+    expect((await build(async () => ({ success: false, reset: true }))).status_code).toBe(409);
     expect((await build(async () => ({ success: false, error: "store" }))).status_code).toBe(500);
     const late = await build(async () => { throw Object.assign(new Error("invocation timed out"), { code: "timeout" }); });
     expect(late).toMatchObject({ status_code: 500, body: { error: expect.stringContaining("invocation timed out") } });

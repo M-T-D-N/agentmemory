@@ -6,6 +6,7 @@ import type { Session } from "../types.js";
 import { logger } from "../logger.js";
 import { safeAudit } from "./audit.js";
 import { requestSummaryRefresh } from "./summary-state.js";
+import { graphStopIdentity } from "./graph-resume.js";
 import { clearSessionFinalize } from "./session-finalize.js";
 import {
   isSessionSweepEnabled,
@@ -56,12 +57,13 @@ export function registerSessionSweepFunction(sdk: IIIClient, kv: StateKV): void 
           const abandonedSession = await withKeyedLock(`obs:${candidate.id}`, async () => {
             const current = await kv.get<Session>(KV.sessions, candidate.id);
             if (!isStaleActive(current, cutoff)) return null;
+            const identity = (current.observationCount ?? 0) > 0 ? await graphStopIdentity(kv, current) : {};
             await requestSummaryRefresh(kv, candidate.id);
             await kv.update(KV.sessions, candidate.id, [
               { type: "set", path: "status", value: "abandoned" },
               { type: "set", path: "endedAt", value: new Date().toISOString() },
             ]);
-            return current;
+            return { ...current, ...identity };
           });
           if (!abandonedSession) continue;
           abandonedIds.push(candidate.id);
@@ -70,7 +72,8 @@ export function registerSessionSweepFunction(sdk: IIIClient, kv: StateKV): void 
             void sdk
               .trigger({
                 function_id: "event::session::stopped",
-                payload: { sessionId: candidate.id, skipConsolidation: true },
+                payload: { sessionId: candidate.id, skipConsolidation: true,
+                  ...(abandonedSession.graphInstanceId && { graphInstanceId: abandonedSession.graphInstanceId }) },
                 action: TriggerAction.Void(),
               })
               .catch((err) => {

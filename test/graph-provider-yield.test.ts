@@ -206,6 +206,45 @@ it("PR6-R3-3 reports a recheck to the joining stop and the build without drainin
   expect((await f.coverage("s"))?.observations.second?.llm).toBe(true);
 });
 
+it("persists ordinary initial failures before another direct request can retry", async () => {
+  const { kv } = createGraphIndexState();
+  const run = vi.fn(async () => completed);
+  const q = graphResumeQueue(kv, true, run);
+  stops.push(q.stop);
+  const initial = vi.fn(async () => ({ ...completed, success: false, failedBatches: 1 }));
+  await q.dispatch(waiting("a"), initial);
+  await q.dispatch(waiting("a"), initial);
+  expect(initial).toHaveBeenCalledOnce();
+  expect(await kv.get(KV.graphControl, queueKey)).toEqual([{ ...waiting("a"), notBefore: Date.now() + 5000 }]);
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(run).toHaveBeenCalledOnce();
+});
+
+it.each([true, false])("admits another stop durably while a grant is running (retry %s)", async retry => {
+  const { kv } = createGraphIndexState();
+  const entered = gate(), finish = gate();
+  const run = vi.fn(async () => {
+    entered.release();
+    await finish.ready;
+    return { ...completed, deferred: retry };
+  });
+  const q = graphResumeQueue(kv, true, run);
+  stops.push(q.stop);
+  const active = q.dispatch(waiting("a"));
+  await entered.ready;
+  let admitted = false;
+  const stop = q.dispatch(waiting("b"), undefined, { enqueue: true }).then(() => { admitted = true; });
+  await vi.advanceTimersByTimeAsync(0);
+  const during = await kv.get(KV.graphControl, queueKey);
+  const early = admitted;
+  finish.release();
+  await Promise.all([active, stop]);
+  expect(early).toBe(true);
+  expect(during).toEqual([waiting("a"), waiting("b")]);
+  expect(await kv.get(KV.graphControl, queueKey)).toEqual(retry ? [waiting("b"), waiting("a")] : [waiting("b")]);
+  expect(run).toHaveBeenCalledOnce();
+});
+
 it.each(["initial", "queued"])("PR6-FIX-4 rotates a read failure (%s) behind healthy work", async kind => {
   const { kv } = createGraphIndexState();
   const run = vi.fn(async (_state, entry) => {
@@ -321,6 +360,40 @@ it("PR6-FIX-6 expires a build waiting for the yield lock without a late callback
   expect(result).toMatchObject({ truncated: true, queued: true });
   expect(result.cursor).toBeUndefined();
   expect(fn).toHaveBeenCalledOnce();
+});
+
+it("does not report a completed build when the graph resets during extraction", async () => {
+  const entered = gate(), finish = gate();
+  const f = await setup(provider(vi.fn(async () => {
+    entered.release();
+    await finish.ready;
+    return answer;
+  })));
+  await f.add("a", "first");
+  const build = f.handlers.get("mem::graph-build")!({});
+  await entered.ready;
+  try {
+    await f.handlers.get("mem::graph-reset")!({});
+  } finally {
+    finish.release();
+  }
+  expect(await build).toMatchObject({ success: false, reset: true });
+});
+
+it("restarts a paused build from the first session after a reset in another viewer", async () => {
+  const f = await setup(provider());
+  await f.add("a", "first");
+  await f.add("b", "second");
+  await f.kv.set(KV.graphControl, queueKey, [{ ...await f.grant("b"), notBefore: Date.now() + 5000 }]);
+  const build = f.handlers.get("mem::graph-build")!;
+  const paused = await build({});
+  expect(paused).toMatchObject({ queued: true, cursor: "a" });
+  await f.handlers.get("mem::graph-reset")!({});
+  expect(await f.coverage("a")).toBeNull();
+  const resumed = await build({ cursor: paused.cursor, cursorGeneration: paused.cursorGeneration });
+  expect(resumed).toMatchObject({ success: true, truncated: false });
+  expect((await f.coverage("a"))?.observations.first?.llm).toBe(true);
+  expect((await f.coverage("b"))?.observations.second?.llm).toBe(true);
 });
 
 it("PR6-FIX-7 reports cooling sessions and resumes before the first skipped session", async () => {
@@ -453,6 +526,11 @@ it.each(["transport", "xml", "unknown"])("backs off real %s errors for an hour",
   const f = await setup(provider(fn));
   await f.add("s", "a");
   for (let n = 1; n <= 3; n++) {
+    if (n > 1) {
+      expect(await f.run("s")).toMatchObject({ queued: true, retryAt: Date.now() + 5000 });
+      expect(fn).toHaveBeenCalledTimes(n - 1);
+      vi.setSystemTime(Date.now() + 5000);
+    }
     expect((await f.run("s")).failedBatches).toBe(1);
     expect((await f.coverage("s"))?.observations.a?.failures).toBe(n);
   }
@@ -499,6 +577,37 @@ async function recoveryFixture() {
   const live = () => f.kv.get(KV.sessions, id);
   return { ...f, id, evict, live, summarize, compress };
 }
+
+it("readmits deferred stale work after reset instead of deleting its inputs", async () => {
+  const f = await recoveryFixture();
+  await f.evict();
+  await f.resume();
+  await f.handlers.get("mem::graph-reset")!({});
+  expect(await f.evict()).toMatchObject({ staleSessions: 0 });
+  expect(await f.live()).not.toBeNull();
+  expect(await f.kv.list(KV.observations(f.id))).toHaveLength(2);
+  await f.resume();
+  await f.resume();
+  expect((await f.coverage(f.id))?.observations.b?.llm).toBe(true);
+  expect(await f.evict()).toMatchObject({ staleSessions: 1 });
+});
+
+it.each(["handoff", "admission"])("rejects a stale session stop after reuse during %s", async phase => {
+  const f = await recoveryFixture();
+  const hook = phase === "handoff" ? "event::session::stopped" : "mem::graph-extract";
+  const work = f.handlers.get(hook)!;
+  f.handlers.set(hook, async data => {
+    f.handlers.set(hook, work);
+    await f.kv.set(KV.sessions, f.id, { id: f.id, project: "p" });
+    await f.add(f.id, "replacement");
+    return work(data);
+  });
+  await f.evict();
+  await f.resume();
+  expect(f.compress).not.toHaveBeenCalled();
+  expect(await f.kv.get(KV.graphControl, queueKey)).toBeNull();
+  if (phase === "handoff") expect(f.summarize).not.toHaveBeenCalled();
+});
 
 it("holds stale recovery through deferral, restart and every queued graph batch", async () => {
   const f = await recoveryFixture();

@@ -52,7 +52,12 @@ function consolidationDue(kv: StateKV): Promise<boolean> {
 export function registerEventTriggers(sdk: IIIClient, kv: StateKV): void {
   // Match the worker's queue policy at registration. Both paths still run heuristics.
   const cooperative = isGraphExtractionEnabled() && isGraphYieldEnabled();
-  sdk.registerFunction("event::session::stopped", async (data: { sessionId: string; skipConsolidation?: boolean }) => {
+  sdk.registerFunction("event::session::stopped", async (data: {
+    sessionId: string; skipConsolidation?: boolean; graphInstanceId?: string;
+  }) => {
+    const stale = async () => data.graphInstanceId !== undefined &&
+      (await kv.get<Session>(KV.sessions, data.sessionId))?.graphInstanceId !== data.graphInstanceId;
+    if (await stale()) return { success: false, unchanged: true };
     const summary = await sdk.trigger<typeof data, { unchanged?: boolean } | undefined>({
       function_id: "mem::summarize",
       payload: data,
@@ -67,10 +72,21 @@ export function registerEventTriggers(sdk: IIIClient, kv: StateKV): void {
             error: err instanceof Error ? err.message : String(err),
           }),
         );
+    if (await stale()) return { success: false, unchanged: true };
+    let admissionFailure: { error: unknown } | undefined;
     if (cooperative) {
       // Wait for durable admission, not the provider. A retry of a stop whose
       // summary was already stored must be able to recreate a missing grant.
-      await sdk.trigger({ function_id: "mem::graph-extract", payload: { sessionId: data.sessionId, enqueue: true } });
+      try {
+        await sdk.trigger({ function_id: "mem::graph-extract", payload: {
+          sessionId: data.sessionId, enqueue: true,
+          ...(data.graphInstanceId && { graphInstanceId: data.graphInstanceId }),
+        } });
+      } catch (error) {
+        if (summary?.unchanged === true) throw error;
+        admissionFailure = { error };
+      }
+      if (await stale()) return { success: false, unchanged: true };
     }
     if (summary?.unchanged === true) return summary;
     if (isReflectEnabled()) {
@@ -111,6 +127,7 @@ export function registerEventTriggers(sdk: IIIClient, kv: StateKV): void {
         }
       }
     }
+    if (admissionFailure) throw admissionFailure.error;
     return summary;
   });
   // React to observation count changes and emit a lightweight live event for dashboards/viewer.

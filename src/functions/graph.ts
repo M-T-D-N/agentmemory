@@ -1,6 +1,6 @@
 import { getGraphIndexStatus } from "../state/graph-retrieval-index.js";
 import { backfillPromotedEdges, queryGraphIndex, type IndexedGraphQuery } from "./graph-index-query.js";
-import { isLegacyGraphState, pinGraphState, resetGraphGeneration } from "../state/graph-generation.js";
+import { getGraphGeneration, isLegacyGraphState, pinGraphState, resetGraphGeneration } from "../state/graph-generation.js";
 import type { IIIClient } from "iii-sdk";
 import type {
   GraphNode,
@@ -793,6 +793,7 @@ export interface GraphExtractResult {
 }
 
 export interface GraphBuildResult {
+  reset?: boolean;
   deferred?: boolean;
   queued?: boolean;
   success: boolean;
@@ -811,6 +812,7 @@ export interface GraphBuildResult {
   // from there instead of reading the finished sessions again.
   truncated?: boolean;
   cursor?: string;
+  cursorGeneration?: string;
   llm?: boolean;
   llmFailed?: string;
 }
@@ -979,9 +981,10 @@ export function registerGraphFunction(
 
   const extracting = new Set<string>();
 
-  async function queueOwner(sessionId: string) {
+  async function queueOwner(sessionId: string, expected?: string) {
     return withKeyedLock(`obs:${sessionId}`, async () => {
       const session = await state.get<Session>(KV.sessions, sessionId);
+      if (expected && session?.graphInstanceId !== expected) return null;
       return session ? ensureGraphOwner(state, session) : null;
     });
   }
@@ -1016,21 +1019,21 @@ export function registerGraphFunction(
   const queue = graphResumeQueue(state, cooperative, (kv, entry, single, deadline) =>
     executeSession(entry.sessionId, { batchSize: entry.batchSize, single, deadline }, kv, entry.owner), queueOwner);
 
-  function extractSession(sessionId: string, options: GraphExtractOptions, enqueue = false) {
+  function extractSession(sessionId: string, options: GraphExtractOptions, enqueue = false, owner?: string) {
     if (!cooperative) return executeSession(sessionId, options);
     const size = batchSize(options.batchSize)!;
-    return queue.dispatch({ sessionId, batchSize: size },
+    return queue.dispatch({ sessionId, batchSize: size, owner },
       (pinned, entry) => executeSession(sessionId, { ...options, batchSize: size }, pinned, entry.owner),
       { deadline: options.deadline, enqueue });
   }
 
   sdk.registerFunction("mem::graph-extract",
-    async (data: { observations?: CompressedObservation[]; sessionId?: string; resume?: boolean; enqueue?: boolean }) => {
+    async (data: { observations?: CompressedObservation[]; sessionId?: string; resume?: boolean; enqueue?: boolean; graphInstanceId?: string }) => {
       if (cooperative && data?.resume === true) return queue.dispatch();
       if (Array.isArray(data?.observations) && data.observations.length > 0) {
         return extractAll(await pinGraphState(state), data.observations.map(withCleanFields), { batchSize: batchSize() });
       }
-      if (typeof data?.sessionId === "string" && data.sessionId) return extractSession(data.sessionId, {}, data.enqueue);
+      if (typeof data?.sessionId === "string" && data.sessionId) return extractSession(data.sessionId, {}, data.enqueue, data.graphInstanceId);
       return { success: false, error: "No observations provided" };
     },
   );
@@ -1040,7 +1043,7 @@ export function registerGraphFunction(
   // visited in ID order. When a queued session must wait, a later build
   // resumes before that session even if others have made progress.
   sdk.registerFunction("mem::graph-build",
-    async (data?: { batchSize?: number; budgetMs?: number; cursor?: string }): Promise<GraphBuildResult> => {
+    async (data?: { batchSize?: number; budgetMs?: number; cursor?: string; cursorGeneration?: string }): Promise<GraphBuildResult> => {
       if (building) {
         return { success: false, busy: true, error: "A graph build is already running. Retry when it has finished." };
       }
@@ -1048,11 +1051,16 @@ export function registerGraphFunction(
       try {
         const budgetMs = Math.min(GRAPH_BUILD_BUDGET_MS, data?.budgetMs ?? GRAPH_BUILD_BUDGET_MS);
         const deadline = Date.now() + budgetMs;
+        const generation = await getGraphGeneration(state);
+        const cursorGeneration = generation ?? "legacy";
         const sessions = (await state.list<Session>(KV.sessions))
           .map((session) => session?.id)
           .filter((id) => typeof id === "string" && id.length > 0)
           .sort();
-        const after = data?.cursor;
+        // A viewer can resume before receiving another client's reset event.
+        // Legacy callers can still pass an unqualified session ID.
+        const after = data?.cursorGeneration === undefined || data.cursorGeneration === cursorGeneration
+          ? data?.cursor : undefined;
         const first = after === undefined ? 0 : sessions.filter((id) => id <= after).length;
         let next = first;
         let deferred = false;
@@ -1109,12 +1117,15 @@ export function registerGraphFunction(
           ...total,
           remainingSessions: sessions.length - next + total.busySessions + queuedSessions,
           truncated,
-          ...(truncated && resumeIndex > 0 ? { cursor: sessions[resumeIndex - 1] } : {}),
+          ...(truncated && resumeIndex > 0 ? { cursor: sessions[resumeIndex - 1], cursorGeneration } : {}),
           llm: llmPassEnabled() && !llmFailed && !deferred && !queued,
           ...(deferred && { deferred: true }),
           ...(queued && { queued: true }),
           ...(llmFailed ? { llmFailed } : {}),
         };
+        if (generation !== (await getGraphGeneration(state))) {
+          return { success: false, reset: true, error: error ?? "Graph reset during build. Restart without a cursor." };
+        }
         return error === undefined ? { success: true, ...summary } : { success: false, error, ...summary };
       } finally {
         building = false;

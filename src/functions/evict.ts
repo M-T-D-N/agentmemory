@@ -1,6 +1,7 @@
 import type { IIIClient } from "iii-sdk";
 import { createHash } from "node:crypto";
 import { ensureGraphOwner, graphGrantPending } from "./graph-resume.js";
+import { getGraphGeneration, pinGraphState } from "../state/graph-generation.js";
 import { markCaptureEventDeleted } from "../capture/event-record.js";
 import type {
   Session,
@@ -47,7 +48,7 @@ interface EvictionStats {
   dryRun: boolean;
 }
 
-type RecoveryReceipt = { revision: string; admitted: boolean };
+type RecoveryReceipt = { revision: string; admitted: boolean; generation?: string | null };
 
 function isValidRecoveryResult(result: unknown): boolean {
   if (!result || typeof result !== "object") return false;
@@ -77,13 +78,14 @@ function sessionRevision({
 async function recoverStaleSession(
   sdk: IIIClient,
   sessionId: string,
+  graphInstanceId?: string,
 ): Promise<boolean> {
   try {
     const result = await sdk.trigger({
       function_id: "event::session::stopped",
       // Suppress the per-session consolidation fan-out: eviction runs a
       // single corpus-wide consolidation pass after all recoveries instead.
-      payload: { sessionId, skipConsolidation: true },
+      payload: { sessionId, skipConsolidation: true, ...(graphInstanceId && { graphInstanceId }) },
     });
     if (!isValidRecoveryResult(result)) {
       logger.warn("Stale session recovery failed", {
@@ -195,9 +197,12 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
           // A successful stop may publish its summary well before extraction
           // finishes. Only a receipt for this exact recovery can resume deletion.
           let receipt: RecoveryReceipt | null = null;
+          let generation: string | null | undefined;
           if (cooperative && session.graphInstanceId) {
             try {
+              generation = await getGraphGeneration(kv);
               receipt = await kv.get<RecoveryReceipt>(KV.graphControl, key);
+              if (receipt && receipt.generation !== generation) receipt = { ...receipt, admitted: false };
               if (dryRun && await graphGrantPending(kv, session)) {
                 protectedSessions.add(session.id);
                 continue;
@@ -259,6 +264,7 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
                     const live = await kv.get<Session>(KV.sessions, session.id);
                     if (!live || sessionRevision(live) !== revision || live.graphInstanceId !== instance) return false;
                     instance = await ensureGraphOwner(kv, live);
+                    generation = await getGraphGeneration(kv);
                     await kv.set(KV.graphControl, key, { revision: fingerprint(), admitted: false });
                     return true;
                   }).catch(error => {
@@ -267,7 +273,7 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
                   });
                   if (!prepared) continue;
                 }
-                recovered = await recoverStaleSession(sdk, session.id);
+                recovered = await recoverStaleSession(sdk, session.id, cooperative ? instance : undefined);
                 if (!recovered) continue;
                 recoveredStaleSessions++;
               }
@@ -285,14 +291,16 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
                 if (instance !== current.graphInstanceId && (!recovered || instance !== undefined)) return false;
                 const currentObservations = await kv.list(KV.observations(session.id));
                 if (JSON.stringify(currentObservations) !== observationsRevision) return false;
-                if (cooperative && await graphGrantPending(kv, current)) {
+                const graph = cooperative ? await pinGraphState(kv) : kv;
+                if (cooperative && recovered && generation !== (await getGraphGeneration(graph))) return false;
+                if (cooperative && await graphGrantPending(graph, current)) {
                   if (recovered && (!summarized || !receipt?.admitted)) {
-                    await kv.set(KV.graphControl, key, { revision: fingerprint(), admitted: true });
+                    await kv.set(KV.graphControl, key, { revision: fingerprint(), admitted: true, generation });
                   }
                   return false;
                 }
                 await kv.delete(KV.summaryRepairs, session.id);
-                await kv.delete(KV.graphCoverage, session.id);
+                await graph.delete(KV.graphCoverage, session.id);
                 await kv.delete(KV.sessions, session.id);
                 if (cooperative && (recovered || receipt)) await kv.delete(KV.graphControl, key).catch(() => {});
                 return true;

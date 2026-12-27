@@ -76,6 +76,7 @@ import { SESSION_OWNER_ERROR, sessionOwnerConflict } from "../functions/session-
 import { givenTitle, sessionTitle, summaryTitle } from "../functions/session-title.js";
 import { getSummaryTriggerTimeoutMs, requestSummaryRefresh } from "../functions/summary-state.js";
 import { registerCompressionApi } from "./compression.js";
+import { graphStopIdentity } from "../functions/graph-resume.js";
 import {
   getFinalizeIdleMs,
   isGraphExtractionEnabled,
@@ -1362,12 +1363,13 @@ export function registerApiTriggers(
           await kv.update(KV.sessions, sessionId, updates);
           return "deferred" as const;
         }
+        const identity = await graphStopIdentity(kv, session);
         await requestSummaryRefresh(kv, sessionId);
         await kv.update(KV.sessions, sessionId, [
           { type: "set", path: "endedAt", value: new Date().toISOString() },
           { type: "set", path: "status", value: "completed" },
         ]);
-        return "ended" as const;
+        return identity;
       });
       if (endResult === "conflict") {
         return { status_code: 409, body: { error: SESSION_OWNER_ERROR } };
@@ -1384,7 +1386,7 @@ export function registerApiTriggers(
           },
         };
       }
-      if (endResult !== "ended") {
+      if (typeof endResult === "string") {
         return {
           status_code: 200,
           body: { success: true, ended: false, reason: endResult },
@@ -1395,7 +1397,7 @@ export function registerApiTriggers(
       try {
         void sdk.trigger({
           function_id: "event::session::stopped",
-          payload: { sessionId },
+          payload: { sessionId, ...endResult },
           action: TriggerAction.Void(),
         });
       } catch (err) {
@@ -2606,21 +2608,26 @@ export function registerApiTriggers(
   });
 
   sdk.registerFunction("api::graph-build",
-    async (req: HttpRequest<{ batchSize?: number; timeBudgetMs?: number; cursor?: string }>): Promise<Response> => {
+    async (req: HttpRequest<{ batchSize?: number; timeBudgetMs?: number; cursor?: string; cursorGeneration?: string }>): Promise<Response> => {
       const authErr = checkAuth(req, secret);
       if (authErr) return authErr;
       const cursor = req.body?.cursor;
       if (cursor !== undefined && !asNonEmptyString(cursor)) {
         return { status_code: 400, body: { error: "cursor must be the string that the previous call returned" } };
       }
+      const cursorGeneration = req.body?.cursorGeneration;
+      if (cursorGeneration !== undefined && (!asNonEmptyString(cursorGeneration) || cursor === undefined)) {
+        return { status_code: 400, body: { error: "cursorGeneration requires a cursor and a nonempty string" } };
+      }
       const batchSize = Math.max(1, Math.min(GRAPH_BATCH_MAX_OBSERVATIONS, Math.floor(Number(req.body?.batchSize)) || GRAPH_BATCH_MAX_OBSERVATIONS));
       const budgetMs = Math.max(1000, Math.floor(Number(req.body?.timeBudgetMs)) || GRAPH_BUILD_BUDGET_MS);
       try {
         const result = await sdk.trigger<unknown, GraphBuildResult>({
           function_id: "mem::graph-build",
-          payload: { batchSize, budgetMs, ...(cursor !== undefined ? { cursor } : {}) },
+          payload: { batchSize, budgetMs, ...(cursor !== undefined ? { cursor } : {}),
+            ...(cursorGeneration !== undefined ? { cursorGeneration } : {}) },
         });
-        return { status_code: result?.busy ? 409 : result?.success === false ? 500 : 200, body: result };
+        return { status_code: result?.busy || result?.reset ? 409 : result?.success === false ? 500 : 200, body: result };
       } catch (err) {
         if (isNotRegistered(err)) return graphDisabledResponse();
         return { status_code: 500, body: { success: false, error: `The build gave no result: ${errorText(err)}. What it stored is kept. Call it again to continue.` } };

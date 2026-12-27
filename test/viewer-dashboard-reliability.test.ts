@@ -451,7 +451,7 @@ describe("viewer navigation and shared components", () => {
     )(state, { confirm: () => true }, async (path: string, body: unknown) => {
       sent.push({ path, body });
       return sent.length === 1
-        ? { success: true, [reason]: true, truncated: true, cursor: "s1", remainingSessions: 2 }
+        ? { success: true, [reason]: true, truncated: true, cursor: "s1", cursorGeneration: "legacy", remainingSessions: 2 }
         : { success: true, sessions: 3, truncated: false };
     }, () => {}, () => {});
     await rebuild();
@@ -459,8 +459,23 @@ describe("viewer navigation and shared components", () => {
     expect(state.graph.rebuildResult).toMatch(/paused|waiting/i);
     expect(state.graph.rebuildResult).not.toContain("Built from");
     await rebuild();
-    expect(sent[1]).toEqual({ path: "graph/build", body: { timeBudgetMs: 15000, cursor: "s1" } });
+    expect(sent[1]).toEqual({ path: "graph/build", body: { timeBudgetMs: 15000, cursor: "s1", cursorGeneration: "legacy" } });
     expect(state.graph.rebuildResult).toContain("Built from");
+  });
+
+  it("clears paused progress if the server reports a reset before the viewer sees it", async () => {
+    const sent: unknown[] = [];
+    const state = { graph: { rebuildResult: "", rebuildCursor: "s2", rebuildGeneration: "legacy" } };
+    const rebuild = new Function("state", "window", "apiPost", "renderGraphOverview", "renderGraphView",
+      `var graphRebuilding = false; async ${extractFunction("rebuildGraph")}; return rebuildGraph;`,
+    )(state, { confirm: () => true }, async (_path: string, body: unknown) => {
+      sent.push(body);
+      return { success: false, reset: true };
+    }, () => {}, () => {});
+    await rebuild();
+    expect(state.graph.rebuildResult).toContain("reset");
+    await rebuild();
+    expect(sent).toEqual([{ timeBudgetMs: 15000, cursor: "s2", cursorGeneration: "legacy" }, { timeBudgetMs: 15000 }]);
   });
 
   it("Rebuild Graph follows the cursor to the end, also through calls that only read finished sessions", async () => {

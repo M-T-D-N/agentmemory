@@ -162,6 +162,7 @@ export function parseGraphifyGraph(
     const node: GraphNode = {
       id: generateId("gn"),
       type: mapNodeType(n.file_type, label),
+      graphOrigin: "graphify",
       name: label,
       properties,
       sourceObservationIds: [],

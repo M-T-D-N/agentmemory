@@ -5547,12 +5547,13 @@
       var g = state.graph;
       g.rebuildResult = 'Building from stored observations…';
       renderGraphOverview();
-      var nodes = 0, edges = 0, busy = 0, llmFailed = false, cursor, result;
+      var nodes = 0, edges = 0, busy = 0, llmFailed = false, partialModel = false, cursor, result;
       try {
         // The server works for a limited time per call and continues where it stopped.
         // Short calls keep the number of sessions left up to date.
         do {
           result = await apiPost('graph/build', Object.assign({ timeBudgetMs: 15000 }, cursor ? { cursor: cursor } : {}), { readErrorBody: true });
+          if (result && result.partialModelBatches > 0) partialModel = true;
           if (!result || !result.success) break;
           nodes += result.nodes || 0;
           edges += result.edges || 0;
@@ -5571,8 +5572,9 @@
         } else {
           g.rebuildResult = 'Built from ' + (result.sessions || 0) + ' sessions: ' + nodes + ' nodes and ' + edges + ' relations extracted.' +
             (busy ? ' ' + busy + ' sessions were already being extracted. Build again later to check them.' : '') +
-            (llmFailed ? ' Some LLM calls failed, so those observations have file and concept links only. Check the server log.' : '');
+            (llmFailed ? ' Some LLM calls failed validation or could not finish. Check the server log.' : '');
         }
+        if (partialModel) g.rebuildResult += ' Valid model records were saved from partially accepted batches.';
       } finally {
         graphRebuilding = false;
         renderGraphView();

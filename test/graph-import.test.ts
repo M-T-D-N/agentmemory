@@ -105,6 +105,7 @@ describe("parseGraphifyGraph", () => {
     // provenance kept on every imported node
     for (const n of parsed.nodes) {
       expect(n.properties.source).toBe("graphify");
+      expect(n.graphOrigin).toBe("graphify");
     }
     expect(byName.get("extract")!.properties.sourceFile).toBe("extract.py");
   });

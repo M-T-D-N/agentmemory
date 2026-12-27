@@ -274,10 +274,13 @@ export function boundRecordSources<R extends object>(record: R): R {
   return { ...record, sourceObservationIds: boundSources([], sources as string[]) };
 }
 
-// Graphify stamps imported symbols with this value. Model XML can also
-// carry a free-form "source" property, which alone is not an import marker.
-function isGraphifyNode(node: GraphNode): boolean {
-  return node.properties?.source === "graphify";
+// Old exact-name merges could overwrite the source label. Treat remaining
+// importer fields as a reason to keep the original identity on legacy rows.
+function protectImportedSpelling(node: GraphNode): boolean {
+  if (node.graphOrigin) return node.graphOrigin === "graphify";
+  const p = node.properties;
+  return p?.source === "graphify" || typeof p?.sourceFile === "string" ||
+    typeof p?.fileType === "string" || p?.community !== undefined;
 }
 
 function mergeNode(
@@ -449,7 +452,8 @@ function parseGraphXml(
       const key = parseAttrs(match[1])?.key;
       if (key) properties[key] = decodeXmlText(match[2]);
     }
-    const declaration = { id: generateId("gn"), type, name, properties, sourceObservationIds, createdAt: now };
+    const declaration: GraphNode = { id: generateId("gn"), type, name, graphOrigin: "model",
+      properties, sourceObservationIds, createdAt: now };
     declarations.push(declaration);
     nodes.push(declaration);
   };
@@ -725,7 +729,7 @@ async function reconcileModelSpellings(kv: StateKV, nodes: GraphNode[], legacyNa
     for (const spelling of spellings) {
       if (functions.has(spelling)) continue;
       const prior = await resolveGraphName(kv, "function", spelling, resetAt);
-      if (prior && !prior.literalName && !isGraphifyNode(prior) &&
+      if (prior && !prior.literalName && !protectImportedSpelling(prior) &&
           await confirmsModelSpelling(kv, prior, name)) candidates.push(prior);
     }
     const prior = candidates[0];
@@ -811,7 +815,7 @@ async function persistExtractedGraph(
       if (legacy && legacyKey && legacyKey !== indexKey) {
         const candidate = await resolveGraphName(kv, node.type, legacy.spelling, legacyResetAt, node.name);
         if (candidate && (!existing || existing.id === candidate.id) &&
-            (candidate.name === node.name || (!candidate.literalName && !isGraphifyNode(candidate))) &&
+            (candidate.name === node.name || (!candidate.literalName && !protectImportedSpelling(candidate))) &&
             await sharesStoredSource(candidate, legacy.sources)) {
           existing = candidate;
           repair = legacyKey;
@@ -823,10 +827,17 @@ async function persistExtractedGraph(
         // An exact match can contribute unverified source IDs. Protect the
         // spelling in the same write so those IDs cannot authorize a rename.
         const literal = node.literalName || decodeXmlText(node.name) !== node.name;
-        const incoming = isGraphifyNode(existing) && node.properties?.source !== undefined
+        // Ambiguous legacy metadata can veto a rename without establishing
+        // ownership. Only the import path or its old marker pins the label.
+        const imported = node.graphOrigin === "graphify" || existing.graphOrigin === "graphify" ||
+          (!existing.graphOrigin && existing.properties?.source === "graphify");
+        const incoming = imported && node.properties?.source !== undefined
           ? { ...node, properties: { ...node.properties, source: "graphify" } } : node;
-        if (!repair && (!literal || existing.literalName) && addsNothing(existing, incoming)) continue;
+        const origin = imported ? "graphify" : existing.graphOrigin ??
+          (protectImportedSpelling(existing) ? undefined : incoming.graphOrigin);
+        if (!repair && (!literal || existing.literalName) && origin === existing.graphOrigin && addsNothing(existing, incoming)) continue;
         const merged = mergeNode(existing, incoming, capturedAt);
+        if (origin) merged.graphOrigin = origin;
         if (literal) merged.literalName = true;
         if (repair) {
           // The ingestion journal covers the row, both name memberships

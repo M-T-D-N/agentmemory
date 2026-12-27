@@ -484,6 +484,52 @@ describe("mem::graph-extract", () => {
     expect(await kv.get(KV.graphNameIndex, "concept|A&amp;B")).toBe("old");
   });
 
+  it("lets a model correct its own graphify label without losing the node", async () => {
+    const { kv, call, compress } = await setup();
+    for (const label of ["graphify", "build log"]) {
+      compress.mockResolvedValueOnce(`<entities><entity type="function" name="parse" source_refs="1">
+        <property key="source">${label}</property></entity></entities><relationships></relationships>`);
+      await call("mem::graph-extract", { observations: [observation("a", { files: [] })] });
+    }
+    expect(await kv.list<GraphNode>(KV.graphNodes)).toEqual([expect.objectContaining({
+      name: "parse", properties: { source: "build log" },
+    })]);
+  });
+
+  it("protects a legacy Graphify symbol after a source label overwrite", async () => {
+    const { kv, call, compress, add } = await setup();
+    const old = observation("old", { files: [], narrative: "Called run<T>" });
+    await add(old.sessionId, [old]);
+    await indexObservationSession(kv, old.id, old.sessionId);
+    await markGraphCoverage(kv, old.sessionId, new Set([old.id]), [old], "llm");
+    const symbol: GraphNode = { id: "import", name: "run&lt;T&gt;", type: "function",
+      createdAt: "2025-01-01", properties: { source: "build log", sourceFile: "build.ts", fileType: "code" },
+      sourceObservationIds: [old.id] };
+    await persistGraphRecords(kv, [symbol, { ...symbol, id: "dep", name: "build" }], [{
+      id: "link", sourceNodeId: "import", targetNodeId: "dep", type: "uses", weight: 1,
+      createdAt: "2025-01-01", sourceObservationIds: [],
+    }]);
+    compress.mockResolvedValueOnce(`<entities><entity type="function" name="run&lt;T&gt;" source_refs="1"/></entities>
+      <relationships></relationships>`);
+    await call("mem::graph-extract", { observations: [old] });
+    expect(await kv.get(KV.graphNodes, symbol.id)).toEqual(symbol);
+    expect(await kv.get(KV.graphEdges, "link")).toMatchObject({ sourceNodeId: "import" });
+    expect((await resolveGraphName(kv, "function", "run<T>"))?.name).toBe("run<T>");
+  });
+
+  it("does not claim Graphify ownership from an ambiguous legacy property", async () => {
+    const { kv, call, compress } = await setup();
+    const legacy: GraphNode = { id: "legacy", name: "parse", type: "function", createdAt: "2025-01-01",
+      properties: { community: "frontend" }, sourceObservationIds: [] };
+    await persistGraphRecords(kv, [legacy], []);
+    compress.mockResolvedValueOnce(`<entities><entity type="function" name="parse" source_refs="1">
+      <property key="source">build log</property></entity></entities><relationships></relationships>`);
+    await call("mem::graph-extract", { observations: [observation("a", { files: [] })] });
+    const row = await kv.get<GraphNode>(KV.graphNodes, legacy.id);
+    expect(row?.properties.source).toBe("build log");
+    expect(row?.graphOrigin).toBeUndefined();
+  });
+
   it("preserves the Graphify marker when model evidence adds a source property", async () => {
     const { kv, call, compress } = await setup();
     const imported: GraphNode = { id: "imported", name: "parse", type: "function", createdAt: "2026-01-01",

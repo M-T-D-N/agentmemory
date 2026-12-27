@@ -509,6 +509,8 @@ export interface GraphNode {
   name: string;
   /** The spelling still contains an XML entity after decoding exactly once. */
   literalName?: true;
+  /** Set by the producer, independent of user-defined XML properties. */
+  graphOrigin?: "graphify" | "model";
   properties: Record<string, unknown>;
   sourceObservationIds: string[];
   createdAt: string;

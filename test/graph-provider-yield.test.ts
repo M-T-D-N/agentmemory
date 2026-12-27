@@ -716,7 +716,7 @@ it("retires protection from discarded generations when yield is disabled", async
   expect(await f.evict()).toMatchObject({capEvictions:1});
 });
 
-it("previews a drained graph-only session only with complete current summary coverage", async () => {
+it.each([false, true])("checks summary coverage and admission before previewing graph-only eviction (reset=%s)", async reset => {
   const f = await recoveryFixture();
   f.handlers.set("mem::summarize",async () => ({success:false,error:"no_provider"}));
   await f.evict();
@@ -731,6 +731,14 @@ it("previews a drained graph-only session only with complete current summary cov
       coveredFingerprint:summaryFingerprint(session!,rows.slice(0,count)) });
     expect(await preview()).toMatchObject({staleSessions:Number(count === 2)});
     expect(await f.live()).toEqual(session);
+  }
+  if (reset) {
+    await f.handlers.get("mem::graph-reset")!({});
+    expect(await preview()).toMatchObject({staleSessions:0});
+    expect(await f.evict()).toMatchObject({staleSessions:0});
+    expect(await f.live()).not.toBeNull();
+    for (let i=0;i<4;i++) await f.resume();
+    expect(await preview()).toMatchObject({staleSessions:1});
   }
   expect(await f.evict()).toMatchObject({staleSessions:1});
   expect(await f.live()).toBeNull();
@@ -753,6 +761,7 @@ it("readmits deferred stale work after reset instead of deleting its inputs", as
   await f.evict();
   await f.resume();
   await f.handlers.get("mem::graph-reset")!({});
+  expect(await f.handlers.get("mem::evict")!({ dryRun: true })).toMatchObject({ staleSessions: 0 });
   expect(await f.evict()).toMatchObject({ staleSessions: 0 });
   expect(await f.live()).not.toBeNull();
   expect(await f.kv.list(KV.observations(f.id))).toHaveLength(2);

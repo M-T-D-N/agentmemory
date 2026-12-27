@@ -269,6 +269,9 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
               // Preview its observation deletions just like the real sweep.
               if (hasCompressedObservations && !((summarized || receipt?.graphOnly) && receipt?.admitted)) {
                 protectedSessions.add(session.id);
+                // A reset invalidates admission even if the summary still
+                // covers every row. A live sweep must requeue before deletion.
+                continue;
               }
               if (changed) continue;
               // Summarize accepts a covering fingerprint even with no provider.

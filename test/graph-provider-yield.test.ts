@@ -1034,7 +1034,7 @@ it.each(["pruned","edited","new"])("rechecks model coverage before continuing gr
   expect(await f.kv.list(scope)).toHaveLength(kind==="pruned"?0:kind==="edited"?1:2);
 });
 
-it("does not charge protected rows to another session after a late reset",async()=>{
+it.each([1,5])("does not charge protected rows to another session after a late reset (importance %i)",async importance=>{
   const f=await recoveryFixture();
   f.handlers.set("mem::summarize",async()=>({success:false,error:"no_provider"}));
   await f.evict();
@@ -1050,6 +1050,7 @@ it("does not charge protected rows to another session after a late reset",async(
   expect(await evict({})).toMatchObject({capEvictions:1});
   await f.add("other","c");
   const other=KV.observations("other");
+  await f.kv.set(other,"c",{...await f.kv.get<object>(other,"c"),importance});
   const list=f.kv.list.bind(f.kv);
   let reset=true;
   f.kv.list=async<T = unknown>(scope:string)=>{

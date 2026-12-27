@@ -149,13 +149,17 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
       // Match reservation order. No provider or summary call under these locks.
       const withDeletionLock = <T>(id: string, remove: () => Promise<T>) =>
         withKeyedLock("graph:admission", () => withKeyedLock(`obs:${id}`, remove));
-      const withPruningLock = <T>(id: string, remove: () => Promise<T>) =>
-        withDeletionLock(id, () => coveredOnly.has(id) ? withKeyedLock("graph:persist", remove) : remove());
+      const withPruningLock = <T>(id: string, fenced: boolean, remove: () => Promise<T>) =>
+        withDeletionLock(id, () => fenced ? withKeyedLock("graph:persist", remove) : remove());
       const removeObservation = (
         sessionId: string,
         selected: CompressedObservation,
         eligible: (current: CompressedObservation) => boolean,
-      ) => withPruningLock(sessionId, async () => {
+        capGeneration?: string | null,
+      ) => withPruningLock(sessionId, capGeneration !== undefined || coveredOnly.has(sessionId), async () => {
+        // Reset can invalidate a different row counted toward this project.
+        // Hold the publication lock from that check through deletion.
+        if (capGeneration !== undefined && await getGraphGeneration(kv) !== capGeneration) return null;
         const current = await kv.get<CompressedObservation>(KV.observations(sessionId), selected.id);
         if (!current) return undefined;
         if (!eligible(current)) return null;
@@ -494,8 +498,16 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
           // Protected rows count toward the cap, but must not occupy the
           // shortlist of removable observations. Stop once the excess is gone.
           const candidates = sorted.filter(o => !protectedSessions.has(o.sessionId));
+          const generations = new Set<string | null>();
+          for (const row of obs) {
+            const proof = coveredOnly.get(row.sessionId);
+            if (proof) generations.add(proof.generation);
+          }
+          if (generations.size > 1) continue;
+          const [capGeneration] = generations;
           let excess = obs.length - cfg.maxObservationsPerProject;
           if (dryRun) {
+            if (capGeneration !== undefined && await getGraphGeneration(kv) !== capGeneration) continue;
             stats.capEvictions += Math.min(excess, candidates.length);
           } else {
             for (const o of candidates) {
@@ -505,6 +517,7 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
               try {
                 removed = await removeObservation(o.sessionId, o, (current) =>
                   JSON.stringify(current) === JSON.stringify(o),
+                  capGeneration,
                 );
                 // An edit invalidates the priority order. Defer this project
                 // until the next sweep instead of deleting a higher-ranked row.

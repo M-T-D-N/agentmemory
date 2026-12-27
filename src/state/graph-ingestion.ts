@@ -85,10 +85,13 @@ function emptySnapshot(): GraphSnapshot {
 function valid(row: unknown, edge: boolean): row is GraphNode | GraphEdge {
   if (!row || typeof row !== "object") return false;
   const value = row as Record<string, unknown>;
-  const additions = value.sourceAdditions;
-  if (additions !== undefined && (!additions || typeof additions !== "object" || Array.isArray(additions) ||
-      Object.keys(additions).length > 32 || Object.entries(additions).some(([key, at]) =>
-        !/^[a-f0-9]{64}$/.test(key) || !Number.isSafeInteger(at) || at < 0))) return false;
+  for (const additions of [value.sourceAdditions, value.retiredSourceAdditions]) {
+    if (additions !== undefined && (!additions || typeof additions !== "object" || Array.isArray(additions) ||
+        Object.keys(additions).length > 32 || Object.entries(additions).some(([key, at]) =>
+          !/^[a-f0-9]{64}$/.test(key) || !Number.isSafeInteger(at) || at < 0))) return false;
+  }
+  if (value.retiredSourceAdditions && (!value.sourceAdditions ||
+      Object.keys(value.retiredSourceAdditions).some(key => Object.hasOwn(value.sourceAdditions as object, key)))) return false;
   const revisions = value.sourceRevisions;
   if (revisions !== undefined && (!revisions || typeof revisions !== "object" || Array.isArray(revisions) ||
       Object.entries(revisions).some(([key, version]) => !/^[a-f0-9]{64}$/.test(key) ||
@@ -340,13 +343,21 @@ export async function persistGraphRecords(
             // Bounded rows keep the tail. Only protect receiver slots against
             // equal or older revisions, even when a closure or limit changes.
             const incomingIds = expanded.sourceObservationIds ?? [];
-            const additions = old.sourceAdditions || incoming.sourceAdditions
-              ? mergeAdditions(old.sourceAdditions, incoming.sourceAdditions,
-                  full ? undefined : [...previousIds, ...incomingIds].filter(keepSource))
-              : undefined;
             const previous = new Set(previousIds);
             const receiverLast = mode === "lww" && oldParsed >= inParsed &&
               (closingLww || priorClosed || (!full && evidenceOnly));
+            const seenAt = (key: string) => old.sourceAdditions?.[key] ?? old.retiredSourceAdditions?.[key] ?? -1;
+            const fresh = (id: string) => {
+              const key = digest(id);
+              return (incoming.sourceAdditions?.[key] ?? -1) > seenAt(key);
+            };
+            // An ordinary extraction can mention a previously rotated ID.
+            // Only an actual new receipt competes for a receiver slot.
+            const receipts = old.sourceAdditions || incoming.sourceAdditions
+              ? mergeAdditions(old, incoming.sourceAdditions, full ? undefined :
+                  [...previousIds, ...(receiverLast ? incomingIds.filter(fresh) : incomingIds)].filter(keepSource))
+              : undefined;
+            const additions = receipts?.sourceAdditions;
             // Refresh shared slots too, matching boundSources for newer bounded updates.
             const refresh = !full && mode === "lww" && inParsed > oldParsed ? new Set(incomingIds) : undefined;
             let ids = receiverLast
@@ -359,19 +370,20 @@ export async function persistGraphRecords(
             if (receiverLast && !full && additions && incoming.sourceAdditions) {
               const admit = new Set(incomingIds.filter(id => {
                 const key = digest(id);
-                return !previous.has(id) && additions[key] > (old.sourceAdditions?.[key] ?? -1);
+                return !previous.has(id) && additions[key] !== undefined && fresh(id);
               }));
               if (admit.size) {
                 const retained = new Set(previousIds.filter(id => additions[digest(id)] !== undefined));
                 ids = [...ids.filter(id => !admit.has(id) && !retained.has(id)), ...retained, ...admit];
               }
             }
-            row = bounded({ ...base, ...(revisions && { sourceRevisions: revisions }), ...(additions && { sourceAdditions: additions }),
+            row = bounded({ ...base, ...(revisions && { sourceRevisions: revisions }), ...receipts,
               sourceObservationIds: revisions ? ids.filter(keepSource) : ids });
+            if (!receipts?.retiredSourceAdditions) delete row.retiredSourceAdditions;
             // A backup can add evidence after a mesh checkpoint without
             // superseding the receiving peer's newer metadata.
             const added = changedRevision || (additions && Object.keys(additions).some(key =>
-              additions[key] > (old.sourceAdditions?.[key] ?? -1))) || (full && !corrected ? ids.length > previous.size :
+              additions[key] > seenAt(key))) || (full && !corrected ? ids.length > previous.size :
               row.sourceObservationIds.some(id => !previous.has(id)));
             if (evidenceOnly && !closingLww && !added) { result[`${count}Skipped`]++; continue; }
             const updatedAt = mode === "lww" ? base.updatedAt : inParsed > oldParsed ? timestamp

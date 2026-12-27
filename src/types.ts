@@ -516,6 +516,8 @@ export interface GraphSourceRef { tree?: true; address: string; generation: stri
 interface GraphSourceEdits {
   /** Recent manual additions by source digest. These do not pin extraction slots. */
   sourceAdditions?: Record<string, number>;
+  /** Bounded replay history for receipts displaced by live additions. */
+  retiredSourceAdditions?: Record<string, number>;
   /** Presence enables citation merging. Only replacements and retractions get entries.
    * Zero marks a first replacement. Odd removes a link, positive even explicitly restores it. */
   sourceRevisions?: Record<string, number>;

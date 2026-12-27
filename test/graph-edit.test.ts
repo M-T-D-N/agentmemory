@@ -142,6 +142,39 @@ it.each(["bounded","all"])("does not reverse an unseen peer retraction with a fi
   expect((await b.read()).node?.sourceObservationIds).toContain("2");
 });
 
+it.each(["ordinary","replayed","newer"])("protects a manual Mesh citation from rotated sources (%s)",async kind=>{
+  const peer = await fixture("project","bounded");
+  await peer.apply(put(),"seed");
+  const batch = await meshGraphDelta(peer.kv,0,true,true);
+  const sync = () => persistGraphRecords(peer.kv,batch.graphNodes,batch.graphEdges,
+    {mode:"lww",graphScope:"project"});
+  const active = Array.from({length:kind==="newer" ? 30 : 31},(_,i)=>"active-"+i);
+  const recent = Object.fromEntries([...active,"rotated"].map(id=>[digest(id),200]));
+  for (const row of [...batch.graphNodes,...batch.graphEdges]) {
+    row.sourceObservationIds = [...active,...(kind==="newer" ? ["ordinary-1"] : []),"ordinary-2"];
+    row.sourceAdditions = recent;
+    row.updatedAt = "2099-01-01";
+  }
+  await sync();
+  for (const row of [...batch.graphNodes,...batch.graphEdges]) {
+    row.sourceObservationIds = ["rotated","fresh"];
+    row.sourceAdditions = { [digest("fresh")]:100 };
+    if (kind!=="ordinary") row.sourceAdditions[digest("rotated")] = kind==="newer" ? 201 : 200;
+    row.updatedAt = "2025-01-01";
+  }
+  await sync();
+  const {node,edge}=await peer.read();
+  for (const row of [node!,edge!]) {
+    expect(row.sourceObservationIds).toEqual(expect.arrayContaining([...active,"fresh"]));
+    expect(row.sourceObservationIds.includes("rotated")).toBe(kind==="newer");
+    expect(row.sourceObservationIds).toHaveLength(32);
+    expect(row.sourceAdditions?.[digest("fresh")]).toBe(100);
+    if (kind!=="newer") expect(row.retiredSourceAdditions?.[digest("rotated")]).toBe(200);
+    expect(Object.keys(row.sourceAdditions!)).toHaveLength(32);
+  }
+  expect(await sync()).toMatchObject({nodesWritten:0,edgesWritten:0});
+});
+
 it.each(["equal","newer","rotated"])("admits additions once into a full bounded %s peer without pinning them",async age=>{
   const a = await fixture("project","bounded");
   const b = await fixture("project","bounded");
@@ -300,6 +333,15 @@ it("rejects malformed source revision records before updating a peer", async () 
   await expect(persistGraphRecords(kv, delta.graphNodes, delta.graphEdges,
     { mode: "lww", graphScope: "project" })).rejects.toThrow();
   delete delta.graphEdges[0].sourceRevisions;
+  delta.graphEdges[0].retiredSourceAdditions = { ["b".repeat(64)]: -1 };
+  await expect(persistGraphRecords(kv, delta.graphNodes, delta.graphEdges,
+    { mode: "lww", graphScope: "project" })).rejects.toThrow();
+  delete delta.graphEdges[0].retiredSourceAdditions;
+  delta.graphEdges[0].sourceAdditions = { [digest("1")]: 100 };
+  delta.graphEdges[0].retiredSourceAdditions = { [digest("1")]: 200 };
+  await expect(persistGraphRecords(kv, delta.graphNodes, delta.graphEdges,
+    { mode: "lww", graphScope: "project" })).rejects.toThrow();
+  delete delta.graphEdges[0].retiredSourceAdditions;
   delta.graphEdges[0].sourceAdditions = { ["b".repeat(64)]: -1 };
   await expect(persistGraphRecords(kv, delta.graphNodes, delta.graphEdges,
     { mode: "lww", graphScope: "project" })).rejects.toThrow();

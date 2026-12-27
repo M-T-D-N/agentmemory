@@ -12,20 +12,24 @@ export const pageLimit = 65536;
 export const journalLimit = 8388608;
 export const allSources = () => getGraphProvenance() === "all";
 export const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-// Reserve receipts for live citations first. Rotated receipts are useful
-// for replay suppression only while there are spare slots.
-export function mergeAdditions(a: Row["sourceAdditions"], b: Row["sourceAdditions"], liveIds?: Iterable<string>) {
-  const merged = { ...a };
+// Keep one extra window of displaced receipts for replay detection. A
+// repeated older batch must not promote a rotated ID on its second pass.
+export function mergeAdditions(prior: Row, b: Row["sourceAdditions"], liveIds?: Iterable<string>) {
+  const merged = { ...prior.retiredSourceAdditions, ...prior.sourceAdditions };
   for (const [key, at] of Object.entries(b ?? {})) merged[key] = Math.max(merged[key] ?? 0, at);
   const entries = Object.entries(merged);
-  if (entries.length <= 32) return merged;
+  if (entries.length <= 32) return { sourceAdditions: merged };
   const live = new Set<string>();
   if (liveIds) for (const id of liveIds) {
     const key = digest(id);
     if (merged[key] !== undefined) live.add(key);
   }
-  return Object.fromEntries(entries.sort(([a,x],[b,y]) =>
-    Number(live.has(b)) - Number(live.has(a)) || y - x || (a < b ? -1 : a > b ? 1 : 0)).slice(0,32));
+  entries.sort(([a,x],[b,y]) =>
+    Number(live.has(b)) - Number(live.has(a)) || y - x || (a < b ? -1 : a > b ? 1 : 0));
+  return {
+    sourceAdditions: Object.fromEntries(entries.slice(0,32)),
+    retiredSourceAdditions: Object.fromEntries(entries.slice(32,64)),
+  };
 }
 export const sourceIsActive = (revisions: Row["sourceRevisions"], id: string) =>
   !revisions || (revisions[digest(id)] ?? 0) % 2 === 0;

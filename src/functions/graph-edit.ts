@@ -149,9 +149,12 @@ async function plan(kv: StateKV, data: GraphEdit, refs: ObservationRef[]) {
         const added = ids.filter(id => !next.sourceObservationIds.includes(id));
         if (added.length) {
           markEvidenceChange(next);
-          next.sourceAdditions = mergeAdditions(next.sourceAdditions,
+          const receipts = mergeAdditions(next,
             Object.fromEntries(added.map(id => [digest(id), Date.parse(createdAt)])),
             allSources() ? undefined : [...next.sourceObservationIds, ...added]);
+          next.sourceAdditions = receipts.sourceAdditions;
+          if (receipts.retiredSourceAdditions) next.retiredSourceAdditions = receipts.retiredSourceAdditions;
+          else delete next.retiredSourceAdditions;
         }
       }
       if (next.sourceRevisions) for (const id of ids) reviseSource(next, id, "restore");

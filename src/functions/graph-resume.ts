@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { generateId, KV } from "../state/schema.js";
 import type { Session } from "../types.js";
 import type { StateKV } from "../state/kv.js";
@@ -63,6 +64,16 @@ export async function graphGrantPending(kv: StateKV, session: Session) {
   const matches = (entry: Entry) => entry.sessionId === session.id && entry.owner === session.graphInstanceId;
   return !!((await kv.get<Entry[]>(KV.graphControl, key))?.some(matches) ||
     (await kv.get<Entry[]>(KV.graphControl, recoveryKey(key)))?.some(matches));
+}
+export const recoveryReceiptKey = (id: string) => "evict:" + createHash("sha256").update(id).digest("hex");
+
+// A recovery can publish a summary and then fail before its durable grant.
+// Protect those inputs too, without treating preparation as queue admission.
+export async function graphInputsHeld(kv: StateKV, session: Session) {
+  if (!session.graphInstanceId) return false;
+  if (await graphGrantPending(kv, session)) return true;
+  const receipt = await kv.get<{owner?: string; admitted: boolean}>(KV.graphControl, recoveryReceiptKey(session.id));
+  return receipt?.admitted === false && receipt.owner === session.graphInstanceId;
 }
 const empty = (): GraphExtractResult => ({
   success: true,

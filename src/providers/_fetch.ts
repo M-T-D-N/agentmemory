@@ -145,32 +145,36 @@ export async function fetchWithTimeout(
     : deadline;
   signal.throwIfAborted();
 
-  let response = await checkGraphResponse(await fetch(url, { ...init, signal }));
-  for (let attempt = 1; attempt < MAX_ATTEMPTS; attempt++) {
-    if (attempt > (RETRIES_BY_STATUS[response.status] ?? 0)) return response;
+  for (let attempt = 1; ; attempt++) {
+    const response = await fetch(url, { ...init, signal });
+    if (attempt >= MAX_ATTEMPTS || attempt > (RETRIES_BY_STATUS[response.status] ?? 0))
+      return checkGraphResponse(response);
 
     const retryAfter = parseRetryAfter(response.headers.get("Retry-After"));
     // Exponential backoff fallback when no Retry-After: 500ms, 1000ms, ...
     const delay = retryAfter ?? 500 * 2 ** (attempt - 1);
     // A server that asks for a longer wait would only refuse an earlier retry.
-    if (delay > MAX_RETRY_DELAY_MS) return response;
+    if (delay > MAX_RETRY_DELAY_MS) return checkGraphResponse(response);
 
     // Stop retrying if the sleep plus a minimal attempt would overrun the total
     // budget, and hand back the last response instead of stalling the caller.
-    const elapsed = Date.now() - start;
-    const remaining = budgetMs - elapsed;
-    if (delay + MIN_ATTEMPT_FLOOR_MS > remaining) return response;
+    const received = Date.now();
+    const remaining = budgetMs - (received - start);
+    if (delay + MIN_ATTEMPT_FLOOR_MS > remaining) return checkGraphResponse(response);
 
-    // This response is being discarded for a retry; release its body so the
-    // underlying connection is returned to the pool instead of leaking.
-    await response.body?.cancel().catch(() => {});
-    await sleep(delay, signal);
+    // Inspect a graph error during backoff. Even an immediate retry gets a
+    // short inspection window, leaving the minimum budget for its request.
+    await checkGraphResponse(response, {
+      ms: Math.min(remaining - MIN_ATTEMPT_FLOOR_MS, Math.max(delay, MIN_ATTEMPT_FLOOR_MS)),
+      signal,
+    });
+    void response.body?.cancel().catch(() => {});
+    const wait = delay - (Date.now() - received);
+    if (wait > 0) await sleep(wait, signal);
 
     signal.throwIfAborted();
     if (Date.now() - start >= budgetMs) {
       throw new DOMException("Provider request timed out", "TimeoutError");
     }
-    response = await checkGraphResponse(await fetch(url, { ...init, signal }));
   }
-  return response;
 }

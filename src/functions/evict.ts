@@ -1,6 +1,6 @@
 import type { IIIClient } from "iii-sdk";
 import { createHash } from "node:crypto";
-import { ensureGraphOwner, graphGrantPending } from "./graph-resume.js";
+import { ensureGraphOwner, graphGrantPending, graphInputsHeld, recoveryReceiptKey } from "./graph-resume.js";
 import { hasModelCoverage } from "./graph-extraction.js";
 import { summaryCovers, summaryObservations } from "./summary-state.js";
 import { getGraphGeneration, pinGraphState } from "../state/graph-generation.js";
@@ -52,6 +52,15 @@ interface EvictionStats {
 }
 
 type RecoveryReceipt = { revision: string; admitted: boolean; generation?: string | null; owner?: string; graphOnly?: boolean };
+
+// Retiring a grant can remove the last session listing its observations.
+// Record only identities and hashes, never the content of a retired row.
+type RetentionReceipt = {
+  id: string; project: string; owner: string; generation: string | null;
+  rows: [string, string][];
+};
+const retentionPrefix = "evict-cleanup:";
+const retentionKey = (id: string) => retentionPrefix + createHash("sha256").update(id).digest("hex");
 
 function isValidRecoveryResult(result: unknown): boolean {
   if (!result || typeof result !== "object") return false;
@@ -145,6 +154,7 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
       // A failed stop may have written the summary but not yet queued a
       // grant. Keep its inputs intact for the receipt's next admission.
       const protectedSessions = new Set<string>();
+      const retired = new Map<string, RetentionReceipt>();
       // Paused recovery may contribute to a cap only while the *counted*
       // sessions are still the drained inputs, regardless of which row ranks first.
       const paused = new Map<string, {
@@ -155,7 +165,6 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
         const read = () => kv.list<CompressedObservation | RawObservation>(KV.observations(id));
         try { return await read(); }
         catch (error) {
-          // An expired owner will no longer be enumerated on the next sweep.
           // Retry one transient scan failure without trusting cached rows.
           if (!paused.get(id)?.expired) throw error;
           return read();
@@ -170,15 +179,21 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
             try {
               const generation = await getGraphGeneration(kv);
               for (const id of ids) {
-                const proof = paused.get(id)!;
+                const proof = paused.get(id);
+                const owner = await kv.get<Session>(KV.sessions, id);
+                if (!proof) {
+                  // Admission may have happened while collecting a different
+                  // session. Revalidate contributors, not just the victims.
+                  if (!owner || await graphInputsHeld(kv, owner)) return null;
+                  continue;
+                }
                 // Expiring the session retires its owner, not the generation
                 // check on the observations still contributing to this sweep.
                 if (proof.generation !== generation) return null;
-                const owner = await kv.get<Session>(KV.sessions, id);
                 // Expiry in this sweep retired the grant and removed the owner.
                 // Still verify every input and reject a reused session ID.
                 if (proof.expired) {
-                  if (owner !== null) return null;
+                  if (owner !== null || (await kv.get<RetentionReceipt>(KV.graphControl, retentionKey(id)))?.owner !== proof.owner) return null;
                 } else if (!owner || owner.graphInstanceId !== proof.owner ||
                     sessionRevision(owner) !== proof.revision || await graphGrantPending(kv, owner)) return null;
                 const rows = await retentionRows(id);
@@ -201,7 +216,7 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
         if (!eligible(current)) return null;
         if (cooperative || tracked.has(sessionId)) {
           const session = await kv.get<Session>(KV.sessions, sessionId);
-          if (session && await graphGrantPending(kv, session)) {
+          if (session && await graphInputsHeld(kv, session)) {
             protectedSessions.add(sessionId);
             return null;
           }
@@ -237,6 +252,18 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
 
       let recoveredStaleSessions = 0;
       const sessions = await kv.list<Session>(KV.sessions).catch(() => []);
+      const retention: (Session | Pick<Session,"id" | "project">)[] = [...sessions];
+      const liveIds = new Set(sessions.map(s => s.id));
+      const keys = await kv.listKeys?.(KV.graphControl).catch(() => []) ?? [];
+      for (const key of keys) {
+        if (!key.startsWith(retentionPrefix)) continue;
+        const pending = await kv.get<RetentionReceipt>(KV.graphControl, key).catch(() => null);
+        if (!pending?.id || key !== retentionKey(pending.id) || liveIds.has(pending.id)) continue;
+        retired.set(pending.id, pending);
+        paused.set(pending.id, {owner: pending.owner, generation: pending.generation, revision: "",
+          expired: true, rows: new Map(pending.rows)});
+        retention.push({id: pending.id, project: pending.project});
+      }
       const tracked = new Set(sessions.filter(s => s.graphInstanceId).map(s => s.id));
       const summaries = await kv
         .list<SessionSummary>(KV.summaries)
@@ -250,7 +277,7 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
         if (age > staleDays) {
           const summary = summaryBySession.get(session.id);
           const summarized = !!summary;
-          const key = "evict:" + createHash("sha256").update(session.id).digest("hex");
+          const key = recoveryReceiptKey(session.id);
           // A successful stop may publish its summary well before extraction
           // finishes. Only a receipt for this exact recovery can resume deletion.
           let receipt: RecoveryReceipt | null = null;
@@ -422,6 +449,13 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
                     if (graphOnly && !pending) protectedSessions.delete(session.id);
                     return false;
                   }
+                  // An owner can outlive a previous worker's yield setting.
+                  const cleanup: RetentionReceipt | undefined = current.graphInstanceId &&
+                    generation !== undefined && observations.length ? {
+                      id: session.id, project: session.project || "unknown", owner: current.graphInstanceId,
+                      generation, rows: observations.map(row => [row.id, version(row)]),
+                    } : undefined;
+                  if (cleanup) await kv.set(KV.graphControl, retentionKey(session.id), cleanup);
                   await kv.delete(KV.summaryRepairs, session.id);
                   await graph.delete(KV.graphCoverage, session.id);
                   try {
@@ -429,8 +463,11 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
                   } catch (error) {
                     if (await kv.get(KV.sessions, session.id) !== null) throw error;
                   }
-                  const proof = paused.get(session.id);
-                  if (proof) proof.expired = true;
+                  if (cleanup) {
+                    retired.set(session.id, cleanup);
+                    paused.set(session.id, {owner: cleanup.owner, generation: cleanup.generation, revision,
+                      expired: true, rows: new Map(cleanup.rows)});
+                  }
                   if (durable && (recovered || receipt)) await kv.delete(KV.graphControl, key).catch(() => {});
                   return true;
                 };
@@ -489,8 +526,9 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
             reason: cap ? "project_observation_cap" : "low_importance_old_observation",
           });
         };
-        // With extraction paused a changed candidate ends the cap pass.
-        const shortlist = counted.length ? rows.slice(0, limit) : rows;
+        // A grant can arrive after ranking. Do not spend a protected slot
+        // on a higher-ranked observation from another session.
+        const shortlist = rows.slice(0, limit);
         const run = async () => {
           let remaining = limit;
           for (const row of shortlist) {
@@ -509,12 +547,14 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
             } catch (error) {
               logger.warn("Eviction delete failed", { resource: "observation", sessionId: row.sessionId,
                 id: row.id, error: String(error) });
+              for (const id of counted) protectedSessions.add(id);
               if (cap) break;
               continue;
             }
             if (removed === null) {
               // Do not evict a higher-ranked row after the order changed.
-              if (cap && (!extractionEnabled || !protectedSessions.has(row.sessionId))) break;
+              for (const id of counted) protectedSessions.add(id);
+              if (cap) break;
               continue;
             }
             discarded.add(row.id);
@@ -542,21 +582,32 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
       const oldAndLow = (o: CompressedObservation) => Boolean(o.title && o.timestamp) &&
         now - new Date(o.timestamp).getTime() > cfg.lowImportanceMaxDays * MS_PER_DAY &&
         (o.importance ?? 5) < cfg.lowImportanceThreshold;
-      for (const session of sessions) {
-        // Only stale recoveries are protected at entry. Defer their cap
-        // contribution until they drain so other sessions are not evicted
-        // in their place. Ordinary live grants are inspected below.
+      for (const session of retention) {
+        // Exclude all outstanding grants from both the count and the victim
+        // list, including ordinary stops and stale receipts after new activity.
         if (protectedSessions.has(session.id)) continue;
+        if (!retired.has(session.id) && "graphInstanceId" in session && await graphInputsHeld(kv, session).catch(() => true)) continue;
         const obs = await retentionRows(session.id).catch(() => null);
-        const compressed = obs?.filter((o): o is CompressedObservation =>
-          isCompressedObservation(o) && o.sessionId === session.id) ?? [];
-        if ((dryRun || !extractionEnabled) && session.graphInstanceId && !protectedSessions.has(session.id)) {
-          if (await graphGrantPending(kv, session).catch(() => true)) protectedSessions.add(session.id);
+        if (!obs) {
+          protectedSessions.add(session.id);
+          continue;
         }
-        const low = protectedSessions.has(session.id) ? [] : compressed.filter(oldAndLow);
+        const proof = paused.get(session.id);
+        if (proof?.expired && !liveIds.has(session.id)) {
+          // A prior sweep may have committed some removals before failing.
+          // Only a subset of the exact original inputs can resume cleanup.
+          if (obs.some(row => proof.rows.get(row.id) !== version(row))) {
+            protectedSessions.add(session.id);
+            continue;
+          }
+          proof.rows = new Map(obs.map(row => [row.id, version(row)]));
+        }
+        const compressed = obs.filter((o): o is CompressedObservation =>
+          isCompressedObservation(o) && o.sessionId === session.id);
+        const low = compressed.filter(oldAndLow);
         const discarded = await pruneRows(low, paused.has(session.id) ? [session.id] : [], low.length,
           "lowImportanceObs", oldAndLow);
-        if (!extractionEnabled && protectedSessions.has(session.id)) continue;
+        if (protectedSessions.has(session.id)) continue;
         const project = session.project || "unknown";
         const existing = projectObs.get(project) || [];
         existing.push(...compressed.filter(o => !discarded.has(o.id)));
@@ -568,13 +619,20 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
           const sorted = obs.sort(
             (a, b) => (a.importance ?? 5) - (b.importance ?? 5),
           );
-          // Ordinary live grants count toward the cap but must not occupy the
-          // shortlist of removable observations. Stop once the excess is gone.
-          const candidates = sorted.filter(o => !protectedSessions.has(o.sessionId));
-          const counted = [...new Set(obs.map(row => row.sessionId).filter(id => paused.has(id)))];
-          await pruneRows(candidates, counted, obs.length - cfg.maxObservationsPerProject,
+          const counted = [...new Set(obs.map(row => row.sessionId).filter(id => cooperative || tracked.has(id) || paused.has(id)))];
+          await pruneRows(sorted, counted, obs.length - cfg.maxObservationsPerProject,
             "capEvictions", (current, selected) => JSON.stringify(current) === JSON.stringify(selected));
         }
+      }
+
+      if (!dryRun) for (const [id, receipt] of retired) {
+        if (protectedSessions.has(id)) continue;
+        await withDeletionLock(id, async () => {
+          if (await kv.get(KV.sessions, id) !== null) return;
+          const key = retentionKey(id);
+          if ((await kv.get<RetentionReceipt>(KV.graphControl, key))?.owner === receipt.owner)
+            await kv.delete(KV.graphControl, key);
+        }).catch(error => logger.warn("Observation cleanup acknowledgement failed", {id, error: String(error)}));
       }
 
       const memories = await collectAll<Memory>(kv, KV.memories).catch(() => []);

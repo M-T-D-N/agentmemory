@@ -22,13 +22,13 @@ function payload(marker: string, sessionId = "ses_capture") {
   };
 }
 
-async function boot(kv: Kv, options: { restPort?: number; durableAfterMs?: number } = {}) {
+async function boot(kv: Kv, options: { restPort?: number; durableAfterMs?: number } = {}, cap?: number) {
   const { registerObserveFunction } = await import("../src/functions/observe.js");
   const { registerCaptureFunctions } = await import("../src/functions/capture.js");
   const { DedupMap } = await import("../src/functions/dedup.js");
   const sdk = mockSdk({ looseTrigger: true });
   const dedup = new DedupMap();
-  registerObserveFunction(sdk as never, kv as never, dedup);
+  registerObserveFunction(sdk as never, kv as never, dedup, cap);
   const controller = registerCaptureFunctions(sdk as never, kv as never, options);
   const capture = (p: unknown, eventId?: string) =>
     sdk.trigger("mem::capture", { payload: p, eventId }) as Promise<Record<string, unknown>>;
@@ -52,6 +52,29 @@ describe("durable capture", () => {
   afterEach(() => {
     vi.unstubAllEnvs();
     vi.useRealTimers();
+  });
+
+  it.each(["yield:legacy","admissions:yield:legacy"])("retains a capped capture until %s drains across restarts",async queue=>{
+    const kv=mockKV();
+    const sid="ses_capture";
+    const {capture}=await boot(kv,{},1);
+    const first=await capture(payload("admitted"),"evc_000000001012");
+    await kv.update(KV.sessions,sid,[{type:"set",path:"graphInstanceId",value:"my-grant"}]);
+    await kv.set(KV.graphControl,queue,[{owner:"my-grant",sessionId:sid}]);
+    const second=await capture(payload("waiting"),"evc_000000001013");
+    expect(second).toMatchObject({status:"accepted",state:"retrying",attempts:0});
+    const {controller}=await boot(kv,{},1);
+    for(let i=0;i<4;i++){
+      vi.useFakeTimers({ now: Date.now()+60_000, toFake:["Date"] });
+      expect(await controller.sweep()).toMatchObject({processed:1,recovered:0});
+      expect(inbox(kv)).toMatchObject([{status:"retrying",attempts:0}]);
+      expect(observations(kv)).toMatchObject([{id:first.observationId}]);
+    }
+    await kv.delete(KV.graphControl,queue);
+    vi.useFakeTimers({ now: Date.now()+60_000, toFake:["Date"] });
+    expect(await controller.sweep()).toMatchObject({processed:1,recovered:1});
+    expect(inbox(kv)).toHaveLength(0);
+    expect(observations(kv)).toMatchObject([{id:second.observationId}]);
   });
 
   it("stores an event once and answers a second delivery with the same observation", async () => {

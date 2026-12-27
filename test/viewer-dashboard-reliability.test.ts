@@ -471,6 +471,20 @@ describe("viewer navigation and shared components", () => {
     expect(state.graph.rebuildResult).toContain("3 nodes and 2 relations");
   });
 
+  it.each([true,false])("discards old progress when a different viewer resets the generation (cursor=%s)", async hasCursor => {
+    const state = { graph: { rebuildResult: "", rebuildCursor: hasCursor ? "s2" : undefined,
+      rebuildGeneration: "legacy", rebuildNodes: 2, rebuildEdges: 3, rebuildBusy: 1, rebuildLlmFailed: true } };
+    const rebuild = new Function("state", "window", "apiPost", "renderGraphOverview", "renderGraphView",
+      `var graphRebuilding = false; async ${extractFunction("rebuildGraph")}; return rebuildGraph;`,
+    )(state, { confirm: () => true }, async () => ({
+      success: true, restarted: hasCursor, nodes: 3, edges: 1, cursorGeneration: "after",
+    }), () => {}, () => {});
+    await rebuild();
+    expect(state.graph.rebuildResult).toContain("3 nodes and 1 relations");
+    expect(state.graph.rebuildResult).not.toMatch(/already being extracted|LLM calls failed/);
+    expect(state.graph).toMatchObject({rebuildNodes:0,rebuildEdges:0,rebuildLlmFailed:false,rebuildBusy:0});
+  });
+
   it("clears paused progress if the server reports a reset before the viewer sees it", async () => {
     const sent: unknown[] = [];
     const state = { graph: { rebuildResult: "", rebuildCursor: "s2", rebuildGeneration: "legacy", rebuildNodes: 4, rebuildEdges: 2 } };

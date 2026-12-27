@@ -17,7 +17,7 @@ import { collectAll } from "../state/kv.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { GRAPH_EXTRACTION_SYSTEM } from "../prompts/graph-extraction.js";
 import { answerBlocks, answerText, blankComments } from "../prompts/xml.js";
-import { withinDeadline, withLlmDeadline } from "../providers/_fetch.js";
+import { OutOfTime, withinDeadline, withLlmDeadline } from "../providers/_fetch.js";
 import {
   batchForGraphPrompt,
   batchWithoutPrompt,
@@ -792,6 +792,7 @@ export interface GraphExtractResult {
 
 export interface GraphBuildResult {
   reset?: boolean;
+  restarted?: boolean;
   deferred?: boolean;
   queued?: boolean;
   success: boolean;
@@ -1055,16 +1056,16 @@ export function registerGraphFunction(
       try {
         const budgetMs = Math.min(GRAPH_BUILD_BUDGET_MS, data?.budgetMs ?? GRAPH_BUILD_BUDGET_MS);
         const deadline = Date.now() + budgetMs;
-        const generation = await getGraphGeneration(state);
+        const generation = await withinDeadline(getGraphGeneration(state), deadline);
         const cursorGeneration = generation ?? "legacy";
-        const sessions = (await state.list<Session>(KV.sessions))
+        const sessions = (await withinDeadline(state.list<Session>(KV.sessions), deadline))
           .map((session) => session?.id)
           .filter((id) => typeof id === "string" && id.length > 0)
           .sort();
         // A viewer can resume before receiving another client's reset event.
         // Legacy callers can still pass an unqualified session ID.
-        const after = data?.cursorGeneration === undefined || data.cursorGeneration === cursorGeneration
-          ? data?.cursor : undefined;
+        const restarted = data?.cursorGeneration !== undefined && data.cursorGeneration !== cursorGeneration;
+        const after = restarted ? undefined : data?.cursor;
         const first = after === undefined ? 0 : sessions.filter((id) => id <= after).length;
         let next = first;
         let deferred = false;
@@ -1122,16 +1123,22 @@ export function registerGraphFunction(
           ...total,
           remainingSessions: sessions.length - next + total.busySessions + queuedSessions,
           truncated,
-          ...(truncated && resumeIndex > 0 ? { cursor: sessions[resumeIndex - 1], cursorGeneration } : {}),
+          cursorGeneration,
+          ...(restarted && { restarted: true }),
+          ...(truncated && resumeIndex > 0 ? { cursor: sessions[resumeIndex - 1] } : {}),
           llm: llmPassEnabled() && !llmFailed && !deferred && !queued,
           ...(deferred && { deferred: true }),
           ...(queued && { queued: true }),
           ...(llmFailed ? { llmFailed } : {}),
         };
-        if (generation !== (await getGraphGeneration(state))) {
+        // Grace belongs to a running batch, never a new storage wait.
+        if (generation !== (await withinDeadline(getGraphGeneration(state), deadline))) {
           return { success: false, reset: true, error: error ?? "Graph reset during build. Restart without a cursor." };
         }
         return error === undefined ? { success: true, ...summary } : { success: false, error, ...summary };
+      } catch (error) {
+        if (error instanceof OutOfTime) return { success: false, error: "Graph build timed out before verification." };
+        throw error;
       } finally {
         building = false;
       }

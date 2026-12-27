@@ -5573,6 +5573,12 @@
             g.rebuildResult = 'The graph was reset. Rebuild to start again.';
             return;
           }
+          if (result && (result.restarted || (g.rebuildGeneration && result.cursorGeneration &&
+              g.rebuildGeneration !== result.cursorGeneration))) {
+            nodes = edges = busy = g.rebuildNodes = g.rebuildEdges = g.rebuildBusy = 0;
+            llmFailed = g.rebuildLlmFailed = false;
+            g.rebuildCursor = g.rebuildGeneration = undefined;
+          }
           if (!result || !result.success) break;
           nodes += result.nodes || 0;
           edges += result.edges || 0;

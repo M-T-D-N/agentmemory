@@ -26,20 +26,57 @@ export function yielded(value: unknown): boolean {
 
 // Check the provider's structured error before transport retry or conversion
 // to text. A model message mentioning the code is ordinary model output.
-export async function checkGraphResponse(response: Response): Promise<Response> {
+export async function checkGraphResponse(
+  response: Response, retry?: { ms: number; signal: AbortSignal },
+): Promise<Response> {
   if (
     !cooperative.getStore() ||
     response.ok ||
     !response.headers.get("content-type")?.toLowerCase().includes("json")
   )
     return response;
-  const value: unknown = await response
-    .clone()
-    .json()
-    .catch(() => null);
+  const value: unknown = retry && response.body
+    ? await inspectDiscardedBody(response.body, retry.ms, retry.signal)
+    : await response.clone().json().catch(() => null);
   if (foregroundDeferred(value)) {
     void response.body?.cancel().catch(() => {});
     throw Object.assign(new Error("Graph extraction deferred"), { code: "foreground_deferred" });
   }
   return response;
+}
+
+// Only discarded responses are consumed in place. A tee would leave the
+// second branch buffering and can delay cancellation until both readers stop.
+async function inspectDiscardedBody(body: ReadableStream<Uint8Array>, ms: number, signal: AbortSignal) {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let stopped = false;
+  const stop = () => {
+    stopped = true;
+    void reader.cancel().catch(() => {});
+  };
+  const timer = setTimeout(stop, ms);
+  signal.addEventListener("abort", stop, { once: true });
+  try {
+    if (signal.aborted) stop();
+    const until = Date.now() + ms;
+    let text = "";
+    while (!stopped) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      text += decoder.decode(value, { stream: true });
+      if (Date.now() >= until) stop();
+    }
+    // A server may send the complete error but keep the connection open.
+    // Recognize a complete JSON document even if the inspection timer won.
+    return JSON.parse(text + decoder.decode()) as unknown;
+  } catch {
+    // Malformed errors do not identify a provider deferral.
+    return null;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", stop);
+    reader.releaseLock();
+    signal.throwIfAborted();
+  }
 }

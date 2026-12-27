@@ -1,9 +1,9 @@
 import { graphResumeQueue, graphStopIdentity } from "../src/functions/graph-resume.js";
 import { withKeyedLock, isKeyedLockHeld } from "../src/state/keyed-mutex.js";
 import { OpenRouterProvider } from "../src/providers/openrouter.js";
-import { llmCallerDeadline } from "../src/providers/_fetch.js";
+import { fetchWithTimeout, llmCallerDeadline } from "../src/providers/_fetch.js";
 import { pinGraphState } from "../src/state/graph-generation.js";
-import { foregroundDeferred } from "../src/providers/graph-yield.js";
+import { foregroundDeferred, withGraphYield } from "../src/providers/graph-yield.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createGraphIndexState } from "./helpers/graph-index-state.js";
 import { KV } from "../src/state/schema.js";
@@ -730,6 +730,41 @@ it("does not report a completed build when the graph resets during extraction", 
   expect(await build).toMatchObject({ success: false, reset: true });
 });
 
+it.each(["initial", "sessions", "final", "expired final"])("bounds the %s build read and releases the busy flag", async phase => {
+  const f = await setup(provider());
+  const gateRead = gate();
+  let seen = 0;
+  const get = f.kv.get.bind(f.kv);
+  const list = f.kv.list.bind(f.kv);
+  const stall = async (): Promise<never> => {
+    await gateRead.ready;
+    throw Error("late storage error");
+  };
+  f.kv.get = async <T=unknown>(scope:string, key:string) => {
+    if (scope === KV.graphControl && key === "generation" &&
+        ++seen === (phase === "initial" ? 1 : phase.endsWith("final") ? 2 : 0)) return stall();
+    return get<T>(scope,key);
+  };
+  f.kv.list = async <T=unknown>(scope:string) => {
+    if (scope === KV.sessions && phase === "sessions") return stall();
+    if (scope === KV.sessions && phase === "expired final") vi.setSystemTime(Date.now()+51);
+    return list<T>(scope);
+  };
+  const build = f.handlers.get("mem::graph-build")!;
+  let settled = false;
+  const first = build({budgetMs:50}).then(result => { settled = true; return result; }, () => undefined);
+  await vi.advanceTimersByTimeAsync(51);
+  f.kv.get = get;
+  f.kv.list = list;
+  const onTime = settled;
+  const second = await build({});
+  gateRead.release();
+  await vi.advanceTimersByTimeAsync(0);
+  expect.soft(onTime).toBe(true);
+  expect.soft(await first).toMatchObject({success:false});
+  expect.soft(second).toMatchObject({success:true});
+});
+
 it("restarts a paused build from the first session after a reset in another viewer", async () => {
   const f = await setup(provider());
   await f.add("a", "first");
@@ -741,7 +776,11 @@ it("restarts a paused build from the first session after a reset in another view
   await f.handlers.get("mem::graph-reset")!({});
   expect(await f.coverage("a")).toBeNull();
   const resumed = await build({ cursor: paused.cursor, cursorGeneration: paused.cursorGeneration });
-  expect(resumed).toMatchObject({ success: true, truncated: false });
+  expect(resumed).toMatchObject({ success: true, truncated: false, restarted: true });
+  expect(resumed.cursorGeneration).toBeTruthy();
+  expect(resumed.cursorGeneration).not.toBe(paused.cursorGeneration);
+  expect(resumed.cursor).toBeUndefined();
+  expect((await build({cursor:"a"})).restarted).toBeUndefined();
   expect((await f.coverage("a"))?.observations.first?.llm).toBe(true);
   expect((await f.coverage("b"))?.observations.second?.llm).toBe(true);
 });
@@ -1125,6 +1164,50 @@ async function pausedFixture(){
   return {f, worker, evict};
 }
 
+it.each(["offline", "partial", "reused", "reset"])("retries expired graph cleanup after restart (%s)", async reason => {
+  const {f,worker,evict}=await pausedFixture();
+  const scope=KV.observations(f.id);
+  const owner=await f.kv.get<Session>(KV.sessions,f.id);
+  const rows=summaryObservations(await f.kv.list<CompressedObservation>(scope));
+  const model={...provider(),name:"noop"};
+  registerSummarizeFunction(worker.sdk as never,f.kv,model);
+  await f.kv.set(KV.summaries,f.id,{sessionId:f.id,observationCount:rows.length,
+    coveredFingerprint:summaryFingerprint(owner!,rows)});
+  await f.kv.set(KV.config,"eviction",{maxObservationsPerProject:0});
+  const list=f.kv.list.bind(f.kv), del=f.kv.delete.bind(f.kv);
+  let expired=false;
+  f.kv.delete=async(s,k)=>{
+    if (reason==="partial" && s===scope && k==="b") throw Error("write failed");
+    const result=await del(s,k);
+    if (s===KV.sessions && k===f.id) expired=true;
+    return result;
+  };
+  f.kv.list=async<T=unknown>(key:string)=>{
+    if (expired && key===scope && reason!=="partial") throw Error("offline");
+    return list<T>(key);
+  };
+  expect(await evict({})).toMatchObject({staleSessions:1,capEvictions:reason==="partial"?1:0});
+  f.kv.list=list;
+  f.kv.delete=del;
+  expect(await f.live()).toBeNull();
+  if (reason==="reused") await f.kv.set(KV.sessions,f.id,{...owner,graphInstanceId:"replacement",project:"other"});
+  if (reason==="reset") await worker.handlers.get("mem::graph-reset")!({});
+  const next=await setup(model,f.state);
+  registerEvictFunction(next.sdk as never,f.kv,model);
+  const resume=next.handlers.get("mem::evict")!;
+  const recover=reason==="partial"?1:reason==="offline"?2:0;
+  if (reason!=="reused") {
+    for(const dryRun of [true,false]) expect(await resume({dryRun})).toMatchObject({capEvictions:recover,staleSessions:0});
+    expect(await resume({})).toMatchObject({capEvictions:0,staleSessions:0});
+    expect(await f.kv.list(scope)).toHaveLength(reason==="reset"?2:0);
+  } else {
+    await f.kv.set(KV.config,"eviction",{maxObservationsPerProject:3});
+    await f.add("other","c","d");
+    expect(await resume({})).toMatchObject({capEvictions:0});
+    expect(await f.kv.list(scope)).toHaveLength(2);
+  }
+});
+
 it.each(["age", "cap", "mixed", "reused", "edit", "lost ack", "refused", "lost scan", "lost check"])(
   "checks the drained inputs after a paused session expires (%s)", async reason => {
     const {f,worker,evict}=await pausedFixture();
@@ -1499,7 +1582,71 @@ it("R7 counts ordinary deletions only once before enforcing the cap", async () =
   expect(await f.kv.list(KV.observations("other"))).toMatchObject([{ id: "d" }]);
 });
 
-it.each([false,true])("R7 counts ordinary live grants equally in preview and execution (aged with summary %s)", async aged => {
+it("keeps cap cleanup discoverable for a drained owner after disabling graph yield",async()=>{
+  vi.stubEnv("AGENTMEMORY_GRAPH_YIELD","false");
+  const f=await recoveryFixture();
+  await f.grant(f.id);
+  f.handlers.set("mem::graph-extract",async()=>({success:true}));
+  await f.kv.set(KV.config,"eviction",{maxObservationsPerProject:1});
+  const evict=f.handlers.get("mem::evict")!;
+  for(const dryRun of [true,false]) expect(await evict({dryRun})).toMatchObject({staleSessions:1,capEvictions:1});
+  expect(await f.live()).toBeNull();
+  expect(await f.kv.list(KV.observations(f.id))).toHaveLength(1);
+  expect((await f.kv.listKeys(KV.graphControl)).filter(key=>key.startsWith("evict-cleanup:"))).toEqual([]);
+});
+
+it("holds session inputs even if graph admission failed before the queue write",async()=>{
+  const f=await recoveryFixture();
+  const { registerObserveFunction }=await import("../src/functions/observe.js");
+  registerObserveFunction(f.sdk as never,f.kv,undefined,2);
+  f.handlers.set("mem::graph-extract",async()=>{throw Error("no queue");});
+  await f.evict();
+  const observe=f.handlers.get("mem::observe")!;
+  const event={sessionId:f.id,project:"p",timestamp:new Date().toISOString(),
+    hookType:"post_tool_use",data:{tool_name:"Bash",tool_input:{command:"later"}}};
+  expect(await observe(event)).toMatchObject({success:false,code:"graph_pending"});
+  expect(await f.kv.list(KV.observations(f.id))).toMatchObject([{id:"a"},{id:"b"}]);
+  await f.kv.update(KV.sessions,f.id,[{type:"set",path:"graphInstanceId",value:"new"}]);
+  expect((await observe(event)).observationId).toBeDefined();
+});
+
+it.each([true,false])("rechecks non-victim grants after reading cap contributors (dry %s)",async dryRun=>{
+  const f=await setup(provider());
+  registerEvictFunction(f.sdk as never,f.kv);
+  await f.add("other","c");
+  await f.add("late","d");
+  await f.kv.update(KV.observations("late"),"d",[{type:"set",path:"importance",value:5}]);
+  await f.kv.set(KV.config,"eviction",{maxObservationsPerProject:1});
+  const list=f.kv.list.bind(f.kv);
+  let added=false;
+  f.kv.list=async<T=unknown>(key:string)=>{
+    const rows=await list<T>(key);
+    if(key===KV.observations("late")&&!added){
+      added=true;
+      await f.kv.set(KV.graphControl,"yield:legacy",[await f.grant("late")]);
+    }
+    return rows;
+  };
+  const evict=f.handlers.get("mem::evict")!;
+  expect(await evict({dryRun})).toMatchObject({capEvictions:0});
+  expect(added).toBe(true);
+  expect(await f.kv.list(KV.observations("other"))).toMatchObject([{id:"c"}]);
+});
+
+it("excludes changed recovery inputs while a summarized grant is pending",async()=>{
+  const f=await recoveryFixture();
+  await f.evict();
+  expect(await f.kv.get(KV.graphControl,"yield:legacy")).toMatchObject([{sessionId:f.id}]);
+  await f.add(f.id,"captured");
+  await f.add("other","high");
+  await f.kv.update(KV.observations("other"),"high",[{type:"set",path:"importance",value:5}]);
+  await f.kv.set(KV.config,"eviction",{maxObservationsPerProject:3});
+  const evict=f.handlers.get("mem::evict")!;
+  for(const dryRun of [true,false]) expect(await evict({dryRun})).toMatchObject({capEvictions:0});
+  expect(await f.kv.list(KV.observations("other"))).toMatchObject([{id:"high"}]);
+});
+
+it.each([false,true])("excludes ordinary live grants equally in preview and execution (aged with summary %s)", async aged => {
   const f = await setup(provider());
   registerEvictFunction(f.sdk as never, f.kv);
   if (aged) {
@@ -1509,12 +1656,16 @@ it.each([false,true])("R7 counts ordinary live grants equally in preview and exe
   await f.add("live", "a", "b");
   await f.add("other", "c", "d");
   await f.kv.set(KV.graphControl, "yield:legacy", [await f.grant("live")]);
-  await f.kv.set(KV.config, "eviction", { maxObservationsPerProject: 1 });
+  for(const id of ["c","d"]) await f.kv.update(KV.observations("other"),id,[{type:"set",path:"importance",value:id==="c"?4:5}]);
   const evict = f.handlers.get("mem::evict")!;
-  expect(await evict({ dryRun: true })).toMatchObject({ capEvictions: 2 });
-  expect(await evict({})).toMatchObject({ capEvictions: 2 });
+  await f.kv.set(KV.config, "eviction", { maxObservationsPerProject: 3 });
+  for(const dryRun of [true,false]) expect(await evict({dryRun})).toMatchObject({capEvictions:0});
+  await f.kv.set(KV.config, "eviction", { maxObservationsPerProject: 1 });
+  for(const dryRun of [true,false]) expect(await evict({dryRun})).toMatchObject({capEvictions:1});
   expect(await f.kv.list(KV.observations("live"))).toHaveLength(2);
-  expect(await f.kv.list(KV.observations("other"))).toHaveLength(0);
+  await f.kv.delete(KV.graphControl,"yield:legacy");
+  expect(await evict({})).toMatchObject({capEvictions:2});
+  expect(await f.kv.list(KV.observations("other"))).toMatchObject([{id:"d"}]);
 });
 
 it("R7 does not delete an extra record after a lost cap deletion acknowledgement", async () => {
@@ -1785,6 +1936,35 @@ it("propagates OpenRouter deferral after a truncated first response", async () =
   expect(await f.run("s")).toMatchObject({deferred:true,failedBatches:0});
   expect(fetch).toHaveBeenCalledTimes(2);
   expect(await f.coverage("s")).toBeNull();
+});
+
+it.each(["slow","deferred","slow end","abort"])("preserves graph transport retries under a %s 503 body",async kind=>{
+  const abort = new AbortController();
+  const cancel = vi.fn();
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const body = new ReadableStream<Uint8Array>({start(controller){stream=controller},cancel});
+  const response = new Response(body,{status:503,headers:{"Content-Type":"application/json","Retry-After":"0"}});
+  const fetch = vi.fn().mockResolvedValueOnce(response).mockResolvedValueOnce(new Response("ok"));
+  vi.stubGlobal("fetch",fetch);
+  let done = false;
+  const result = withGraphYield(() => fetchWithTimeout("https://fixture.invalid",{signal:abort.signal},250))
+    .then(r=>r.status, err=>err.code ?? err.message).finally(()=>{done=true});
+  await vi.advanceTimersByTimeAsync(1);
+  if (kind === "abort") abort.abort(Error("caller stopped"));
+  if (kind === "deferred" || kind==="slow end") {
+    stream.enqueue(new TextEncoder().encode(JSON.stringify({error:deferred})));
+    if (kind==="deferred") stream.close();
+  }
+  await vi.advanceTimersByTimeAsync(199);
+  const onTime=done;
+  if (!done) {
+    try { stream.close(); } catch { /* cancellation already disposed the read */ }
+    await vi.advanceTimersByTimeAsync(100);
+  }
+  expect.soft(onTime).toBe(true);
+  expect.soft(await result).toBe(kind==="slow" ? 200 : kind==="abort" ? "caller stopped" : "foreground_deferred");
+  expect.soft(fetch).toHaveBeenCalledTimes(kind==="slow"?2:1);
+  if (kind!=="deferred") expect(cancel).toHaveBeenCalledOnce();
 });
 
 it("recognizes mixed-case JSON on HTTP errors", async () => {

@@ -94,10 +94,10 @@ async function plan(kv: StateKV, data: GraphEdit, refs: ObservationRef[]) {
   function reviseSource(row: Row, id: string, action: "remove" | "replace" | "restore") {
     const key = digest(id);
     const revision = row.sourceRevisions?.[key] ?? 0;
-    // Even on a first correction the receiving peer must be able to
-    // distinguish the replacement from incidental extraction evidence.
-    if (action === "replace" && revision === 0) {
-      row.sourceRevisions = { ...row.sourceRevisions, [key]: 2 };
+    // Presence marks a replacement for bounded retention. Start at zero:
+    // only an observed removal can be explicitly reversed at revision two.
+    if (action === "replace" && row.sourceRevisions?.[key] === undefined) {
+      row.sourceRevisions = { ...row.sourceRevisions, [key]: 0 };
       return;
     }
     if ((revision % 2 === 1) === (action === "remove")) return;

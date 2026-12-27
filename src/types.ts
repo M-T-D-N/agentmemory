@@ -514,7 +514,7 @@ export type GraphNodeType =
 export interface GraphSourcePage { ids: string[]; next: string }
 export interface GraphSourceRef { tree?: true; address: string; generation: string; total: number; pages: number; hash: string }
 interface GraphSourceEdits {
-  /** Per-source digest counters. Odd removes a link, even explicitly restores it. */
+  /** Zero marks a first replacement. Odd removes a link, positive even explicitly restores it. */
   sourceRevisions?: Record<string, number>;
 }
 export interface GraphNode extends GraphSourceEdits {

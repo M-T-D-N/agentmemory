@@ -21,7 +21,7 @@ export function boundedEvidence(ids: string[], revisions: Row["sourceRevisions"]
   if (ids.length <= limit) return ids;
   if (!revisions) return ids.slice(-limit);
   const ordinary: string[] = [], explicit: string[] = [];
-  for (const id of ids) (revisions[digest(id)] ? explicit : ordinary).push(id);
+  for (const id of ids) (revisions[digest(id)] !== undefined ? explicit : ordinary).push(id);
   return ordinary.concat(explicit).slice(-limit);
 }
 const kind = (row: Row) => "sourceNodeId" in row ? "edge" : "node";

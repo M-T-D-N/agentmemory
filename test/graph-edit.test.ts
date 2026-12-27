@@ -74,6 +74,34 @@ it.each(["bounded", "all"])("includes existing graph rows in mesh after manual e
   }
 });
 
+it.each(["bounded","all"])("does not reverse an unseen peer retraction with a first replacement in %s", async mode => {
+  const a = await fixture("project",mode);
+  const b = await fixture("project",mode);
+  await a.apply(put(),"seed-a");
+  await b.apply({...put(),observationRefs:[ref("1"),ref("3")]},"seed-b");
+  for (const target of [fix,{...fix,targetKind:"edge",targetId:"e"}]) {
+    await a.apply(target,"remove-"+target.targetId);
+    await b.apply({...target,from:ref("1"),to:ref("2")},"replace-"+target.targetId);
+  }
+  const delta = (peer: typeof a) => meshGraphDelta(peer.kv,0,true,true);
+  const first = await delta(a), second = await delta(b);
+  const sync = (peer: typeof a,batch: typeof first) =>
+    persistGraphRecords(peer.kv,batch.graphNodes,batch.graphEdges,{mode:"lww",graphScope:"project"});
+  await sync(a,second);
+  await sync(b,first);
+  for (const peer of [a,b]) {
+    const {node,edge} = await peer.read();
+    for (const row of [node,edge]) {
+      expect(row?.sourceObservationIds).not.toContain("2");
+      expect(row?.sourceObservationIds).toContain("4");
+    }
+  }
+  await a.apply({...fix,from:ref("4"),to:ref("2")},"reverse-after-sync");
+  await sync(b,await delta(a));
+  await sync(b,first);
+  expect((await b.read()).node?.sourceObservationIds).toContain("2");
+});
+
 it.each(["equal", "newer"])("retains the replacement citation on a full bounded %s receiver", async age => {
   const a = await fixture("project","bounded");
   const b = await fixture("project","bounded");

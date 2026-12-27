@@ -88,7 +88,7 @@ function valid(row: unknown, edge: boolean): row is GraphNode | GraphEdge {
   const revisions = value.sourceRevisions;
   if (revisions !== undefined && (!revisions || typeof revisions !== "object" || Array.isArray(revisions) ||
       Object.entries(revisions).some(([key, version]) => !/^[a-f0-9]{64}$/.test(key) ||
-        !Number.isSafeInteger(version) || version < 1))) return false;
+        !Number.isSafeInteger(version) || version < 0))) return false;
   if (edge && value.closedAt !== undefined && !validStamp(value.closedAt)) return false;
   if (edge && value.validityBound !== undefined && !validStamp(value.validityBound)) return false;
   if (edge && value.legacyClosureOrder !== undefined) {
@@ -293,7 +293,7 @@ export async function persistGraphRecords(
           let changedRevision = false;
           if (revisions) {
             for (const [id, version] of Object.entries(incoming.sourceRevisions ?? {})) {
-              if (version <= (revisions[id] ?? 0)) continue;
+              if (version <= (revisions[id] ?? -1)) continue;
               revisions[id] = version;
               changedRevision = true;
             }

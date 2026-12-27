@@ -355,7 +355,7 @@ it("hides interrupted archives by default across ordinary recall", async () => {
   expect.soft((await call("smart-search", { ...args, expandIds: [r.id] })).results).toEqual([]);
   expect.soft((await call("timeline", args)).entries).toEqual([]);
 });
-it.each(["a","z"])("finds an in-project partial match despite rejected source lists (rank %s)", async prefix => {
+it.each(["a","z","exact"])("finds an in-project partial match despite rejected source lists (rank %s)", async prefix => {
   const {kv} = createGraphIndexState();
   await initializeGraphIndex(kv, {status:"ready"});
   await kv.set(KV.sessions,"s",{id:"s",project:"p"});
@@ -367,12 +367,30 @@ it.each(["a","z"])("finds an in-project partial match despite rejected source li
     const id="outside"+i;
     const ids=Array.from({length:32},(_,j)=>"obs_"+i+"_"+j);
     for(const obs of ids) await kv.set(KV.observations("other"),obs,row(obs,"user","other"));
-    await kv.set(KV.graphNodes,id,{...node,id,name:"dense-m"+i,sourceObservationIds:ids});
+    await kv.set(KV.graphNodes,id,{...node,id,name:prefix==="exact"?"dense":"dense-m"+i,sourceObservationIds:ids});
   }
   const q = new GraphRetrieval(kv,()=>"observation",id=>id==="obs_ok"?"s":"other")
     .createQuery(async (_row,sid,read) => (await read<{project:string}>(KV.sessions,sid))?.project==="p");
   expect((await q.searchByEntities(["dense"],1,5)).map(hit=>hit.obsId)).toEqual(["obs_ok"]);
 });
+
+it("checks a second exact citation before dense partial matches consume all reads", async () => {
+  const {kv} = createGraphIndexState();
+  await initializeGraphIndex(kv, {status:"ready"});
+  await kv.set(KV.lifecycle,"active",true);
+  await kv.set(KV.sessions,"s",{id:"s",project:"p"});
+  await kv.set(KV.sessions,"other",{id:"other",project:"outside"});
+  await kv.set(KV.observations("s"),"obs_ok",row("obs_ok","user"));
+  const node = {type:"concept",createdAt:stamp,properties:{}};
+  for(let i=0;i<=100;i++) {
+    const id="dense"+(i?"-"+i:""), obs="obs_other"+i;
+    await kv.set(KV.observations("other"),obs,row(obs,"user","other"));
+    await kv.set(KV.graphNodes,id,{...node,id,name:id,sourceObservationIds:i?[obs]:[obs,"obs_ok"]});
+  }
+  const q = new GraphRetrieval(kv,()=>"observation",id=>id==="obs_ok"?"s":"other")
+    .createQuery(async (_row,sid,read) => (await read<{project:string}>(KV.sessions,sid))?.project==="p");
+  expect((await q.searchByEntities(["dense"],1,5)).map(hit=>hit.obsId)).toEqual(["obs_ok"]);
+}, 20000);
 
 it("authorizes partial hits before dense character postings exhaust discovery", async () => {
   const {kv, calls} = createGraphIndexState();

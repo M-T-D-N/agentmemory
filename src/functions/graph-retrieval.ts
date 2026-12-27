@@ -214,24 +214,31 @@ export class GraphQuery {
     return this.run(JSON.stringify(["entities", names, maxDepth, maxResults, targetLayer]), async () => {
       const reader = await this.load();
       if (!reader) return [];
-      const selected = new Map<string, GraphNode>();
       const exactNames = new Set(names);
+      const exact = new Set<string>();
+      const candidates = new Map<string, GraphNode>();
+      const discoveryReads = () => reader.remainingReads - FINAL_EVIDENCE_READS -
+        Math.max(1, Math.min(MAX_START_NODES, candidates.size)) * PARTIAL_SOURCE_READS;
+      // An exact name is a ranking preference, not proof of project ownership.
+      // Collect both kinds of matches before spending any reads on their sources.
       for (const name of names) {
-        if (reader.remainingReads <= FINAL_EVIDENCE_READS + 1) { this.truncated(); break; }
-        const page = await reader.posting("name", name, { limit: MAX_START_NODES, maxLinkedEntries: reader.remainingReads - FINAL_EVIDENCE_READS - 1 });
+        const linkedBudget = discoveryReads() - 2;
+        if (linkedBudget <= 0) { this.truncated(); break; }
+        const page = await reader.posting("name", name, { limit: MAX_START_NODES, maxLinkedEntries: linkedBudget });
         if (page.cursor) this.truncated();
         for (const id of page.ids) {
-          if (selected.size >= MAX_START_NODES || reader.remainingReads <= FINAL_EVIDENCE_READS) { this.truncated(); break; }
+          if (exact.has(id)) continue;
+          if (discoveryReads() <= 0) { this.truncated(); break; }
           const node = await reader.getNode(id);
-          if (node && !node.stale && nodeNames(node).some((value) => exactNames.has(value)) && await this.backed(reader, node)) selected.set(id, node);
+          if (node && !node.stale && nodeNames(node).some(value => exactNames.has(value))) {
+            exact.add(id);
+            candidates.set(id, node);
+          }
         }
       }
-      const partialCandidates = new Map<string, GraphNode>();
-      const discoveryReads = () => reader.remainingReads - FINAL_EVIDENCE_READS -
-        Math.max(1, Math.min(MAX_START_NODES - selected.size, partialCandidates.size)) * PARTIAL_SOURCE_READS;
       const examined = new Set<string>();
       discovery: for (const name of names) {
-        if (selected.size >= MAX_START_NODES || reader.exhausted || reader.remainingReads <= FINAL_EVIDENCE_READS) break;
+        if (reader.exhausted || discoveryReads() <= 0) { this.truncated(); break; }
         const characters = [...new Set([...name].filter((value) => value.trim()))];
         if (characters.length > 16) this.truncated();
         for (const [position, character] of characters.slice(0, 16).entries()) {
@@ -240,46 +247,53 @@ export class GraphQuery {
           const page = await reader.posting("character", character, { limit: position === 0 ? MAX_CANDIDATES : 16, maxLinkedEntries: linkedBudget });
           if (page.cursor) this.truncated();
           for (const id of page.ids) {
-            if (selected.has(id) || examined.has(id)) continue;
+            if (candidates.has(id) || examined.has(id)) continue;
             if (examined.size >= MAX_CANDIDATES || discoveryReads() <= 0) { this.truncated(); break discovery; }
             examined.add(id);
             const node = await reader.getNode(id);
             if (node && !node.stale && nodeNames(node).some(value => names.some(term =>
               value.includes(term) || term.includes(value)))) {
-              partialCandidates.set(id, node);
+              candidates.set(id, node);
             }
           }
         }
       }
-      const orderedPartials = [...partialCandidates.values()].sort((a, b) => compareText(normalizeGraphIndexText(a.name), normalizeGraphIndexText(b.name)) || compareText(a.id, b.id));
-      // Probe one citation per candidate per round in rank order. A long
-      // out-of-project source list cannot monopolize the discovery budget.
-      const available = MAX_START_NODES - selected.size;
+      const rankedNodes = [...candidates.values()].sort((a, b) =>
+        Number(exact.has(b.id)) - Number(exact.has(a.id)) ||
+        compareText(normalizeGraphIndexText(a.name), normalizeGraphIndexText(b.name)) || compareText(a.id, b.id));
+      // Give exact names a head start, reserving half the available reads for
+      // partial matches. Resume unfinished candidates one citation per round.
       const backed = new Set<string>();
-      for (let offset = 0; available && orderedPartials.length; offset++) {
-        let retry = false, found = 0;
-        for (const node of orderedPartials) {
-          if (found >= available) { this.truncated(); break; }
-          if (backed.has(node.id)) { found++; continue; }
-          if (reader.remainingReads <= FINAL_EVIDENCE_READS || reader.exhausted) {
-            this.truncated();
-            break;
+      const offsets = new Map<string, number>();
+      const probe = async (pool: GraphNode[], floor: number) => {
+        let retry = true;
+        while (retry) {
+          retry = false;
+          let found = 0;
+          for (const node of pool) {
+            if (found >= MAX_START_NODES) { this.truncated(); return; }
+            if (backed.has(node.id)) { found++; continue; }
+            const sources = node.sourceObservationIds ?? [];
+            const offset = offsets.get(node.id) ?? 0;
+            if ("indexIncomplete" in node && node.indexIncomplete) this.truncated();
+            if (offset >= sources.length) continue;
+            if (reader.remainingReads <= floor || reader.exhausted) {
+              if (floor === FINAL_EVIDENCE_READS || reader.exhausted) this.truncated();
+              return;
+            }
+            offsets.set(node.id, offset + 1);
+            if (await this.source(reader, sources[offset])) {
+              backed.add(node.id);
+              found++;
+            } else if (sources.length > offset + 1) retry = true;
           }
-          const sources = node.sourceObservationIds ?? [];
-          if ("indexIncomplete" in node && node.indexIncomplete) this.truncated();
-          if (sources[offset] && await this.source(reader, sources[offset])) {
-            backed.add(node.id);
-            found++;
-          } else if (sources.length > offset + 1) retry = true;
         }
-        if (!retry || reader.remainingReads <= FINAL_EVIDENCE_READS || reader.exhausted) break;
+      };
+      if (exact.size && exact.size < rankedNodes.length) {
+        await probe(rankedNodes.slice(0, exact.size), Math.ceil((reader.remainingReads + FINAL_EVIDENCE_READS) / 2));
       }
-      for (const node of orderedPartials) {
-        if (selected.size >= MAX_START_NODES) break;
-        if (backed.has(node.id)) selected.set(node.id, node);
-      }
-      const nodes = [...selected.values()].sort((a, b) =>
-        Number(nodeNames(b).some((n) => exactNames.has(n))) - Number(nodeNames(a).some((n) => exactNames.has(n))) || compareText(normalizeGraphIndexText(a.name), normalizeGraphIndexText(b.name)) || compareText(a.id, b.id));
+      await probe(rankedNodes, FINAL_EVIDENCE_READS);
+      const nodes = rankedNodes.filter(node => backed.has(node.id)).slice(0, MAX_START_NODES);
       const results = new Map<string, GraphRetrievalResult>();
       const excluded = new Set<string>();
       for (const node of nodes) await this.append(reader, node, results, excluded, 1, 0, targetLayer);

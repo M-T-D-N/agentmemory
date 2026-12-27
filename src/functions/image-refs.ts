@@ -137,8 +137,20 @@ export async function restoreImageRef(
     else await reconcileRelease(kv, filePath, "claim");
     if (!existsSync(filePath)) return;
     const row = await kv.get<StoredEmbedding>(KV.imageEmbeddings, filePath) ?? vector as StoredEmbedding | undefined;
-    // The restored capture is older than those that the row names already.
-    if (row) await kv.set(KV.imageEmbeddings, filePath, { ...row, owners: imageOwners(row).reduce(withImageOwner, withImageOwner([], owner)) });
+    if (!row) return;
+    // A merged snapshot prepends an older capture. Record that position
+    // before publishing the vector so it survives overlapping restores.
+    const prior = imageOwners(row);
+    const owners = prior.reduce(withImageOwner, withImageOwner([], owner));
+    const matches = (o: ImageOwner) => o.sessionId === owner.sessionId && o.observationId === owner.observationId;
+    if (owner.observationId && owners[0] && matches(owners[0]) && !prior.some(matches)) {
+      const holds = await kv.get<ImageHolds>(KV.archiveRows, holdKey(filePath));
+      const token = ownerKey(owner);
+      if (holds && !holds.order.includes(token)) {
+        await kv.set(KV.archiveRows, holdKey(filePath), { ...holds, order: [token, ...holds.order] });
+      }
+    }
+    await kv.set(KV.imageEmbeddings, filePath, { ...row, owners });
   });
 }
 

@@ -10,6 +10,9 @@ import { KV } from "../src/state/schema.js";
 import { initializeGraphIndex } from "../src/state/graph-retrieval-index.js";
 import { registerGraphFunction } from "../src/functions/graph.js";
 import { registerEvictFunction } from "../src/functions/evict.js";
+import { registerSummarizeFunction } from "../src/functions/summarize.js";
+import { summaryFingerprint, summaryObservations } from "../src/functions/summary-state.js";
+import type { Session, CompressedObservation } from "../src/types.js";
 import { registerEventTriggers } from "../src/triggers/events.js";
 import { graphWork, GRAPH_LLM_RETRY_MS } from "../src/functions/graph-extraction.js";
 import * as providers from "../src/providers/index.js";
@@ -711,6 +714,27 @@ it("retires protection from discarded generations when yield is disabled", async
   registerEvictFunction(f.sdk as never,f.kv);
   await f.kv.set(KV.config,"eviction",{maxObservationsPerProject:1});
   expect(await f.evict()).toMatchObject({capEvictions:1});
+});
+
+it("previews a drained graph-only session only with complete current summary coverage", async () => {
+  const f = await recoveryFixture();
+  f.handlers.set("mem::summarize",async () => ({success:false,error:"no_provider"}));
+  await f.evict();
+  for (let i=0;i<4;i++) await f.resume();
+  const session = await f.kv.get<Session>(KV.sessions, f.id);
+  const rows = summaryObservations(await f.kv.list<CompressedObservation>(KV.observations(f.id)));
+  const llm = provider();
+  registerSummarizeFunction(f.sdk as never, f.kv, llm);
+  const preview = () => f.handlers.get("mem::evict")!({dryRun:true});
+  for (const count of [1,2]) {
+    await f.kv.set(KV.summaries, f.id, { sessionId:f.id, observationCount:count,
+      coveredFingerprint:summaryFingerprint(session!,rows.slice(0,count)) });
+    expect(await preview()).toMatchObject({staleSessions:Number(count === 2)});
+    expect(await f.live()).toEqual(session);
+  }
+  expect(await f.evict()).toMatchObject({staleSessions:1});
+  expect(await f.live()).toBeNull();
+  expect(llm.summarize).not.toHaveBeenCalled();
 });
 
 it("expires a drained graph-only session after its last input is removed", async () => {

@@ -1,6 +1,7 @@
 import type { IIIClient } from "iii-sdk";
 import { createHash } from "node:crypto";
 import { ensureGraphOwner, graphGrantPending } from "./graph-resume.js";
+import { summaryCovers, summaryObservations } from "./summary-state.js";
 import { getGraphGeneration, pinGraphState } from "../state/graph-generation.js";
 import { markCaptureEventDeleted } from "../capture/event-record.js";
 import type {
@@ -188,14 +189,15 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
       const summaries = await kv
         .list<SessionSummary>(KV.summaries)
         .catch(() => []);
-      const summaryIds = new Set(summaries.map((s) => s.sessionId));
+      const summaryBySession = new Map(summaries.map((s) => [s.sessionId, s]));
 
       for (const session of sessions) {
         if (!session.startedAt) continue;
         const age = now - new Date(session.startedAt).getTime();
         const staleDays = cfg.staleSessionDays * MS_PER_DAY;
         if (age > staleDays) {
-          const summarized = summaryIds.has(session.id);
+          const summary = summaryBySession.get(session.id);
+          const summarized = !!summary;
           const key = "evict:" + createHash("sha256").update(session.id).digest("hex");
           // A successful stop may publish its summary well before extraction
           // finishes. Only a receipt for this exact recovery can resume deletion.
@@ -268,7 +270,11 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV): void {
               if (hasCompressedObservations && !((summarized || receipt?.graphOnly) && receipt?.admitted)) {
                 protectedSessions.add(session.id);
               }
-              if (changed || (receipt?.graphOnly && !emptyRecovery)) continue;
+              if (changed) continue;
+              // Summarize accepts a covering fingerprint even with no provider.
+              // Check that same read-only path without invoking the provider.
+              if (receipt?.graphOnly && !emptyRecovery && (!summary || !hasCompressedObservations ||
+                  !summaryCovers(session, summaryObservations(observations.filter(isCompressedObservation)), summary))) continue;
               if (hasCompressedObservations || observations.length === 0) stats.staleSessions++;
               continue;
             }

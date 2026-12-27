@@ -1031,6 +1031,26 @@ it("accepts a legacy summary label alongside its archived session but checks bot
   expect(await check("s","legacy","p")).toBe(false);
 });
 
+it("skips a reserved live header without blocking unrelated imports or filling missing slots", async () => {
+  const {kv,move} = archiveFixture();
+  await kv.set(KV.sessions,"s",{...session,title:"original"});
+  await kv.set(scope,"a",{id:"a",sessionId:"s",title:"held"});
+  expect(await move("observation","a")).toMatchObject({success:true});
+  const live = await kv.get(KV.sessions,"s");
+  const run = (extra: object = {}) => createImporter(kv as never)({
+    strategy:"skip", exportData:{version:VERSION,sessions:[{...session,title:"incoming"},{...session,id:"other"}],
+      observations:{},memories:[],summaries:[],...extra} as never,
+  });
+  expect(await run({summaries:[{sessionId:"s",project:"p"}]})).toMatchObject({success:false,error:"replay_blocked"});
+  expect(await run({observations:{s:[{id:"a",sessionId:"s"}]}})).toMatchObject({success:false,error:"replay_blocked"});
+  expect(await kv.get(KV.sessions,"other")).toBeNull();
+  expect(await run()).toMatchObject({success:true});
+  expect(await kv.get(KV.sessions,"s")).toEqual(live);
+  expect(await kv.get(KV.sessions,"other")).toMatchObject({id:"other"});
+  await kv.delete(KV.sessions,"s");
+  expect(await run()).toMatchObject({success:false,error:"replay_blocked"});
+});
+
 it("rejects imports into an archived observation's reserved summary slot", async () => {
   const {kv,move} = archiveFixture();
   await kv.set(KV.sessions,"s",session);

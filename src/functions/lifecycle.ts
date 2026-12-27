@@ -87,7 +87,7 @@ export interface ObservationVault {
 export const sessionVault = (project: string, sid: string) => address(project, "metadata", sid);
 export const imageVault = (vault: string, image: string) => digest(["owner", vault, image]);
 
-export async function allowsArchive(kv: StateKV, data: Partial<ExportData>) {
+export async function allowsArchive(kv: StateKV, data: Partial<ExportData>, skipHeaders?: Set<string>) {
   if (!(await kv.get(KV.lifecycle, "active"))) return true;
   const owners = new Map<string, string>();
   // The header and summary share the same reservation while a partial
@@ -100,7 +100,15 @@ export async function allowsArchive(kv: StateKV, data: Partial<ExportData>) {
     return false;
   };
   for (const s of data.sessions ?? []) {
-    if (await blocked(kv, s.project ?? "", s.id) || await reserved(s.id, s.project ?? "")) return false;
+    if (await blocked(kv, s.project ?? "", s.id)) return false;
+    if (await reserved(s.id, s.project ?? "")) {
+      // Only the surviving header is a no-op. Keep checking every incoming
+      // observation and summary against its own reservation below.
+      if (!skipHeaders) return false;
+      const live = await kv.get<Session>(KV.sessions, s.id);
+      if (!live || live.project !== s.project) return false;
+      skipHeaders.add(s.id);
+    }
     owners.set(s.id, s.project ?? "");
   }
   const owner = async (sid: string) =>

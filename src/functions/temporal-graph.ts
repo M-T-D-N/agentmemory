@@ -224,6 +224,7 @@ export function registerTemporalGraphFunctions(
                 sourceObservationIds: boundSources(
                   prior.sourceObservationIds ?? [],
                   node.sourceObservationIds ?? [],
+                  prior.sourceRevisions,
                 ),
                 properties: { ...prior.properties, ...node.properties },
                 updatedAt: new Date().toISOString(),

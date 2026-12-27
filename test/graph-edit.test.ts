@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createGraphIndexState } from "./helpers/graph-index-state.js";
-import { registerGraphFunction } from "../src/functions/graph.js";
+import { persistGraphDelta, registerGraphFunction } from "../src/functions/graph.js";
 import { registerRememberFunction } from "../src/functions/remember.js";
 import { meshGraphDelta, projectGraph } from "../src/state/graph-project.js";
 import { expandSources } from "../src/state/graph-provenance.js";
@@ -110,6 +110,32 @@ it.each(["all", "bounded"])("keeps corrected sources across stale peers and expl
   for (const row of [node, edge]) {
     expect(row?.sourceObservationIds).not.toContain("4");
     expect(row?.sourceObservationIds).toEqual(expect.arrayContaining(["2", "peer-only"]));
+  }
+});
+
+it.each(["all","bounded"])("keeps a Mesh correction through local re-extraction in %s", async mode => {
+  const a = await fixture("project", mode);
+  const b = await fixture("project", mode);
+  await a.apply(put(), "seed");
+  const stale = await meshGraphDelta(a.kv, 0, true, true);
+  const sync = async (from: typeof a, to: typeof a) => {
+    const delta = await meshGraphDelta(from.kv, 0, true, true);
+    await persistGraphRecords(to.kv, delta.graphNodes, delta.graphEdges, {mode:"lww",graphScope:"project"});
+  };
+  await sync(a,b);
+  await a.apply(fix, "correct-node");
+  await a.apply({...fix, targetKind:"edge", targetId:"e"}, "correct-edge");
+  await sync(a,b);
+  for (const row of [...stale.graphNodes, ...stale.graphEdges]) row.sourceObservationIds = ["2","fresh"];
+  await persistGraphDelta(b.kv, stale.graphNodes, stale.graphEdges);
+  await sync(b,a);
+  await sync(a,b);
+  for (const peer of [a,b]) {
+    const {node,edge} = await peer.read();
+    for (const row of [node,edge]) {
+      expect(row?.sourceObservationIds).not.toContain("2");
+      expect(row?.sourceObservationIds).toEqual(expect.arrayContaining(["4","fresh"]));
+    }
   }
 });
 

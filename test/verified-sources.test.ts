@@ -106,6 +106,21 @@ it.each([true, false])("updates verification without strengthening the same sour
   }
 });
 
+it.each([true, false])("recognizes a verified retry after its label ages out (deleted: %s)", async deleted => {
+  const { call, kv } = await fixture();
+  const request = { ...input, sourceIds: [address.observationId] };
+  const { lesson } = await call("lesson-save", request);
+  const { lesson: filled } = await call("lesson-save", {
+    content: input.content, project: input.project, sourceIds: Array.from({length: 50}, (_, i) => "label-" + i),
+  });
+  expect(filled.sourceIds).not.toContain(address.observationId);
+  expect(filled.observationRefs).toEqual([address]);
+  if (deleted) await call("lesson-delete", { lessonId: lesson.id });
+  const before = await kv.get(KV.lessons, lesson.id);
+  expect(await call("lesson-save", request)).toMatchObject({action:"unchanged"});
+  expect(await kv.get(KV.lessons, lesson.id)).toEqual(before);
+});
+
 it("does not strengthen or revive a lesson on an observation-only retry", async () => {
   const { call } = await fixture();
   const { lesson } = await call("lesson-save", input);

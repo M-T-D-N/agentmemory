@@ -2,7 +2,7 @@ import { editGraph, type GraphEdit } from "./graph-edit.js";
 import { persistGraphRecords, type GraphIngestionOptions } from "../state/graph-ingestion.js";
 import { getGraphIndexStatus } from "../state/graph-retrieval-index.js";
 import { projectGraph, projectKey, projectScoped, writeGraph } from "../state/graph-project.js";
-import { allSources, expandSources, protectedSources, storeSources, planSources } from "../state/graph-provenance.js";
+import { allSources, expandSources, protectedSources, storeSources, planSources, sourceIsActive } from "../state/graph-provenance.js";
 import { backfillPromotedEdges, queryGraphIndex, type IndexedGraphQuery } from "./graph-index-query.js";
 import { isLegacyGraphState, pinGraphState, resetGraphGeneration } from "../state/graph-generation.js";
 import type { IIIClient } from "iii-sdk";
@@ -259,7 +259,13 @@ async function applyDegreeDelta(
 
 export const MAX_GRAPH_SOURCE_OBSERVATIONS = 32;
 
-export function boundSources(existing: string[], incoming: string[]): string[] {
+export function boundSources(existing: string[], incoming: string[], revisions?: GraphNode["sourceRevisions"]): string[] {
+  // Extraction can replay corrected observations. Only an explicit edit
+  // can reinstate them, and they must not consume a bounded slot.
+  if (revisions) {
+    existing = existing.filter(id => sourceIsActive(revisions, id));
+    incoming = incoming.filter(id => sourceIsActive(revisions, id));
+  }
   const merged = new Set(existing);
   // Full history is append-only. Reordering old IDs shifts every sealed page.
   if (allSources()) {
@@ -289,6 +295,7 @@ function mergeNode(
     sourceObservationIds: boundSources(
       existing.sourceObservationIds ?? [],
       incoming.sourceObservationIds ?? [],
+      existing.sourceRevisions,
     ),
     properties: { ...existing.properties, ...incoming.properties },
     updatedAt: capturedAt,
@@ -302,6 +309,7 @@ function mergeEdge(existing: GraphEdge, incoming: GraphEdge): GraphEdge {
     sourceObservationIds: boundSources(
       existing.sourceObservationIds ?? [],
       incoming.sourceObservationIds ?? [],
+      existing.sourceRevisions,
     ),
   };
 }
@@ -320,11 +328,11 @@ function parseAttrs(raw: string): Record<string, string> {
 // mention that changes nothing, not even the order that trimming relies on, is
 // left alone.
 function addsNothing(
-  existing: { sourceObservationIds?: string[]; properties?: Record<string, unknown> },
+  existing: { sourceObservationIds?: string[]; properties?: Record<string, unknown>; sourceRevisions?: GraphNode["sourceRevisions"] },
   incoming: { sourceObservationIds?: string[]; properties?: Record<string, unknown> },
 ): boolean {
   const sources = existing.sourceObservationIds ?? [];
-  const merged = boundSources(sources, incoming.sourceObservationIds ?? []);
+  const merged = boundSources(sources, incoming.sourceObservationIds ?? [], existing.sourceRevisions);
   return merged.length === sources.length && merged.every((id, index) => id === sources[index]) &&
     Object.entries(incoming.properties ?? {}).every(([key, value]) => existing.properties?.[key] === value);
 }

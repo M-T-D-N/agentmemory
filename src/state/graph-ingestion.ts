@@ -3,7 +3,7 @@ import type { StateKV } from "./kv.js";
 import { KV } from "./schema.js";
 import { pinGraphState, replaceGraphGeneration } from "./graph-generation.js";
 import { isKeyedLockHeld, withKeyedLock } from "./keyed-mutex.js";
-import { allSources, digest, earlierEnd, expandSources, journalLimit, protectedSources, planSources, validateFullSources } from "./graph-provenance.js";
+import { allSources, earlierEnd, expandSources, journalLimit, protectedSources, planSources, sourceIsActive, validateFullSources } from "./graph-provenance.js";
 import { hasProtectedPartition, projectKey, projectScoped, validateProject, writeGraph } from "./graph-project.js";
 import { withoutGraphRecovery } from "./graph-consistency.js";
 
@@ -298,7 +298,7 @@ export async function persistGraphRecords(
               changedRevision = true;
             }
           }
-          const keepSource = (id: string) => !revisions || (revisions[digest(id)] ?? 0) % 2 === 0;
+          const keepSource = (id: string) => sourceIsActive(revisions, id);
           const priorClosed = item.edge && (old as GraphEdge | null)?.isLatest === false;
           const incomingClosed = item.edge && (incoming as GraphEdge).isLatest === false;
           const newerClosure = incomingClosed && (!priorClosed || closureWins(incoming as GraphEdge, old as GraphEdge));

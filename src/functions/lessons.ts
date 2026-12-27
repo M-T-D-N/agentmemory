@@ -180,9 +180,12 @@ export function registerLessonsFunctions(sdk: IIIClient, kv: StateKV): void {
         const refs = existing?.observationRefs ?? [];
         const addedRefs = data.observationRefs?.filter(ref => !refs.some(old =>
           old.sessionId === ref.sessionId && old.observationId === ref.observationId)) ?? [];
-        // Verifying a known batch adds addresses, not another reinforcement.
+        // A verified address survives eviction from the bounded source ID list.
+        // Free-form labels still count as new unless explicitly recorded.
+        const verifiedRetry = (id: string) => data.observationRefs?.some(ref =>
+          ref.observationId === id && refs.some(old => old.observationId === id && old.sessionId === ref.sessionId));
         const repeated = sourceIds.length > 0
-          ? sourceIds.every(id => existing?.sourceIds?.includes(id))
+          ? sourceIds.every(id => existing?.sourceIds?.includes(id) || verifiedRetry(id))
           : !!data.observationRefs?.length && !addedRefs.length;
         if (existing?.deleted && repeated) {
           return { success: true, action: "unchanged", deleted: true };

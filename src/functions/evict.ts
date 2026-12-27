@@ -15,7 +15,7 @@ import type {
 } from "../types.js";
 import { KV } from "../state/schema.js";
 import { StateKV, collectAll } from "../state/kv.js";
-import { withKeyedLock } from "../state/keyed-mutex.js";
+import { withKeyedLock, withKeyedLocks } from "../state/keyed-mutex.js";
 import { deleteMemoryUnderLock } from "../state/memory-utils.js";
 import { removeSessionFromProjectIndex } from "../state/session-index.js";
 import { unindexObservationSession } from "../state/obs-index.js";
@@ -145,32 +145,45 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
       // A failed stop may have written the summary but not yet queued a
       // grant. Keep its inputs intact for the receipt's next admission.
       const protectedSessions = new Set<string>();
-      const coveredOnly = new Map<string, { coverage: GraphCoverage; owner: string; generation: string | null }>();
+      // Paused recovery may contribute to a cap only while the *counted*
+      // sessions are still the drained inputs, regardless of which row ranks first.
+      const paused = new Map<string, {
+        owner: string; generation: string | null; revision: string; rows: Map<string, string>;
+      }>();
+      const version = (row: unknown) => createHash("sha256").update(JSON.stringify(row)).digest("hex");
       // Match reservation order. No provider or summary call under these locks.
       const withDeletionLock = <T>(id: string, remove: () => Promise<T>) =>
         withKeyedLock("graph:admission", () => withKeyedLock(`obs:${id}`, remove));
-      const withPruningLock = <T>(id: string, fenced: boolean, remove: () => Promise<T>) =>
-        withDeletionLock(id, () => fenced ? withKeyedLock("graph:persist", remove) : remove());
-      const removeObservation = (
+      const withVerifiedInputs = <T>(ids: string[], selected: string[], run: () => Promise<T>) =>
+        withKeyedLock("graph:admission", () => withKeyedLocks(
+          [...ids, ...selected].map(id => `obs:${id}`), () => withKeyedLock("graph:persist", async () => {
+            try {
+              const generation = await getGraphGeneration(kv);
+              for (const id of ids) {
+                const proof = paused.get(id)!;
+                const owner = await kv.get<Session>(KV.sessions, id);
+                if (proof.generation !== generation || !owner || owner.graphInstanceId !== proof.owner ||
+                    sessionRevision(owner) !== proof.revision || await graphGrantPending(kv, owner)) return null;
+                const rows = await kv.list<CompressedObservation | RawObservation>(KV.observations(id));
+                if (rows.length !== proof.rows.size || rows.some(row => proof.rows.get(row.id) !== version(row))) return null;
+              }
+            } catch (error) {
+              logger.warn("Paused retention check failed", { error: String(error) });
+              return null;
+            }
+            return run();
+          }),
+        ));
+      const removeLocked = async (
         sessionId: string,
         selected: CompressedObservation,
         eligible: (current: CompressedObservation) => boolean,
-        capGeneration?: string | null,
-      ) => withPruningLock(sessionId, capGeneration !== undefined || coveredOnly.has(sessionId), async () => {
-        // Reset can invalidate a different row counted toward this project.
-        // Hold the publication lock from that check through deletion.
-        if (capGeneration !== undefined && await getGraphGeneration(kv) !== capGeneration) return null;
+      ) => {
         const current = await kv.get<CompressedObservation>(KV.observations(sessionId), selected.id);
         if (!current) return undefined;
         if (!eligible(current)) return null;
-        const proof = coveredOnly.get(sessionId);
         if (cooperative || tracked.has(sessionId)) {
           const session = await kv.get<Session>(KV.sessions, sessionId);
-          if (proof && (session?.graphInstanceId !== proof.owner ||
-              await getGraphGeneration(kv) !== proof.generation || !hasModelCoverage(proof.coverage, current))) {
-            protectedSessions.add(sessionId);
-            return null;
-          }
           if (session && await graphGrantPending(kv, session)) {
             protectedSessions.add(sessionId);
             return null;
@@ -186,8 +199,9 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
         getSearchIndex().remove(selected.id);
         vectorIndexRemove(selected.id);
         indexCleaned = true;
+        paused.get(sessionId)?.rows.delete(selected.id);
         return current;
-      });
+      };
 
       const configOverride = await kv
         .get<Partial<EvictionConfig>>(KV.config, "eviction")
@@ -281,6 +295,12 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
             // session needs neither graph input nor a replacement summary.
             const emptyRecovery = observations.length === 0 && !!receipt?.graphOnly;
             const changed = !emptyRecovery && !!receipt && receipt.revision !== fingerprint();
+            if (!extractionEnabled && receipt?.graphOnly && receipt.admitted && !emptyRecovery &&
+                session.graphInstanceId && generation !== undefined) {
+              // Include the initial exact receipt as well as subsequent partial sweeps.
+              paused.set(session.id, {owner: session.graphInstanceId, generation, revision,
+                rows: new Map(observations.map(row => [row.id, version(row)]))});
+            }
             if (receipt && changed) {
               if (!extractionEnabled) {
                 // A previous cap or age sweep can shrink a drained batch.
@@ -288,10 +308,8 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
                 const coverage = receipt.graphOnly
                   ? await kv.get<GraphCoverage>(KV.graphCoverage, session.id).catch(() => null)
                   : null;
-                if (session.graphInstanceId && generation !== undefined && coverage?.sessionId === session.id && observations.every(row =>
-                  isCompressedObservation(row) && hasModelCoverage(coverage, row))) {
-                  coveredOnly.set(session.id, { coverage, owner: session.graphInstanceId, generation });
-                } else protectedSessions.add(session.id);
+                if (!paused.has(session.id) || coverage?.sessionId !== session.id || !observations.every(row =>
+                  isCompressedObservation(row) && hasModelCoverage(coverage, row))) protectedSessions.add(session.id);
                 continue;
               }
               if (summarized && receipt.admitted && !receipt.graphOnly) continue;
@@ -426,64 +444,90 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
         await runRecoveredSessionConsolidation(sdk);
       }
 
-      const projectObs = new Map<string, CompressedObservation[]>();
-      for (const session of sessions) {
-        const obs = await kv
-          .list<CompressedObservation>(KV.observations(session.id))
-          .catch(() => []);
-        const compressed = obs.filter((o) => o.title);
+      // Use the same observation locks for both retention policies. With a
+      // paused contributor the batch has one snapshot, including in previews.
+      const pruneRows = async (
+        rows: CompressedObservation[], counted: string[], limit: number,
+        kind: "lowImportanceObs" | "capEvictions",
+        eligible: (current: CompressedObservation, selected: CompressedObservation) => boolean,
+      ) => {
+        const cap = kind === "capEvictions";
         const discarded = new Set<string>();
+        const deferred: CompressedObservation[] = [];
+        const finish = async (row: CompressedObservation) => {
+          await unindexObservationSession(kv, row.id).catch(() => {});
+          if (row.imageData) await releaseImageRef(kv, sdk, row.id, row.imageData);
+          if (row.imageRef && row.imageRef !== row.imageData) await releaseImageRef(kv, sdk, row.id, row.imageRef);
+          await recordAudit(kv, "delete", "mem::evict", [row.id], {
+            resource: "observation", sessionId: row.sessionId, dryRun,
+            reason: cap ? "project_observation_cap" : "low_importance_old_observation",
+          });
+        };
+        // With extraction paused a changed candidate ends the cap pass.
+        const shortlist = counted.length ? rows.slice(0, limit) : rows;
+        const run = async () => {
+          let remaining = limit;
+          for (const row of shortlist) {
+            if (remaining <= 0) break;
+            if (protectedSessions.has(row.sessionId)) continue;
+            if (dryRun) {
+              discarded.add(row.id);
+              stats[kind]++;
+              remaining--;
+              continue;
+            }
+            const remove = () => removeLocked(row.sessionId, row, current => eligible(current, row));
+            let removed: CompressedObservation | null | undefined;
+            try {
+              removed = counted.length ? await remove() : await withDeletionLock(row.sessionId, remove);
+            } catch (error) {
+              logger.warn("Eviction delete failed", { resource: "observation", sessionId: row.sessionId,
+                id: row.id, error: String(error) });
+              if (cap) break;
+              continue;
+            }
+            if (removed === null) {
+              // Do not evict a higher-ranked row after the order changed.
+              if (cap && (!extractionEnabled || !protectedSessions.has(row.sessionId))) break;
+              continue;
+            }
+            discarded.add(row.id);
+            remaining--; // Already absent also satisfies the cap.
+            if (!removed) continue;
+            stats[kind]++;
+            if (counted.length) deferred.push(removed);
+            else await finish(removed);
+          }
+        };
+        if (shortlist.length && counted.length) {
+          const checked = await withVerifiedInputs(counted, shortlist.map(row => row.sessionId), run);
+          if (checked === null) for (const id of counted) protectedSessions.add(id);
+          // Preserve cleanup for every confirmed removal if one audit fails.
+          const failures: unknown[] = [];
+          for (const row of deferred) {
+            try { await finish(row); } catch (error) { failures.push(error); }
+          }
+          if (failures.length) throw failures[0];
+        } else await run();
+        return discarded;
+      };
+
+      const projectObs = new Map<string, CompressedObservation[]>();
+      const oldAndLow = (o: CompressedObservation) => Boolean(o.title && o.timestamp) &&
+        now - new Date(o.timestamp).getTime() > cfg.lowImportanceMaxDays * MS_PER_DAY &&
+        (o.importance ?? 5) < cfg.lowImportanceThreshold;
+      for (const session of sessions) {
+        const obs = await kv.list<CompressedObservation>(KV.observations(session.id)).catch(() => []);
+        const compressed = obs.filter(o => o.title && o.sessionId === session.id);
         if ((dryRun || !extractionEnabled) && session.graphInstanceId && !protectedSessions.has(session.id)) {
           if (await graphGrantPending(kv, session).catch(() => true)) protectedSessions.add(session.id);
         }
-        // A paused extractor cannot discharge its old grants. Keep those
-        // inputs without charging other sessions for the suspended backlog.
+        const low = protectedSessions.has(session.id) ? [] : compressed.filter(oldAndLow);
+        const discarded = await pruneRows(low, paused.has(session.id) ? [session.id] : [], low.length,
+          "lowImportanceObs", oldAndLow);
+        // A paused extractor cannot discharge its old grants. Never charge
+        // those inputs to a different session's retention budget.
         if (!extractionEnabled && protectedSessions.has(session.id)) continue;
-
-        for (const o of compressed) {
-          if (protectedSessions.has(session.id)) break;
-          if (!o.timestamp) continue;
-          const age = now - new Date(o.timestamp).getTime();
-          const maxAge = cfg.lowImportanceMaxDays * MS_PER_DAY;
-          if (
-            age > maxAge &&
-            (o.importance ?? 5) < cfg.lowImportanceThreshold
-          ) {
-            if (dryRun) {
-              discarded.add(o.id);
-              stats.lowImportanceObs++;
-            } else {
-              let removed: CompressedObservation | null | undefined;
-              try {
-                removed = await removeObservation(session.id, o, (current) =>
-                  Boolean(current.title) && now - new Date(current.timestamp).getTime() > maxAge &&
-                  (current.importance ?? 5) < cfg.lowImportanceThreshold,
-                );
-                if (removed !== null) discarded.add(o.id);
-                if (!removed) continue;
-                stats.lowImportanceObs++;
-              } catch (err) {
-                logger.warn("Eviction delete failed", {
-                  resource: "observation",
-                  id: o.id,
-                  sessionId: session.id,
-                  error: err instanceof Error ? err.message : String(err),
-                });
-                continue;
-              }
-              await unindexObservationSession(kv, o.id).catch(() => {});
-              if (removed.imageData) await releaseImageRef(kv, sdk, o.id, removed.imageData);
-              if (removed.imageRef && removed.imageRef !== removed.imageData) await releaseImageRef(kv, sdk, o.id, removed.imageRef);
-              await recordAudit(kv, "delete", "mem::evict", [o.id], {
-                resource: "observation",
-                reason: "low_importance_old_observation",
-                sessionId: session.id,
-                dryRun,
-              });
-            }
-          }
-        }
-
         const project = session.project || "unknown";
         const existing = projectObs.get(project) || [];
         existing.push(...compressed.filter(o => !discarded.has(o.id)));
@@ -498,56 +542,9 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
           // Protected rows count toward the cap, but must not occupy the
           // shortlist of removable observations. Stop once the excess is gone.
           const candidates = sorted.filter(o => !protectedSessions.has(o.sessionId));
-          const generations = new Set<string | null>();
-          for (const row of obs) {
-            const proof = coveredOnly.get(row.sessionId);
-            if (proof) generations.add(proof.generation);
-          }
-          if (generations.size > 1) continue;
-          const [capGeneration] = generations;
-          let excess = obs.length - cfg.maxObservationsPerProject;
-          if (dryRun) {
-            if (capGeneration !== undefined && await getGraphGeneration(kv) !== capGeneration) continue;
-            stats.capEvictions += Math.min(excess, candidates.length);
-          } else {
-            for (const o of candidates) {
-              if (excess <= 0) break;
-              if (protectedSessions.has(o.sessionId)) continue;
-              let removed: CompressedObservation | null | undefined;
-              try {
-                removed = await removeObservation(o.sessionId, o, (current) =>
-                  JSON.stringify(current) === JSON.stringify(o),
-                  capGeneration,
-                );
-                // An edit invalidates the priority order. Defer this project
-                // until the next sweep instead of deleting a higher-ranked row.
-                // A paused session protected after sorting no longer counts
-                // toward this cap. Recompute before evicting a different row.
-                if (removed === null && (!extractionEnabled || !protectedSessions.has(o.sessionId))) break;
-                if (removed !== null) excess--; // Already absent also satisfies the cap.
-                if (!removed) continue;
-                stats.capEvictions++;
-              } catch (err) {
-                logger.warn("Eviction delete failed", {
-                  resource: "observation",
-                  id: o.id,
-                  sessionId: o.sessionId,
-                  error: err instanceof Error ? err.message : String(err),
-                });
-                // Do not evict a higher-ranked row for an unconfirmed write.
-                break;
-              }
-              await unindexObservationSession(kv, o.id).catch(() => {});
-              if (removed.imageData) await releaseImageRef(kv, sdk, o.id, removed.imageData);
-              if (removed.imageRef && removed.imageRef !== removed.imageData) await releaseImageRef(kv, sdk, o.id, removed.imageRef);
-              await recordAudit(kv, "delete", "mem::evict", [o.id], {
-                resource: "observation",
-                reason: "project_observation_cap",
-                sessionId: o.sessionId,
-                dryRun,
-              });
-            }
-          }
+          const counted = [...new Set(obs.map(row => row.sessionId).filter(id => paused.has(id)))];
+          await pruneRows(candidates, counted, obs.length - cfg.maxObservationsPerProject,
+            "capEvictions", (current, selected) => JSON.stringify(current) === JSON.stringify(selected));
         }
       }
 

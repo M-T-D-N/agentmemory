@@ -1034,7 +1034,7 @@ it.each(["pruned","edited","new"])("rechecks model coverage before continuing gr
   expect(await f.kv.list(scope)).toHaveLength(kind==="pruned"?0:kind==="edited"?1:2);
 });
 
-it.each([1,5])("does not charge protected rows to another session after a late reset (importance %i)",async importance=>{
+async function pausedFixture(){
   const f=await recoveryFixture();
   f.handlers.set("mem::summarize",async()=>({success:false,error:"no_provider"}));
   await f.evict();
@@ -1046,8 +1046,57 @@ it.each([1,5])("does not charge protected rows to another session after a late r
   registerEvictFunction(worker.sdk as never,f.kv,model);
   worker.handlers.set("mem::summarize",async()=>({success:false,error:"no_provider"}));
   const evict=worker.handlers.get("mem::evict")!;
+  return {f, worker, evict};
+}
+
+it.each([true,false])("checks the paused age batch just once (dry %s)",async dryRun=>{
+  const {f,evict}=await pausedFixture();
+  await f.kv.set(KV.config,"eviction",{lowImportanceMaxDays:-1,lowImportanceThreshold:4});
+  const list=f.kv.list.bind(f.kv);
+  let reads=0;
+  f.kv.list=async<T=unknown>(scope:string)=>{
+    if(scope===KV.observations(f.id) && isKeyedLockHeld("graph:persist")) reads++;
+    return list<T>(scope);
+  };
+  expect(await evict({dryRun})).toMatchObject({lowImportanceObs:2});
+  expect(reads).toBe(1);
+});
+
+it.each([true,false])("isolates a failed paused cap check (dry %s)",async dryRun=>{
+  const {f,evict}=await pausedFixture();
   await f.kv.set(KV.config,"eviction",{maxObservationsPerProject:1});
-  expect(await evict({})).toMatchObject({capEvictions:1});
+  await f.kv.set(KV.sessions,"ok",{id:"ok",project:"different"});
+  await f.add("ok","x","y");
+  const list=f.kv.list.bind(f.kv);
+  f.kv.list=async<T=unknown>(scope:string)=>{
+    if(scope===KV.observations(f.id) && isKeyedLockHeld("graph:persist")) throw Error("paused read");
+    return list<T>(scope);
+  };
+  expect(await evict({dryRun})).toMatchObject({capEvictions:1});
+  expect(await list(KV.observations(f.id))).toHaveLength(2);
+  expect(await list(KV.observations("ok"))).toHaveLength(dryRun?2:1);
+});
+
+it("finishes the remaining paused cleanup when one cap audit fails",async()=>{
+  const {f,evict}=await pausedFixture();
+  await f.kv.set(KV.config,"eviction",{maxObservationsPerProject:0});
+  const set=f.kv.set.bind(f.kv);
+  let writes=0;
+  f.kv.set=async (s,k,v)=>{
+    if(s===KV.auditMonth(new Date().toISOString().slice(0,7)) && ++writes===1) throw Error("audit interrupted");
+    return set(s,k,v);
+  };
+  await expect(evict({})).rejects.toThrow("audit interrupted");
+  expect(writes).toBe(2);
+});
+
+it.each([true,false].flatMap(pruned => [true,false].flatMap(dryRun =>
+  [1,5].flatMap(importance => ["reset","edit","owner"].map(change => ({pruned,dryRun,importance,change})))
+)))("does not charge protected rows to another session after a late $change (importance $importance, pruned $pruned, dry $dryRun)",async ({pruned,dryRun,importance,change})=>{
+  const {f,worker,evict}=await pausedFixture();
+  const cap=pruned?1:2;
+  await f.kv.set(KV.config,"eviction",{maxObservationsPerProject:cap});
+  if(pruned) expect(await evict({})).toMatchObject({capEvictions:1});
   await f.add("other","c");
   const other=KV.observations("other");
   await f.kv.set(other,"c",{...await f.kv.get<object>(other,"c"),importance});
@@ -1056,14 +1105,20 @@ it.each([1,5])("does not charge protected rows to another session after a late r
   f.kv.list=async<T = unknown>(scope:string)=>{
     if(reset && scope===other){
       reset=false;
-      await worker.handlers.get("mem::graph-reset")!({});
+      const scope=KV.observations(f.id);
+      if(change==="reset") await worker.handlers.get("mem::graph-reset")!({});
+      if(change==="owner") await f.kv.set(KV.sessions,f.id,{...await f.kv.get<object>(KV.sessions,f.id),graphInstanceId:"new"});
+      if(change==="edit"){
+        const [row]=await list<{id:string}>(scope);
+        await f.kv.set(scope,row.id,{...row,title:"changed after count"});
+      }
     }
     return list<T>(scope);
   };
-  expect(await evict({})).toMatchObject({capEvictions:0});
+  expect(await evict({dryRun})).toMatchObject({capEvictions:0});
   expect(reset).toBe(false);
   expect(await list(other)).toHaveLength(1);
-  expect(await list(KV.observations(f.id))).toHaveLength(1);
+  expect(await list(KV.observations(f.id))).toHaveLength(cap);
 });
 
 it("releases graph-only recovery inputs to normal caps when the queue drains", async () => {

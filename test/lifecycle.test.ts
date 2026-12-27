@@ -1231,7 +1231,12 @@ it.each([true, false])("keeps the legacy slot during overlapping archives (visib
   expect(await kv.get(KV.imageEmbeddings, ref)).toMatchObject({ owners: [older, ...neighbours, hidden] });
 });
 
-it.each([true, false])("keeps snapshot owners behind held screenshots (restore snapshot first: %s)", async first => {
+it.each([
+  { first: true, source: "live" }, { first: false, source: "live" },
+  { first: true, source: "snapshot" }, { first: false, source: "snapshot" },
+  { first: true, source: "shared" }, { first: false, source: "shared" },
+  { first: true, source: "legacy-cap" }, { first: false, source: "legacy-cap" },
+])("keeps snapshot owners behind held screenshots ($source, restore snapshot first: $first)", async ({ first, source }) => {
   const { mkdir, mkdtemp, writeFile, unlink, rmdir } = await import("node:fs/promises");
   const { moveImageOwner, restoreImageRef } = await import("../src/functions/image-refs.js");
   const { kv, search } = visionFixture();
@@ -1242,10 +1247,17 @@ it.each([true, false])("keeps snapshot owners behind held screenshots (restore s
   const ref = join(dir, "image.png");
   await writeFile(ref, "fixture");
   try {
-    await kv.set(KV.imageEmbeddings, ref, { imageRef: ref, vector: [1], owners: [recent] });
+    if (source === "live") await kv.set(KV.imageEmbeddings, ref, { imageRef: ref, vector: [1], owners: [recent] });
     await moveImageOwner(kv as never, ref, "other", "b", "vb", false, "2026-01-02");
-    await restoreImageRef(kv as never, ref, { count: true, owner: older });
+    const vector = { imageRef: ref, vector: [1], owners: source === "legacy-cap"
+      ? Array.from({ length: 500 }, (_, i) => ({ observationId: "unknown-" + i }))
+      : source === "shared" ? [older, recent] : [older] };
+    await restoreImageRef(kv as never, ref, { count: true, owner: older, vector });
+    expect(await search()).toEqual([expect.objectContaining(older)]);
+    await restoreImageRef(kv as never, ref, { count: false, owner: older, vector });
+    expect(await search()).toEqual([expect.objectContaining(older)]);
     await moveImageOwner(kv as never, ref, "s", "a", "va", false, "2026-01-01");
+    expect(await search()).toEqual([]);
     const restoreOld = () => moveImageOwner(kv as never, ref, "s", "a", "va", true);
     if (first) await restoreOld();
     await moveImageOwner(kv as never, ref, "other", "b", "vb", true);

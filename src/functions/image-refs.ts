@@ -136,21 +136,33 @@ export async function restoreImageRef(
     if (count) await addImageRef(kv, filePath);
     else await reconcileRelease(kv, filePath, "claim");
     if (!existsSync(filePath)) return;
-    const row = await kv.get<StoredEmbedding>(KV.imageEmbeddings, filePath) ?? vector as StoredEmbedding | undefined;
+    const live = await kv.get<StoredEmbedding>(KV.imageEmbeddings, filePath);
+    const row = live ?? vector as StoredEmbedding | undefined;
     if (!row) return;
-    // A merged snapshot prepends an older capture. Record that position
-    // before publishing the vector so it survives overlapping restores.
+    const holds = await kv.get<ImageHolds>(KV.archiveRows, holdKey(filePath));
+    // Filter a backup before applying the cap. A hidden capture or an
+    // unverified alias must not displace the capture being restored.
+    const hidden = new Set(holds?.hidden);
+    const visible = (o: ImageOwner) => !!o.sessionId && !!o.observationId && !hidden.has(ownerKey(o));
     const prior = imageOwners(row);
-    const owners = prior.reduce(withImageOwner, withImageOwner([], owner));
-    const matches = (o: ImageOwner) => o.sessionId === owner.sessionId && o.observationId === owner.observationId;
-    if (owner.observationId && owners[0] && matches(owners[0]) && !prior.some(matches)) {
-      const holds = await kv.get<ImageHolds>(KV.archiveRows, holdKey(filePath));
-      const token = ownerKey(owner);
-      if (holds && !holds.order.includes(token)) {
-        await kv.set(KV.archiveRows, holdKey(filePath), { ...holds, order: [token, ...holds.order] });
+    const source = holds && !live ? prior.filter(visible) : prior;
+    const owners = source.reduce(withImageOwner, holds && !visible(owner) ? [] : withImageOwner([], owner));
+    if (holds) {
+      // Snapshot owners precede the live set, including held captures.
+      // Persist their ranks before publishing the vector. Replaying an
+      // already visible owner must not move it past a subsequent capture.
+      const known = new Set(live ? [...holds.order, ...prior.map(ownerKey)] : holds.order);
+      const added = owners.map(ownerKey).filter(key => !known.has(key));
+      if (added.length) {
+        await kv.set(KV.archiveRows, holdKey(filePath), { ...holds, order: [...added, ...holds.order] });
       }
     }
-    await kv.set(KV.imageEmbeddings, filePath, { ...row, owners });
+    if (holds && !live) {
+      const { observationId: _id, sessionId: _sid, ...embedding } = row;
+      await kv.set(KV.imageEmbeddings, filePath, { ...embedding, owners });
+    } else {
+      await kv.set(KV.imageEmbeddings, filePath, { ...row, owners });
+    }
   });
 }
 

@@ -81,7 +81,9 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
               ? data.callerAgentId.trim().slice(0, 128)
               : undefined) ?? getAgentId();
 
-      return withReentrantKeyedLock("mem:remember", async () => {
+      // Only the verified path acquired this lock before taking session locks.
+      const publishLocked = data.observationRefs ? withReentrantKeyedLock : withKeyedLock;
+      return publishLocked("mem:remember", async () => {
         // Candidate generation: query the BM25 index with the new content
         // and Jaccard-compare only the top hits, instead of walking the
         // full memory corpus on every save. The index receives every

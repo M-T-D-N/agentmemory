@@ -1,4 +1,6 @@
 import { afterEach, it, expect, vi } from "vitest";
+import { mockKV, mockSdk } from "./helpers/mocks.js";
+import { registerSmartSearchFunction } from "../src/functions/smart-search.js";
 import { createGraphIndexState } from "./helpers/graph-index-state.js";
 import { persistGraphRecords } from "../src/state/graph-ingestion.js";
 import { persistGraphDelta } from "../src/functions/graph.js";
@@ -18,6 +20,18 @@ const edge = (project: string): GraphEdge => ({
 });
 const projects = ["a:한", "a:한:1"];
 afterEach(() => { vi.unstubAllEnvs(); });
+
+it("passes the selected project to hybrid graph retrieval", async () => {
+  const sdk = mockSdk();
+  const kv = mockKV();
+  const projects: (string | undefined)[] = [];
+  registerSmartSearchFunction(sdk as never, kv as never, async (_query, _limit, _layer, _authorize, request) => {
+    projects.push(request?.project);
+    return [];
+  });
+  await sdk.trigger("mem::smart-search", { query: "auth", project: "project-a" });
+  expect(projects[0]).toBe("project-a");
+});
 
 it.each(["bounded", "all"])("keeps equal ids, names and edge keys apart in %s stores", async mode => {
   const { kv, store } = createGraphIndexState();

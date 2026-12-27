@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { createGraphIndexState } from "./helpers/graph-index-state.js";
 import { registerGraphFunction } from "../src/functions/graph.js";
 import { registerRememberFunction } from "../src/functions/remember.js";
-import { projectGraph } from "../src/state/graph-project.js";
+import { meshGraphDelta, projectGraph } from "../src/state/graph-project.js";
 import { expandSources } from "../src/state/graph-provenance.js";
 import { KV } from "../src/state/schema.js";
 import type { GraphNode, GraphEdge } from "../src/types.js";
@@ -51,6 +51,27 @@ async function fixture(scope="project", provenance="all") {
   calls.length=0;
   return {...f,edit,apply,prepare,writes,read,compress,handlers};
 }
+
+it.each(["bounded", "all"])("includes existing graph rows in mesh after manual evidence changes in %s", async mode => {
+  const { apply, kv } = await fixture("project", mode);
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    const start = Date.parse("2026-03-05T00:00:00Z");
+    vi.setSystemTime(start);
+    await apply({ ...put(), observationRefs: [ref("1")] }, "first");
+    vi.setSystemTime(start + 2000);
+    await apply(put(), "more");
+    const delta = await meshGraphDelta(kv, start + 1000, true, true);
+    expect(delta.graphEdges.map(row => row.id)).toContain("e");
+    expect((await meshGraphDelta(kv, start + 1000, true, false)).graphNodes.map(row => row.id)).toContain("n");
+    vi.setSystemTime(start + 4000);
+    await apply(fix, "correct");
+    const corrected = await meshGraphDelta(kv, start + 3000, true, false);
+    expect(corrected.graphNodes.find(row => row.id === "n")?.sourceObservationIds).toContain("4");
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 it.each(["bounded","all"])("isolates edit, correction and project purge in %s",async mode=>{
   const {apply,edit,read,store,compress,writes,calls} = await fixture("project",mode);

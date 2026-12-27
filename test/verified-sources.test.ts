@@ -72,6 +72,31 @@ it("keeps legacy lesson ids opaque and stores verified addresses on resave", asy
   expect((await call("lesson-save", { ...input, ...args })).action).toBe("unchanged");
 });
 
+it("takes the consolidation publication lock before reading a locked session", async () => {
+  const { isKeyedLockHeld } = await import("../src/state/keyed-mutex.js");
+  const { kv, call } = await fixture();
+  const read = kv.get.bind(kv);
+  const ownership: boolean[] = [];
+  kv.get = async <T>(scope: string, key: string) => {
+    if (scope === KV.sessions && key === "s" && isKeyedLockHeld("obs:s")) {
+      ownership.push(isKeyedLockHeld("mem:remember"));
+    }
+    return read<T>(scope, key);
+  };
+  expect(await call("remember", input)).toMatchObject({ success: true });
+  expect(ownership).toContain(true);
+  expect(ownership).not.toContain(false);
+});
+
+it("does not strengthen or revive a lesson on an observation-only retry", async () => {
+  const { call } = await fixture();
+  const { lesson } = await call("lesson-save", input);
+  const retry = await call("lesson-save", input);
+  expect(retry.action).toBe("unchanged");
+  await call("lesson-delete", { lessonId: lesson.id });
+  expect(await call("lesson-save", input)).toMatchObject({ action: "unchanged", deleted: true });
+});
+
 it("keeps unverified memory ids opt-in compatible", async () => {
   const { call } = await fixture();
   expect((await call("remember", {content:"legacy",sourceObservationIds:["opaque"]})).memory.sourceObservationIds).toEqual(["opaque"]);

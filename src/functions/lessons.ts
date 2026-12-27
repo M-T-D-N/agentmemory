@@ -177,19 +177,19 @@ export function registerLessonsFunctions(sdk: IIIClient, kv: StateKV): void {
       const project = data.project || undefined;
       const context = typeof data.context === "string" ? data.context.trim() : "";
       const result = await withProjectLesson(kv, "direct", project, data.content, async (id, existing) => {
-        const repeated = sourceIds.length > 0 &&
-          sourceIds.every((id) => existing?.sourceIds?.includes(id));
+        const refs = existing?.observationRefs ?? [];
+        const addedRefs = data.observationRefs?.filter(ref => !refs.some(old =>
+          old.sessionId === ref.sessionId && old.observationId === ref.observationId)) ?? [];
+        const repeated = (sourceIds.length > 0 || !!data.observationRefs?.length) &&
+          !addedRefs.length && sourceIds.every((id) => existing?.sourceIds?.includes(id));
         if (existing?.deleted && repeated) {
           return { success: true, action: "unchanged", deleted: true };
         }
 
         if (existing && !existing.deleted) {
           const indexedTextChanged = !!context && !existing.context;
-          const refs = existing.observationRefs ?? [];
-          const addedRefs = data.observationRefs?.filter(ref => !refs.some(old =>
-            old.sessionId === ref.sessionId && old.observationId === ref.observationId)) ?? [];
           if (addedRefs.length) existing.observationRefs = [...refs, ...addedRefs];
-          if (repeated && !indexedTextChanged && !addedRefs.length) {
+          if (repeated && !indexedTextChanged) {
             return { success: true, action: "unchanged", lesson: existing };
           }
           if (indexedTextChanged) existing.context = context;

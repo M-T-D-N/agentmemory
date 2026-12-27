@@ -133,7 +133,9 @@ export async function verifiedObservation(kv: StateKV, project: string | undefin
   return obs;
 }
 
-export function verifiedWrite<T extends SourceOptions, R>(kv: StateKV, write: (data: T) => Promise<R>) {
+export function verifiedWrite<T extends SourceOptions, R>(
+  kv: StateKV, write: (data: T) => Promise<R>, publicationLock?: "mem:remember",
+) {
   return async (data: T) => {
     const error = { success: false, error: "Invalid or unavailable observation sources" };
     if (data.verifySources !== undefined && typeof data.verifySources !== "boolean") return error;
@@ -155,7 +157,10 @@ export function verifiedWrite<T extends SourceOptions, R>(kv: StateKV, write: (d
     const sourceObservationIds = checked.map(ref => ref.observationId);
     if (new Set(sourceObservationIds).size !== checked.length ||
         (ids && (ids.length !== checked.length || !ids.every((id, i) => id === sourceObservationIds[i])))) return error;
-    return withKeyedLock("graph:manual", () => withKeyedLocks(checked.map(ref => "obs:" + ref.sessionId), async () => {
+    // Match consolidation's order. Never wait for the memory writer while holding a session.
+    const keys = checked.map(ref => "obs:" + ref.sessionId);
+    if (publicationLock) keys.push(publicationLock);
+    return withKeyedLock("graph:manual", () => withKeyedLocks(keys, async () => {
       for (const ref of checked) {
         if (!await verifiedObservation(kv, data.project, ref)) return error;
       }

@@ -86,6 +86,11 @@ async function plan(kv: StateKV, data: GraphEdit, refs: ObservationRef[]) {
   };
   const nodes: GraphNode[] = [], edges: GraphEdge[] = [];
   const createdAt = new Date().toISOString();
+  function markEvidenceChange(row: Row) {
+    // Bounded nodes use revision-only LWW. Other rows have a separate evidence clock.
+    if ("name" in row && !allSources()) row.updatedAt = createdAt;
+    row.evidenceUpdatedAt = createdAt;
+  }
   if (operation === "reconcile-source") {
     const target = await read<Row>(data.targetKind === "node" ? KV.graphNodes : KV.graphEdges,data.targetId!);
     if (target?.id !== data.targetId || target?.sourceRef && !allSources()) return null;
@@ -94,6 +99,7 @@ async function plan(kv: StateKV, data: GraphEdit, refs: ObservationRef[]) {
     const ids = row.sourceObservationIds;
     if (!ids.includes(refs[0].observationId) || ids.includes(refs[1].observationId)) return null;
     row.sourceObservationIds = ids.map(v=>v===refs[0].observationId ? refs[1].observationId : v);
+    markEvidenceChange(row);
     if ("name" in row) nodes.push(row);
     else edges.push(row);
   } else if (operation === "upsert") {
@@ -124,6 +130,7 @@ async function plan(kv: StateKV, data: GraphEdit, refs: ObservationRef[]) {
       if (old && (old.project!==project || old.stale || old.id!==row.id || identity(old)!==key ||
           ("isLatest" in old && old.isLatest===false))) return null;
       const next = old ? await expandSources(kv,old) : row;
+      if (old && ids.some(id => !next.sourceObservationIds.includes(id))) markEvidenceChange(next);
       next.sourceObservationIds = [...new Set([...next.sourceObservationIds,...ids])];
       // A manual addition must never silently evict another source.
       if (!allSources() && next.sourceObservationIds.length > 32) return null;

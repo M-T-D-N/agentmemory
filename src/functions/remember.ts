@@ -5,7 +5,7 @@ import type { Memory, Session } from "../types.js";
 import { KV, generateId, jaccardSimilarity } from "../state/schema.js";
 import { StateKV, collectAll } from "../state/kv.js";
 import { guardForget } from "../state/graph-edit-barrier.js";
-import { withKeyedLock } from "../state/keyed-mutex.js";
+import { withKeyedLock, withReentrantKeyedLock } from "../state/keyed-mutex.js";
 import { removeSessionFromProjectIndex } from "../state/session-index.js";
 import { unindexObservationSession } from "../state/obs-index.js";
 import { memoryToObservation, observationEmbedText, sharesMemoryScope, writeSuccessor } from "../state/memory-utils.js";
@@ -32,7 +32,7 @@ export function memoryTitleFromContent(content: string): string {
 }
 
 export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
-  sdk.registerFunction("mem::remember",
+  const publish =
     verifiedWrite(kv, async (data: SourceOptions & {
       content: string;
       type?: string;
@@ -81,7 +81,7 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
               ? data.callerAgentId.trim().slice(0, 128)
               : undefined) ?? getAgentId();
 
-      const { memory, supersededId, nearMatch, expectedRevision } = await withKeyedLock("mem:remember", async () => {
+      return withReentrantKeyedLock("mem:remember", async () => {
         // Candidate generation: query the BM25 index with the new content
         // and Jaccard-compare only the top hits, instead of walking the
         // full memory corpus on every save. The index receives every
@@ -203,7 +203,14 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
         }
         return { memory, supersededId, nearMatch, expectedRevision };
       });
+    }, "mem:remember");
 
+  // Embedding and cascade dispatch run outside the publication locks.
+  sdk.registerFunction("mem::remember",
+    async (data: Parameters<typeof publish>[0]) => {
+      const result = await publish(data);
+      if (!("memory" in result) || !result.memory) return result;
+      const { memory, supersededId, nearMatch, expectedRevision } = result;
       await vectorIndexAddGuarded(
         memory.id,
         memory.sessionIds?.[0] ?? "memory",
@@ -256,7 +263,7 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
             }
           : {}),
       };
-    }),
+    },
   );
 
   sdk.registerFunction("mem::forget",

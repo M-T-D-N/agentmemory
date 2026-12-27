@@ -587,19 +587,42 @@ it.each([16,18,19,22,23])("keeps a late partial reachable with two exact names a
   expect(calls.length-before).toBeLessThanOrEqual(514);
 }, 20000);
 
-it.each(["outside", "archived"])("checks every exact citation position before dense partial postings can exhaust discovery (%s)", async kind => {
+it("keeps probing selected nodes after the final character posting", async () => {
+  const {kv,calls} = createGraphIndexState();
+  await initializeGraphIndex(kv,{status:"ready"});
+  await kv.set(KV.lifecycle,"active",true);
+  await kv.set(KV.sessions,"s",{id:"s",project:"p"});
+  for (const id of ["a","b","c","d","e"]) {
+    const ids=id==="a"?["obs_ok1","obs_ok2","obs_held"]:Array.from({length:32},(_,i)=>"obs_"+id+"_"+i);
+    for(const obs of ids) {
+      await kv.set(KV.observations("s"),obs,row(obs,"user"));
+      if(!obs.startsWith("obs_ok")) await kv.set(KV.lifecycle,address("p","observation",obs,"s"),{op:"archive"});
+    }
+    await kv.set(KV.graphNodes,id,{id,name:"q",type:"concept",createdAt:stamp,properties:{},sourceObservationIds:ids});
+  }
+  const query = new GraphRetrieval(kv,()=>"observation",()=>"s").createQuery();
+  const before=calls.length;
+  expect((await query.searchByEntities(["q"],1,5)).map(hit=>hit.obsId).sort()).toEqual(["obs_ok1","obs_ok2"]);
+  expect(calls.length-before).toBeLessThanOrEqual(514);
+});
+
+it.each(["outside", "archived", "session", "split"])("checks every exact citation position before dense partial postings can exhaust discovery (%s)", async kind => {
   const { kv, calls } = createGraphIndexState();
   await initializeGraphIndex(kv,{status:"ready"});
   await kv.set(KV.lifecycle,"active",true);
   const ids = Array.from({length:32}, (_,i) => "obs_exact_" + i);
   const node = { type:"concept", createdAt:stamp, properties:{} };
   for (const id of ids) {
-    await kv.set(KV.sessions,id,{id,project:kind==="archived"?"p":id});
+    await kv.set(KV.sessions,id,{id,project:kind!=="outside"?"p":id});
+    if (kind==="session" || kind==="split") await kv.set(KV.lifecycle,address("p","session",id),{op:"archive"});
     await kv.set(KV.observations(id),id,row(id,"user",id));
     if (kind==="archived") await kv.set(KV.lifecycle,address("p","observation",id,id),{op:"archive"});
   }
   await kv.set(KV.sessions,"s",{id:"s",project:"outside"});
-  await kv.set(KV.graphNodes,"exact",{...node,id:"exact",name:"dense",sourceObservationIds:ids});
+  if (kind==="split") {
+    await kv.set(KV.graphNodes,"a",{...node,id:"a",name:"dense",sourceObservationIds:ids.slice(0,16)});
+    await kv.set(KV.graphNodes,"b",{...node,id:"b",name:"dense",sourceObservationIds:ids.slice(16)});
+  } else await kv.set(KV.graphNodes,"exact",{...node,id:"exact",name:"dense",sourceObservationIds:ids});
   for (let i=0; i<128; i++) {
     const id = "partial-" + i, obsId = "obs_" + id;
     await kv.set(KV.observations("s"),obsId,row(obsId,"user"));
@@ -609,15 +632,15 @@ it.each(["outside", "archived"])("checks every exact citation position before de
   }
   const graph = new GraphRetrieval(kv,()=>"observation",id=>ids.includes(id)?id:"s");
   for (const allowed of ids) {
-    const hold = address("p","observation",allowed,allowed);
-    if (kind==="archived") await kv.delete(KV.lifecycle,hold);
+    const hold = kind==="session" || kind==="split" ? address("p","session",allowed) : address("p","observation",allowed,allowed);
+    if (kind!=="outside") await kv.delete(KV.lifecycle,hold);
     const query = graph.createQuery(async (_candidate,sid,read) =>
-      (await read<{project:string}>(KV.sessions,sid))?.project === (kind==="archived"?"p":allowed));
+      (await read<{project:string}>(KV.sessions,sid))?.project === (kind!=="outside"?"p":allowed));
     const before = calls.length;
     const hits = await query.searchByEntities(["dense","noise"],1,5);
     expect.soft(hits.map(hit=>hit.obsId),allowed).toEqual([allowed]);
     expect(calls.length-before).toBeLessThanOrEqual(514);
-    if (kind==="archived") await kv.set(KV.lifecycle,hold,{op:"archive"});
+    if (kind!=="outside") await kv.set(KV.lifecycle,hold,{op:"archive"});
   }
 }, 20000);
 
@@ -652,6 +675,33 @@ it("reserves final checks on a node with many lifecycle-visible sources", async 
   const q=new GraphRetrieval(kv,()=>"observation",()=>"s").createQuery();
   expect(await q.searchByEntities(["fixture"],1,5)).toHaveLength(5);
   expect(q.diagnostics().truncated).toBe(true);
+});
+
+it.each([1,2,4,8])("keeps an in-scope partial behind %i archived partials and two exact names", async hidden => {
+  const {kv,calls} = createGraphIndexState();
+  await initializeGraphIndex(kv,{status:"ready"});
+  await kv.set(KV.lifecycle,"active",true);
+  await kv.set(KV.sessions,"s",{id:"s",project:"p"});
+  await kv.set(KV.observations("s"),"obs_ok",row("obs_ok","user"));
+  const add = (id:string,name:string,sourceObservationIds:string[]) =>
+    kv.set(KV.graphNodes,id,{id,name,type:"concept",createdAt:stamp,properties:{},sourceObservationIds});
+  const held = async (key:string,count:number) => {
+    const ids=Array.from({length:count},(_,i)=>"obs_"+key+"_"+i);
+    for (const obs of ids) {
+      await kv.set(KV.observations("s"),obs,row(obs,"user"));
+      await kv.set(KV.lifecycle,address("p","observation",obs,"s"),{op:"archive"});
+    }
+    return ids;
+  };
+  await add("good","dense-hit",["obs_ok"]);
+  for(let i=0;i<125-hidden;i++) await add("noise"+i,"edens-"+i,["obs_shared"]);
+  for(let i=0;i<hidden;i++) await add("hidden"+i,"dense-hidden"+i,await held("partial"+i,1));
+  for(const id of ["a","b"]) await add(id,"dense",await held(id,16));
+  const q = new GraphRetrieval(kv,()=>"observation",()=>"s")
+    .createQuery(async (_row,sid,read) => (await read<{project:string}>(KV.sessions,sid))?.project==="p");
+  const before=calls.length;
+  expect((await q.searchByEntities(["dense"],1,5)).map(hit=>hit.obsId)).toEqual(["obs_ok"]);
+  expect(calls.length-before).toBeLessThanOrEqual(514);
 });
 
 it("widens smart search when lifecycle hides the first hundred candidates",async()=>{

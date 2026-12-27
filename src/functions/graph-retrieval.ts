@@ -7,6 +7,7 @@ import { memoryToObservation } from "../state/memory-utils.js";
 import { createGraphIndexReader, getGraphIndexStatus, normalizeGraphIndexText, type GraphIndexReader } from "../state/graph-retrieval-index.js";
 
 import { recallVisibility } from "./recall-visibility.js";
+import { address } from "./lifecycle.js";
 import { matchesRecall, type RecallOptions } from "../state/recall-filter.js";
 
 export interface GraphRetrievalResult {
@@ -65,7 +66,15 @@ export class GraphRetrieval {
       };
       if (authorize && !await authorize(row, sid, once)) return false;
       const visible = await recallVisibility({ get: once });
-      return !visible || visible(row, sid);
+      if (!visible) return true;
+      // A direct observation hold is enough to reject this candidate.
+      // The general check still handles the session and every event;
+      // once() shares the two reads only within this decision.
+      if (!("content" in row)) {
+        const owner = await once<{project:string}>(KV.sessions, sid);
+        if (!owner || await once(KV.lifecycle, address(owner.project, "observation", row.id, sid))) return false;
+      }
+      return visible(row, sid);
     };
     return new GraphQuery(this.kv, this.resolveLayer, this.sessionOf, allowed);
   }
@@ -274,29 +283,6 @@ export class GraphQuery {
           (backed ? selected : queue).push(node);
         }
       };
-      // Finish a small exact set before paging through dense partials.
-      // Up to one result page of citations gets first use of half the
-      // remaining reads. For larger exact sets, only extend that head
-      // start if there's room for a full posting and its projections.
-      const exactIds = new Set<string>();
-      const available = MAX_EVIDENCE - this.examinedEvidence;
-      count: for (const node of exactQueue) {
-        for (const id of node.sourceObservationIds ?? []) {
-          if (!this.evidence.has(id)) exactIds.add(id);
-          if (exactIds.size > available) break count;
-        }
-      }
-      const beforeExact = discoveryReads();
-      const allowance = Math.floor(beforeExact / 2);
-      const spare = beforeExact - 2 * MAX_CANDIDATES;
-      const initialEvidence = this.examinedEvidence;
-      while (exactQueue.length && !reader.exhausted && exactIds.size <= available &&
-          beforeExact - discoveryReads() < allowance) {
-        await probe(exactQueue);
-        const checked = this.examinedEvidence - initialEvidence;
-        const spent = beforeExact - discoveryReads();
-        if (exactIds.size > MAX_RESULTS && checked && spent * exactIds.size > checked * spare) break;
-      }
       // The 128-entry limit belongs to a posting, not to the union of
       // unrelated terms. Rotate pages under the shared reader budget so a
       // rejected alias cannot consume another term's last candidate.
@@ -339,17 +325,38 @@ export class GraphQuery {
           }
         }
       }
-      let exactTurn = true;
+      // Account for actual reads instead of guessing how expensive a
+      // citation will be. Partial discovery needs postings and projections
+      // in addition to authorization. Give each class a turn, lending any
+      // unused reads when a queue finishes.
+      const initialReads = discoveryReads();
+      // One result page of distinct citations can use half the budget
+      // even when a name is split across multiple nodes. Larger batches
+      // share with both the posting scan and partial-candidate checks.
+      const unchecked = new Set<string>();
+      count: for (const node of exactQueue) {
+        for (const id of node.sourceObservationIds ?? []) {
+          if (!this.evidence.has(id)) unchecked.add(id);
+          if (unchecked.size > MAX_RESULTS) break count;
+        }
+      }
+      const partialWeight = unchecked.size <= MAX_RESULTS ? 1 : 2;
+      let exactReads = 0;
       while (discoveryReads() > 0 && !reader.exhausted) {
         if (nodes.length === MAX_START_NODES && exact.has(nodes[nodes.length - 1].id) && !exactQueue.some(competitive)) {
           this.truncated(); break;
         }
         // Keep discovering partials until ranking. Posting order need not
         // match the rank of the best MAX_START_NODES visible candidates.
-        if (exactQueue.length && partialQueue.length) {
-          await probe(exactTurn ? exactQueue : partialQueue);
-          exactTurn = !exactTurn;
-        } else await probe(exactQueue.length ? exactQueue : partialQueue);
+        const otherReads = initialReads - discoveryReads() - exactReads;
+        if (exactQueue.length && ((!scans.length && !partialQueue.length && !selected.length) ||
+            partialWeight * exactReads <= otherReads)) {
+          const before = discoveryReads();
+          await probe(exactQueue);
+          exactReads += before - discoveryReads();
+          continue;
+        }
+        if (partialQueue.length) await probe(partialQueue);
         // Leave selected nodes a fair turn to contribute additional citations.
         if (selected.length && discoveryReads() > 0) await probe(selected);
         if (discoveryReads() <= 0) break;

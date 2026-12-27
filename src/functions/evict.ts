@@ -148,9 +148,19 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
       // Paused recovery may contribute to a cap only while the *counted*
       // sessions are still the drained inputs, regardless of which row ranks first.
       const paused = new Map<string, {
-        owner: string; generation: string | null; revision: string; rows: Map<string, string>;
+        owner: string; generation: string | null; revision: string; rows: Map<string, string>; expired?: true;
       }>();
       const version = (row: unknown) => createHash("sha256").update(JSON.stringify(row)).digest("hex");
+      const retentionRows = async (id: string) => {
+        const read = () => kv.list<CompressedObservation | RawObservation>(KV.observations(id));
+        try { return await read(); }
+        catch (error) {
+          // An expired owner will no longer be enumerated on the next sweep.
+          // Retry one transient scan failure without trusting cached rows.
+          if (!paused.get(id)?.expired) throw error;
+          return read();
+        }
+      };
       // Match reservation order. No provider or summary call under these locks.
       const withDeletionLock = <T>(id: string, remove: () => Promise<T>) =>
         withKeyedLock("graph:admission", () => withKeyedLock(`obs:${id}`, remove));
@@ -162,9 +172,13 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
               for (const id of ids) {
                 const proof = paused.get(id)!;
                 const owner = await kv.get<Session>(KV.sessions, id);
-                if (proof.generation !== generation || !owner || owner.graphInstanceId !== proof.owner ||
+                // Expiry in this sweep retired the grant and removed the owner.
+                // Still verify every input and reject a reused session ID.
+                if (proof.expired) {
+                  if (owner !== null) return null;
+                } else if (proof.generation !== generation || !owner || owner.graphInstanceId !== proof.owner ||
                     sessionRevision(owner) !== proof.revision || await graphGrantPending(kv, owner)) return null;
-                const rows = await kv.list<CompressedObservation | RawObservation>(KV.observations(id));
+                const rows = await retentionRows(id);
                 if (rows.length !== proof.rows.size || rows.some(row => proof.rows.get(row.id) !== version(row))) return null;
               }
             } catch (error) {
@@ -404,7 +418,13 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
                   }
                   await kv.delete(KV.summaryRepairs, session.id);
                   await graph.delete(KV.graphCoverage, session.id);
-                  await kv.delete(KV.sessions, session.id);
+                  try {
+                    await kv.delete(KV.sessions, session.id);
+                  } catch (error) {
+                    if (await kv.get(KV.sessions, session.id) !== null) throw error;
+                  }
+                  const proof = paused.get(session.id);
+                  if (proof) proof.expired = true;
                   if (durable && (recovered || receipt)) await kv.delete(KV.graphControl, key).catch(() => {});
                   return true;
                 };
@@ -517,8 +537,9 @@ export function registerEvictFunction(sdk: IIIClient, kv: StateKV, graphProvider
         now - new Date(o.timestamp).getTime() > cfg.lowImportanceMaxDays * MS_PER_DAY &&
         (o.importance ?? 5) < cfg.lowImportanceThreshold;
       for (const session of sessions) {
-        const obs = await kv.list<CompressedObservation>(KV.observations(session.id)).catch(() => []);
-        const compressed = obs.filter(o => o.title && o.sessionId === session.id);
+        const obs = await retentionRows(session.id).catch(() => null);
+        const compressed = obs?.filter((o): o is CompressedObservation =>
+          isCompressedObservation(o) && o.sessionId === session.id) ?? [];
         if ((dryRun || !extractionEnabled) && session.graphInstanceId && !protectedSessions.has(session.id)) {
           if (await graphGrantPending(kv, session).catch(() => true)) protectedSessions.add(session.id);
         }

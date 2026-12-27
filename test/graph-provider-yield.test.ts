@@ -1049,6 +1049,56 @@ async function pausedFixture(){
   return {f, worker, evict};
 }
 
+it.each(["age", "cap", "mixed", "reused", "edit", "lost ack", "refused", "lost scan", "lost check"])(
+  "checks the drained inputs after a paused session expires (%s)", async reason => {
+    const {f,worker,evict}=await pausedFixture();
+    const scope=KV.observations(f.id);
+    const owner=await f.kv.get<Session>(KV.sessions,f.id);
+    const rows=summaryObservations(await f.kv.list<CompressedObservation>(scope));
+    registerSummarizeFunction(worker.sdk as never,f.kv,{...provider(),name:"noop"});
+    await f.kv.set(KV.summaries,f.id,{sessionId:f.id,observationCount:rows.length,
+      coveredFingerprint:summaryFingerprint(owner!,rows)});
+    const byAge=reason==="age" || reason==="mixed";
+    if(reason==="mixed") await f.add("other","c");
+    const age=byAge ? {lowImportanceMaxDays:-1,lowImportanceThreshold:4} : {};
+    await f.kv.set(KV.config,"eviction",{...age,maxObservationsPerProject:0});
+    const expected={staleSessions:1,lowImportanceObs:byAge?2:0,capEvictions:byAge?0:2};
+    if(reason==="mixed"){
+      const other=KV.observations("other");
+      await f.kv.set(other,"c",{...await f.kv.get<object>(other,"c"),importance:5});
+      expected.capEvictions=1;
+    }
+    expect(await evict({dryRun:true})).toMatchObject(expected);
+    let expired=false;
+    let reads=0;
+    const list=f.kv.list.bind(f.kv);
+    f.kv.list=async<T=unknown>(key:string)=>{
+      if(expired && key===scope){
+        reads++;
+        if((reason==="lost scan" && reads===1) || (reason==="lost check" && reads===2)) throw Error("offline");
+      }
+      return list<T>(key);
+    };
+    const del=f.kv.delete.bind(f.kv);
+    f.kv.delete=async(s,k)=>{
+      if (s!==KV.sessions || k!==f.id) return del(s,k);
+      if(reason==="refused") throw Error("session delete refused");
+      const result=await del(s,k);
+      expired=true;
+      if(reason==="lost ack") throw Error("response dropped");
+      if(reason==="reused") await f.kv.set(s,k,{...owner,graphInstanceId:"replacement"});
+      if(reason==="edit") await f.kv.set(scope,"a",{...await f.kv.get<object>(scope,"a"),title:"new"});
+      return result;
+    };
+    const changed=reason==="reused" || reason==="edit" || reason==="refused";
+    expect(await evict({})).toMatchObject(changed
+      ? {capEvictions:0,lowImportanceObs:0} : expected);
+    expect(await f.kv.list(scope)).toHaveLength(changed?2:0);
+    if (reason==="reused" || reason==="refused") expect(await f.live()).not.toBeNull();
+    else expect(await f.live()).toBeNull();
+  },
+);
+
 it.each([true,false])("checks the paused age batch just once (dry %s)",async dryRun=>{
   const {f,evict}=await pausedFixture();
   await f.kv.set(KV.config,"eviction",{lowImportanceMaxDays:-1,lowImportanceThreshold:4});

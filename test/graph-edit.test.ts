@@ -3,7 +3,7 @@ import { createGraphIndexState } from "./helpers/graph-index-state.js";
 import { boundSources, persistGraphDelta, registerGraphFunction } from "../src/functions/graph.js";
 import { registerRememberFunction } from "../src/functions/remember.js";
 import { meshGraphDelta, projectGraph } from "../src/state/graph-project.js";
-import { expandSources } from "../src/state/graph-provenance.js";
+import { digest, expandSources } from "../src/state/graph-provenance.js";
 import { persistGraphRecords } from "../src/state/graph-ingestion.js";
 import { KV } from "../src/state/schema.js";
 import type { GraphNode, GraphEdge } from "../src/types.js";
@@ -142,7 +142,7 @@ it.each(["bounded","all"])("does not reverse an unseen peer retraction with a fi
   expect((await b.read()).node?.sourceObservationIds).toContain("2");
 });
 
-it.each(["equal","newer"])("admits additions once into a full bounded %s peer without pinning them",async age=>{
+it.each(["equal","newer","rotated"])("admits additions once into a full bounded %s peer without pinning them",async age=>{
   const a = await fixture("project","bounded");
   const b = await fixture("project","bounded");
   await a.apply({...put(),observationRefs:[ref("2")]},"original");
@@ -151,6 +151,10 @@ it.each(["equal","newer"])("admits additions once into a full bounded %s peer wi
     {mode:"lww",graphScope:"project"});
   for (const row of [...seed.graphNodes,...seed.graphEdges]) {
     row.sourceObservationIds = Array.from({length:32},(_,i)=>"local-"+i);
+    if (age==="rotated") {
+      row.sourceAdditions = Object.fromEntries(row.sourceObservationIds.map(id =>
+        [digest("gone-"+id), Date.parse("2099-01-01")]));
+    }
     if (age==="newer") row.updatedAt = "2099-01-01";
   }
   await sync(seed);
@@ -161,6 +165,8 @@ it.each(["equal","newer"])("admits additions once into a full bounded %s peer wi
   for (const row of [node!,edge!]) {
     expect(row.sourceObservationIds).toHaveLength(32);
     expect(row.sourceObservationIds).toEqual(expect.arrayContaining(["1","3","local-2","local-31"]));
+    expect(Object.keys(row.sourceAdditions!)).toEqual(expect.arrayContaining([digest("1"),digest("3")]));
+    expect(Object.keys(row.sourceAdditions!).length).toBeLessThanOrEqual(32);
     expect(row.sourceObservationIds).not.toContain("2");
     if (age==="newer") expect(row.updatedAt).toBe("2099-01-01");
     const fresh = Array.from({length:32},(_,i)=>"fresh-"+i);

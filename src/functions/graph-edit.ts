@@ -150,7 +150,8 @@ async function plan(kv: StateKV, data: GraphEdit, refs: ObservationRef[]) {
         if (added.length) {
           markEvidenceChange(next);
           next.sourceAdditions = mergeAdditions(next.sourceAdditions,
-            Object.fromEntries(added.map(id => [digest(id), Date.parse(createdAt)])));
+            Object.fromEntries(added.map(id => [digest(id), Date.parse(createdAt)])),
+            allSources() ? undefined : [...next.sourceObservationIds, ...added]);
         }
       }
       if (next.sourceRevisions) for (const id of ids) reviseSource(next, id, "restore");

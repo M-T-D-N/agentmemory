@@ -293,9 +293,7 @@ export async function persistGraphRecords(
           // Corrections commute independently of timestamps and metadata. Keep
           // peer-only evidence, but never union a retracted source back in.
           const revisions = old?.sourceRevisions || incoming.sourceRevisions ? { ...old?.sourceRevisions } : undefined;
-          const additions = old?.sourceAdditions || incoming.sourceAdditions
-            ? mergeAdditions(old?.sourceAdditions, incoming.sourceAdditions) : undefined;
-          const corrected = !!(revisions || additions);
+          const corrected = !!(revisions || old?.sourceAdditions || incoming.sourceAdditions);
           let changedRevision = false;
           if (revisions) {
             for (const [id, version] of Object.entries(incoming.sourceRevisions ?? {})) {
@@ -342,6 +340,10 @@ export async function persistGraphRecords(
             // Bounded rows keep the tail. Only protect receiver slots against
             // equal or older revisions, even when a closure or limit changes.
             const incomingIds = expanded.sourceObservationIds ?? [];
+            const additions = old.sourceAdditions || incoming.sourceAdditions
+              ? mergeAdditions(old.sourceAdditions, incoming.sourceAdditions,
+                  full ? undefined : [...previousIds, ...incomingIds].filter(keepSource))
+              : undefined;
             const previous = new Set(previousIds);
             const receiverLast = mode === "lww" && oldParsed >= inParsed &&
               (closingLww || priorClosed || (!full && evidenceOnly));
@@ -359,7 +361,10 @@ export async function persistGraphRecords(
                 const key = digest(id);
                 return !previous.has(id) && additions[key] > (old.sourceAdditions?.[key] ?? -1);
               }));
-              if (admit.size) ids = [...ids.filter(id => !admit.has(id)), ...admit];
+              if (admit.size) {
+                const retained = new Set(previousIds.filter(id => additions[digest(id)] !== undefined));
+                ids = [...ids.filter(id => !admit.has(id) && !retained.has(id)), ...retained, ...admit];
+              }
             }
             row = bounded({ ...base, ...(revisions && { sourceRevisions: revisions }), ...(additions && { sourceAdditions: additions }),
               sourceObservationIds: revisions ? ids.filter(keepSource) : ids });

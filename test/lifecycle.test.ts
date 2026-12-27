@@ -959,7 +959,9 @@ it("R1-B bounds hub and large history journals by count and encoded size", async
 }, 30000);
 
 import { readFileSync } from "node:fs";
-import { address, allowsArchive } from "../src/functions/lifecycle.js";
+import { address, allowsArchive, digest } from "../src/functions/lifecycle.js";
+import { registerConsolidateFunction } from "../src/functions/consolidate.js";
+import type { Memory } from "../src/types.js";
 import { registerApiTriggers } from "../src/triggers/api.js";
 import { registerVisionSearchFunctions } from "../src/functions/vision-search.js";
 import { registerGovernanceFunction } from "../src/functions/governance.js";
@@ -1503,6 +1505,54 @@ it.each(["before", "after"])("recovers a moving header after interruption %s the
   expect(await move("observation","a",hidden.fingerprint)).toMatchObject({success:true});
   expect(await kv.get(KV.sessions,"s")).toMatchObject({title:"renamed",firstPrompt:"original",observationCount:2});
 });
+
+it.each(["restore", "reuse", "inferred-copy", "corrupt", "foreign-agent", "foreign-project"])(
+  "consolidation retains only a verified hidden legacy version link (%s)", async kind => {
+    const { kv, sdk, call, move } = archiveFixture();
+    registerRelationsFunction(sdk as never, kv as never);
+    registerConsolidateFunction(sdk as never, kv as never, {
+      compress: async () => "<memory><type>fact</type><title>Shared</title><content>Combined</content></memory>",
+    } as never);
+    const at = "2026-03-01T00:00:00Z";
+    const base = { project: "p", type: "fact" as const, title: "Shared", content: "Original", version: 1,
+      sessionIds: [], files: [], strength: 7, concepts: [], createdAt: at, updatedAt: at, isLatest: false };
+    const project = kind === "foreign-project" ? "q" : "p";
+    await kv.set(KV.sessions, "s", { ...session, project, startedAt: at, observationCount: 3 });
+    for (const id of ["a", "b", "c"]) {
+      await kv.set(KV.observations("s"), id, { id, sessionId: "s", title: id, type: "decision",
+        narrative: id, timestamp: at, concepts: ["auth"], importance: 8, facts: [], files: [] });
+    }
+    const { linkScope } = await import("../src/state/memory-utils.js");
+    const old = { ...base, id: "old", ...(kind === "foreign-agent" && { agentId: "other" }),
+      ...(kind === "inferred-copy" && { linkScope: linkScope({ ...base, id: "old", project: undefined }) }) };
+    await kv.set(KV.memories, "old", old);
+    await kv.set(KV.memories, "head", { ...base, project, id: "head", isLatest: true, content: "Second",
+      version: 2, parentId: "old", supersedes: ["old"] });
+    const hidden = await move("memory", "old");
+    expect(hidden.success).toBe(true);
+    if (kind === "reuse") await kv.set(KV.memories, "old", { ...base, id: "old", project: "q", content: "Different" });
+    if (kind === "inferred-copy") await kv.set(KV.memories, "old", { ...old, project: "q" });
+    if (kind === "corrupt") {
+      const vault = digest([address("p", "memory", "old"), hidden.fingerprint, KV.memories, "old"]);
+      expect(await kv.get(KV.archiveRows, vault)).toBeTruthy();
+      await kv.set(KV.archiveRows, vault, { ...base, id: "old", content: "Changed" });
+    }
+    expect(await call("consolidate", { project, minObservations: 1 })).toMatchObject({ consolidated: 1 });
+    const latest = (await kv.list<Memory>(KV.memories)).find(m => m.isLatest)!;
+    const history = async () => (await call("get-related", { memoryId: latest.id, maxHops: 1 }))
+      .results.map((hit: {memory: Memory}) => hit.memory.id).sort();
+    expect(await history()).toEqual(["head"]);
+    if (kind === "corrupt" || kind.startsWith("foreign")) {
+      expect(latest.supersedes).not.toContain("old");
+      return;
+    }
+    if (kind === "reuse" || kind === "inferred-copy") await kv.delete(KV.memories, "old");
+    expect(await move("memory", "old", hidden.fingerprint)).toMatchObject({ success: true });
+    expect(await history()).toEqual(["head", "old"]);
+    await kv.set(KV.memories, "old", { ...base, id: "old", content: "Reuse after restoration" });
+    expect(await history()).toEqual(["head"]);
+  },
+);
 
 it("allows edits, relations and access on a live ID reused in another project without losing the original hold", async () => {
   const { kv, sdk, call, move } = archiveFixture();

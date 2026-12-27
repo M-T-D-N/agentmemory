@@ -12,7 +12,8 @@ import { safeAudit } from "./audit.js";
 import { withKeyedLocks } from "../state/keyed-mutex.js";
 import { stableStringify } from "../capture/event-id.js";
 import { bindMemoryLinks, linkScope, matchesPredecessor, predecessorProjects, sameMemoryOwner, sharesMemoryScope, supersededAt } from "../state/memory-utils.js";
-import { accessHold, livePredecessor } from "./access-tracker.js";
+import { livePredecessor } from "./access-tracker.js";
+import { legacyVersion } from "./lifecycle.js";
 import { flushIndexSave, indexMemory, unindexMemory } from "./search.js";
 
 const CONSOLIDATION_SYSTEM = `You are a memory consolidation engine. Given a set of related observations from coding sessions, synthesize them into a single long-term memory.
@@ -99,8 +100,8 @@ async function consolidationChain(kv: StateKV, previous: Memory, memories: Memor
   for (const id of previous.supersedes ?? []) {
     if (!tags.has(id)) {
       byId ??= new Map(memories.map(m => [m.id, m]));
-      const old = byId.get(id);
-      if (!old || old.isLatest !== false || await accessHold(kv, id)) continue;
+      const old = await legacyVersion(kv, id, byId.get(id));
+      if (!old || old.isLatest !== false) continue;
       if (!sameMemoryOwner(old, previous) && !(previous.parentId === id && sharesMemoryScope(old, previous))) continue;
       tags.set(id, linkScope(old));
     }

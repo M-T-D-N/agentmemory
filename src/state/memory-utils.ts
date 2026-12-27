@@ -57,11 +57,14 @@ export function sameMemoryOwner(a: Memory, b: Memory): boolean {
 }
 
 export function linkScope(memory: Memory): string {
-  if (memory.linkScope) return memory.linkScope;
+  // Two copies of an unscoped version can be assigned to different
+  // projects. Bind new references to the owner known at publication.
+  if (memory.linkScope) return memory.project && memory.project !== "global"
+    ? fingerprintId("link", JSON.stringify([memory.linkScope, memory.project]))
+    : memory.linkScope;
   // A skip import can retain an independent copy made before the first
   // link. Identify that version without mutable fields such as isLatest,
   // updatedAt, imported origin, access counts or cached relationships.
-  // Preserve the unscoped digest when a project is inferred later.
   return fingerprintId("link", JSON.stringify([
     memory.id, memory.createdAt, memory.version, memory.parentId, memory.agentId,
     memory.type, memory.content, memory.sessionIds ?? [],
@@ -72,7 +75,8 @@ export function linkScope(memory: Memory): string {
 export function matchesLinkScope(memory: Memory, tag?: string): boolean {
   // Older scoped links contain only the project name. An inferred project
   // must not adopt those links from an unrelated occupant of the same ID.
-  return tag === linkScope(memory) ||
+  // Links written before project inference still use the original digest.
+  return tag === linkScope(memory) || (!!memory.linkScope && tag === memory.linkScope) ||
     (!memory.linkScope && tag === (memory.project || "global"));
 }
 

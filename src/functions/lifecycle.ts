@@ -3,7 +3,7 @@ import { captureKey, codexTurnEventId } from "../capture/event-id.js";
 import type { StateKV } from "../state/kv.js";
 import { KV } from "../state/schema.js";
 import { withKeyedLock, withReentrantKeyedLock } from "../state/keyed-mutex.js";
-import type { ArchiveManifest, ExportData, Session } from "../types.js";
+import type { ArchiveManifest, ExportData, Memory, Session } from "../types.js";
 import { accessHold } from "./access-tracker.js";
 
 export function digest(value: unknown): string {
@@ -24,6 +24,22 @@ export function digest(value: unknown): string {
 
 export const address = (project: string, kind: string, id: string, session = "") =>
   digest([project, kind, session, id]);
+
+// Resolve an untagged version link under mem:remember. A hidden version can
+// outlive a different occupant of the same ID. Only trust its sealed copy,
+// and never expose its contents to the consolidation prompt or to readers.
+export async function legacyVersion(kv: StateKV, id: string, live?: Memory) {
+  const hold = await accessHold(kv, id);
+  if (!hold) return live;
+  if (hold.phase !== "hidden" || !Array.isArray(hold.rows)) return;
+  const key = address(hold.project, "memory", id);
+  if (digest([hold.project, key, hold.generation, hold.rows, hold.op]) !== hold.fingerprint) return;
+  const row = hold.rows.find(r => r.scope === KV.memories && r.id === id);
+  if (!row) return;
+  const vault = digest([key, hold.fingerprint, row.scope, id]);
+  const saved = await kv.get<Memory>(KV.archiveRows, vault);
+  if (saved?.id === id && (saved.project || "global") === hold.project && digest(saved) === row.hash) return saved;
+}
 
 export const lifecycle = <T>(run: () => Promise<T>) => withReentrantKeyedLock("lifecycle:publish", run);
 

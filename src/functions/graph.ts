@@ -703,17 +703,18 @@ async function reconcileModelSpellings(kv: StateKV, nodes: GraphNode[], resetAt?
     const encoded = escapeXml(name);
     if (encoded === name || await resolveGraphName(kv, "function", name, resetAt)) continue;
     // XML attributes may leave the quote that is not the delimiter unescaped.
-    // Consider each spelling once and never choose between distinct owners.
+    // Only verified model spellings compete for the original identity.
     const spellings = new Set([encoded, encoded.replaceAll("&apos;", "'"), encoded.replaceAll("&quot;", '"')]);
     spellings.delete(name);
     const candidates: GraphNode[] = [];
     for (const spelling of spellings) {
       if (functions.has(spelling)) continue;
       const prior = await resolveGraphName(kv, "function", spelling, resetAt);
-      if (prior && !prior.literalName && !prior.properties?.source) candidates.push(prior);
+      if (prior && !prior.literalName && !prior.properties?.source &&
+          await confirmsModelSpelling(kv, prior, name)) candidates.push(prior);
     }
     const prior = candidates[0];
-    if (candidates.length !== 1 || !prior || !await confirmsModelSpelling(kv, prior, name)) continue;
+    if (candidates.length !== 1 || !prior) continue;
     // Each rename gets a single-overview journal and an incremental Mesh revision.
     await persistGraphRecords(kv, [{ ...prior, name, updatedAt: new Date().toISOString() }], []);
     renamed++;

@@ -176,6 +176,38 @@ describe("mem::graph-extract", () => {
     }
   });
 
+  it("accepts a mesh batch with two renames and a large receiver overview", async () => {
+    const { kv } = await setup();
+    const attrs = { type: "function" as const, createdAt: "2025-01-01", properties: {}, sourceObservationIds: ["old"] };
+    const legacy = ["read", "write"].map(id => ({ ...attrs, id, name: id + "&lt;T&gt;" }));
+    const padding = "x".repeat(5 * 1024 * 1024);
+    await persistGraphDelta(kv, [...legacy, { ...attrs, id: "other", name: "other", properties: { padding } }], []);
+    const delta = legacy.map(row => ({ ...row, name: row.id + "<T>", updatedAt: "2026-01-02" }));
+    await persistGraphRecords(kv, delta, [], { mode: "lww" });
+    for (const row of delta) {
+      expect(await kv.get(KV.graphNameIndex, "function|" + row.name)).toBe(row.id);
+      expect(await kv.get(KV.graphNameIndex, "function|" + row.id + "&lt;T&gt;")).toBeNull();
+    }
+    const snap = await kv.get<GraphSnapshot>(KV.graphSnapshot, "current");
+    expect(snap?.topNodes.find(n => n.id === "other")?.properties.padding === padding).toBe(true);
+  }, 30000);
+
+  it.each([false, true])("checks historical evidence before counting competing spellings (both verified %s)", async both => {
+    const { kv, add } = await setup();
+    const name = "parse<'T>";
+    const old = observation("old", { narrative: name, files: [] });
+    await add(old.sessionId, [old]);
+    await indexObservationSession(kv, old.id, old.sessionId);
+    await markGraphCoverage(kv, old.sessionId, new Set([old.id]), [old], "llm");
+    const prior: GraphNode = { name: "parse&lt;'T&gt;", type: "function", id: "verified",
+      sourceObservationIds: [old.id], properties: {}, createdAt: "2025-01-01" };
+    const other = { ...prior, name: "parse&lt;&apos;T&gt;", id: "other", sourceObservationIds: [both ? old.id : "missing"] };
+    await persistGraphDelta(kv, [prior, other], []);
+    await persistGraphDelta(kv, [{ ...prior, id: "fresh", name, sourceObservationIds: ["new"] }], [], { fromModel: true });
+    expect(await kv.get(KV.graphNameIndex, "function|" + name)).toBe(both ? "fresh" : "verified");
+    expect(await kv.get(KV.graphNameIndex, "function|" + other.name)).toBe("other");
+  });
+
   it.each(["batch", "clock", "apostrophe"])("preserves historical function identity during repair (%s)", async mode => {
     const { kv, add } = await setup();
     const names = mode === "batch" ? ["parse<T>", "read<T>"] : [mode === "apostrophe" ? "parse<'T>" : "parse<T>"];

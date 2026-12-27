@@ -186,7 +186,7 @@ export async function persistGraphRecords(
             continue;
           }
           const row = bounded(incoming);
-          if (records.length === 1 && !item.edge && old && keyFor(old) !== keyFor(row)) rename = true;
+          if (!item.edge && old && keyFor(old) !== keyFor(row)) rename = true;
           if (old && JSON.stringify(old) === JSON.stringify(row)) {
             // Still reconcile old imports whose raw row predates the indexes.
             const members = await get<GraphIndexMembership>(KV.graphMembership, membershipKey(indexScope, keyFor(row)));
@@ -250,7 +250,7 @@ export async function persistGraphRecords(
         next.updatedAt = new Date().toISOString();
         next.dirty = false;
         // Replay uses only the absolute writes and the final overview. For
-        // a single rename, avoid embedding the existing sample a second time.
+        // batches with renames, avoid embedding the existing sample twice.
         const mutation = { writes: [...writes.values()], snapshot: next };
         const pending = { ...(rename ? emptySnapshot() : before), dirty: true, pendingMutation: mutation };
         const size = payloadByteLength(pending);
